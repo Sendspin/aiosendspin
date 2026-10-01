@@ -9,7 +9,6 @@ import pytest
 
 from aiosendspin.clock import ManualClock
 from aiosendspin.models.core import ServerStateMessage
-from aiosendspin.models.types import RepeatMode
 from aiosendspin.server.roles.metadata import Metadata, MetadataClearedEvent, MetadataUpdatedEvent
 from aiosendspin.server.roles.metadata.group import MetadataGroupRole
 
@@ -623,25 +622,6 @@ def test_seek_without_playback_speed_raises() -> None:
     mgr.set_metadata(Metadata(title="Song"))
     with pytest.raises(ValueError, match="playback_speed"):
         mgr.seek(1_000)
-
-
-# DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-def test_repeat_and_shuffle_are_accepted_but_never_sent() -> None:
-    """Metadata still accepts repeat/shuffle but ignores them on the wire and in equality."""
-    group = _make_group_stub()
-    mgr = MetadataGroupRole(group)
-
-    member = MagicMock()
-    mgr._members = [member]  # noqa: SLF001
-
-    mgr.set_metadata(Metadata(title="Song", repeat=RepeatMode.ALL, shuffle=True))
-
-    assert _sent_metadata(member) == {"timestamp": 1_000_000, "title": "Song"}
-
-    member.reset_mock()
-    mgr.set_metadata(Metadata(title="Song", repeat=RepeatMode.ONE, shuffle=False))
-
-    member.send_message.assert_not_called()
 
 
 def _make_scheduling_group() -> tuple[MagicMock, ManualClock]:
