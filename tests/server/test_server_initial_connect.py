@@ -512,29 +512,6 @@ async def test_reconnects_past_backoff_ceiling_without_giving_up(
     assert sleep_calls == [1.0, 2.0, 2.0, 2.0]
 
 
-# DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-@pytest.mark.asyncio
-async def test_retry_indefinitely_keyword_is_accepted_and_ignored() -> None:
-    """The retired retry_indefinitely keyword is still accepted and has no effect."""
-    session = _FailingInitialConnectSession()
-    server = _make_server(session)
-    url = "ws://127.0.0.1:9999/sendspin"
-
-    with pytest.raises(ClientConnectionError):
-        await server.connect_to_client_and_wait(url, retry_indefinitely=True)
-    await _wait_for_connection_task_cleanup(server, url)
-
-    server.connect_to_client(url, retry_indefinitely=True)
-    await _wait_for_connection_task_cleanup(server, url)
-
-    assert session.calls == 2
-    assert url not in server._connection_tasks  # noqa: SLF001
-    assert not hasattr(
-        server._get_connection_options(url),  # noqa: SLF001
-        "retry_indefinitely",
-    )
-
-
 def test_should_retry_false_when_closing() -> None:
     """should_retry_server_initiated_connection must be False after disconnect(retry=False)."""
     conn = SendspinConnection(MagicMock(), wsock_client=MagicMock(spec=ClientWebSocketResponse))

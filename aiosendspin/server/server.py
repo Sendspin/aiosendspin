@@ -641,8 +641,6 @@ class SendspinServer:
         *,
         for_playback: bool = False,
         retry_initial_connection: bool = False,
-        # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-        retry_indefinitely: bool = False,  # noqa: ARG002
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         """Start a background connection attempt to a client URL.
@@ -654,8 +652,6 @@ class SendspinServer:
         If mDNS discovery is unavailable, callers can build a full client WebSocket URL
         from a configured hostname/IP, port, and path, then pass
         retry_initial_connection=True to keep retrying until the client is reachable.
-
-        ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
 
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial;
         when a dial task already exists it is queued for that task's next dial. When the
@@ -705,15 +701,12 @@ class SendspinServer:
         *,
         for_playback: bool = False,
         retry_initial_connection: bool = False,
-        # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-        retry_indefinitely: bool = False,  # noqa: ARG002
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         """Connect to a client and wait for the initial connection attempt.
 
         With ``retry_initial_connection=True`` this waits until the client is reachable or
         the call is cancelled, so callers wanting a deadline must apply their own timeout.
-        ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
         ``for_playback`` applies to the next connection only, and a ``pairing_attempt``
         for a connected client runs on its connection, as in ``connect_to_client``.
 
