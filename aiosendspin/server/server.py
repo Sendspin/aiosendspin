@@ -50,7 +50,6 @@ from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task, get_local_ip,
 from .client import SendspinClient
 from .connection import SendspinConnection
 from .group import SendspinGroup
-from .roles.visualizer.v1 import warn_pitch_deprecated
 
 logger = logging.getLogger(__name__)
 
@@ -308,14 +307,6 @@ class SendspinServer:
 
         self._clients: dict[str, SendspinClient] = {}
         self._event_cbs: list[Callable[[SendspinServer, SendspinEvent], None]] = []
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        # Server-wide toggle for the deprecated visualizer `pitch` feature, which
-        # rides spec-reserved binary type 21. Off by default, which sheds pitch
-        # unless it is a client's only type. Only connections whose hello carried
-        # the pre-#195 visualizer stream configuration, on a server allowing
-        # non-compliant clients, can get pitch at all. Read by VisualizerV1Role
-        # when building its stream config.
-        self._visualizer_pitch_enabled: bool = False
 
         if client_session is None:
             self._client_session = ClientSession(loop=self._loop, timeout=ClientTimeout(total=30))
@@ -443,39 +434,6 @@ class SendspinServer:
     def get_client(self, client_id: str) -> SendspinClient | None:
         """Get a persistent client device by id, if known."""
         return self._clients.get(client_id)
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    @property
-    def visualizer_pitch_enabled(self) -> bool:
-        """Whether visualizer roles compute the `pitch` feature (default False)."""
-        return self._visualizer_pitch_enabled
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def set_visualizer_pitch_enabled(self, *, enabled: bool) -> None:
-        """Enable or disable the deprecated visualizer `pitch` feature server-wide.
-
-        `pitch` uses reserved binary type 21, which the spec forbids. Only legacy
-        connections, whose hello carried the pre-#195 visualizer stream
-        configuration, can receive it, and only while `allow_noncompliant_clients`
-        is True; this option has no effect on anyone else. Disabled, it drops
-        `pitch` from a legacy client's types unless `pitch` is the only type that
-        client requested, so it does not guarantee type 21 is never sent. Enabling
-        it logs a deprecation warning once per process. Pitch (YINFFT) is also the
-        heaviest per-frame visualizer computation, so leaving it off sheds that
-        cost on constrained hardware.
-        Toggling drops/adds `pitch` on live roles' negotiated types and re-emits
-        `stream/start`; new roles pick the setting up when they connect.
-        """
-        if enabled == self._visualizer_pitch_enabled:
-            return
-        if enabled:
-            warn_pitch_deprecated()
-        self._visualizer_pitch_enabled = enabled
-        for client in self._clients.values():
-            for role in client.active_roles:
-                refresh = getattr(role, "refresh_pitch_setting", None)
-                if callable(refresh):
-                    refresh()
 
     def get_or_create_client(self, client_id: str) -> SendspinClient:
         """Get or create a persistent client device by id."""

@@ -7,8 +7,8 @@ Each binary message carries exactly one frame of one type. The role emits:
 - `spectrum` (msg 19) — per audio chunk
 - `peak` (msg 20) — per audio chunk when the onset detector fires
 - `pitch` (msg 21) — per audio chunk when a confident pitch is detected, only
-  on connections whose hello carried the pre-#195 stream configuration
-  (deprecated: the spec reserves type 21)
+  when it is the only streamed type, on connections whose hello carried the
+  pre-#195 stream configuration (deprecated: the spec reserves type 21)
 
 `beat` is *deferred* from `stream/start.types` until the first non-empty
 schedule actually lands. While beats are still being computed upstream
@@ -1005,16 +1005,13 @@ class VisualizerV1Role(Role):
         else:
             exposed_types = [t for t in client_types if t != "beat"]
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        # Server-wide pitch shed: drop the (heavy) pitch feature unless it is
-        # the only exposed type, so a pitch-only client still gets its data.
+        # Drop the (heavy) pitch feature unless it is the only exposed type,
+        # so a pitch-only client still gets its data.
         # Only a legacy connection on a lenient server gets here with pitch
         # (`_filter_request`).
-        if not self._client._server.visualizer_pitch_enabled:  # noqa: SLF001
-            without_pitch: list[SupportedVisualizerType] = [
-                t for t in exposed_types if t != "pitch"
-            ]
-            if without_pitch:
-                exposed_types = without_pitch
+        without_pitch: list[SupportedVisualizerType] = [t for t in exposed_types if t != "pitch"]
+        if without_pitch:
+            exposed_types = without_pitch
         return StreamStartVisualizer.from_request(
             replace(
                 self._request,
@@ -1023,26 +1020,6 @@ class VisualizerV1Role(Role):
             ),
             tracks_downbeats=self._tracks_downbeats,
         )
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def refresh_pitch_setting(self) -> None:
-        """Re-apply the server-wide pitch toggle to the live stream config.
-
-        Called by the server when `set_visualizer_pitch_enabled` flips. Rebuilds
-        the config and, if the exposed types changed, rebuilds the extractor and
-        re-emits `stream/start` so the client sees the new set.
-        """
-        if self._request is None or self._stream_config is None:
-            return
-        new_config = self._build_stream_config()
-        if new_config.types == self._stream_config.types:
-            return
-        self._stream_config = new_config
-        # Types changed (pitch added/removed). The wire-ts cursor is kept so an
-        # in-stream `stream/start` never lets timestamps decrease.
-        self._rebuild_extractor()
-        if self._stream_started:
-            self._send_stream_start()
 
     def _send_stream_start(self) -> None:
         """Send `stream/start` with the negotiated visualizer configuration."""

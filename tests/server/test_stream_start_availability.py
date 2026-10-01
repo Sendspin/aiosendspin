@@ -502,12 +502,6 @@ async def test_visualizer_stream_starts_once_the_reconnected_client_is_available
     conn, stream = await _joiner_in_playing_group(
         monkeypatch, audio_s=2, roles=[Roles.PLAYER.value, Roles.VISUALIZER.value]
     )
-    monkeypatch.setattr(
-        conn._server,  # noqa: SLF001
-        "visualizer_pitch_enabled",
-        False,
-        raising=False,
-    )
     visualizer = VisualizerStatePayload(types=["loudness"], rate_max=30)
 
     def _visualizer_starts() -> list[Any]:
