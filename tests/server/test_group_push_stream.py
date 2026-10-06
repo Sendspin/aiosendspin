@@ -138,11 +138,11 @@ class TestGroupStartStream:
         group = SendspinGroup(mock_server, mock_client)
         group.start_stream()
 
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
 
         await group.stop()
 
-        assert group.state == PlaybackStateType.STOPPED
+        assert group.playback_state == PlaybackStateType.STOPPED
 
     @pytest.mark.asyncio
     async def test_group_stop_resets_metadata_progress(
@@ -236,7 +236,7 @@ class TestGroupStartStream:
         assert metadata.timestamp == 1_010_000_000
         assert metadata.progress.track_progress == 40_000
         assert metadata.progress.playback_speed == 0
-        assert group.state == PlaybackStateType.STOPPED
+        assert group.playback_state == PlaybackStateType.STOPPED
 
     @pytest.mark.asyncio
     async def test_group_stop_without_progress_leaves_metadata_untouched(
@@ -347,11 +347,11 @@ class TestGroupStartStream:
         """start_stream() should update group state to PLAYING by default."""
         group = SendspinGroup(mock_server, mock_client)
 
-        assert group.state == PlaybackStateType.STOPPED
+        assert group.playback_state == PlaybackStateType.STOPPED
 
         group.start_stream()
 
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
 
     def test_stop_stream_preserves_playback_state(
         self,
@@ -362,11 +362,11 @@ class TestGroupStartStream:
         group = SendspinGroup(mock_server, mock_client)
         group.start_stream()
 
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
 
         group.stop_stream()
 
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
 
     def test_track_transition_no_state_flap(
         self,
@@ -379,7 +379,7 @@ class TestGroupStartStream:
 
         def on_group_event(_: SendspinGroup, event: object) -> None:
             if isinstance(event, GroupStateChangedEvent):
-                state_events.append(event.state)
+                state_events.append(event.playback_state)
 
         group.add_event_listener(on_group_event)
 
@@ -387,7 +387,7 @@ class TestGroupStartStream:
         group.stop_stream()
         group.start_stream()
 
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
         assert state_events == [PlaybackStateType.PLAYING]
 
 
@@ -609,7 +609,7 @@ class TestRoleJoinWithActiveStream:
         group = SendspinGroup(mock_server, owner_client)
         group.start_stream()
         group.stop_stream()
-        assert group.state == PlaybackStateType.PLAYING
+        assert group.playback_state == PlaybackStateType.PLAYING
         assert not group.has_active_stream
 
         role.on_stream_end.reset_mock()

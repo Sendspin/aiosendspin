@@ -123,7 +123,7 @@ async def test_readding_existing_member_preserves_playback() -> None:
 
     await group.add_client(player)
 
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
 
 
 @pytest.mark.asyncio
@@ -144,4 +144,4 @@ async def test_moving_one_player_leaves_other_players_playing() -> None:
 
     # A player (stayer) still sources audio for the old group, so it keeps playing.
     assert mover.group is other.group
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
