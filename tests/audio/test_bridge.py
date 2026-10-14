@@ -417,7 +417,7 @@ def test_asrc_ignores_delivery_stall() -> None:
 
 
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
-    """A consumer-stalled window must not corrupt the measured rate estimate."""
+    """A stalled or slow consumer must not corrupt the measured rate estimate."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(
         input_format=FMT, output_format=FMT, target_latency_ms=100, max_latency_ms=2000
@@ -428,9 +428,9 @@ def test_asrc_rate_estimate_skips_implausible_window() -> None:
     for _ in range(1100):  # a full window of supply with (almost) no consumption
         bridge.feed(_pattern(480), ts)
         ts += 10_000
-    for _ in range(1100):  # consumption resumes, so this window measures across the stall
+    for _ in range(3100):  # consumption resumes at well under the supply rate
         bridge.feed(_pattern(480), ts)
-        bridge.read(480)
+        bridge.read(300)
         ts += 10_000
     assert bridge._rate_estimate == 0.0  # noqa: SLF001
 
