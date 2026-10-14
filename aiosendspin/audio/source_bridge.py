@@ -113,8 +113,10 @@ class SourceBridge:
         self._window_fed_us = 0
         self._window_min_us: int | None = None
         self._window_max_us: int | None = None
-        self._window_supplied_us = 0
-        self._window_consumed_us = 0
+        self._lead_us = 0
+        self._consumed_us = 0
+        self._window_peak: tuple[int, int] | None = None
+        self._rate_ref: tuple[int, int] | None = None
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler_rate = output_format.sample_rate
@@ -162,15 +164,17 @@ class SourceBridge:
         self._sample_occupancy()
         self._correct_drift()
         self._window_fed_us += duration_us
-        self._window_supplied_us += duration_us
+        self._lead_us += duration_us
+        # Delivery delays only lower the lead, so its peak follows the source clock.
+        if self._window_peak is None or self._lead_us >= self._window_peak[0]:
+            self._window_peak = (self._lead_us, self._consumed_us)
         if self._window_fed_us >= _CORRECTION_WINDOW_US:
             self._apply_window_correction()
             self._log_drift_heartbeat()
             self._window_fed_us = 0
             self._window_min_us = None
             self._window_max_us = None
-            self._window_supplied_us = 0
-            self._window_consumed_us = 0
+            self._window_peak = None
             self._window_underruns = 0
             self._window_overflow_us = 0
 
@@ -182,8 +186,11 @@ class SourceBridge:
                 return bytes(wanted)
             self._primed = True
             # Rate measurement starts with playback, so the priming fill is not counted as surplus.
-            self._window_supplied_us = 0
-            self._window_consumed_us = 0
+            self._lead_us = 0
+            self._consumed_us = 0
+            self._window_peak = None
+            # Priming happens right after a feed, so it serves as the first lead peak.
+            self._rate_ref = (0, 0)
             # Trim inaudible startup surplus before playback begins.
             surplus_us = self.occupancy_us - self._target_us
             if surplus_us > 0:
@@ -192,7 +199,9 @@ class SourceBridge:
                 "Bridge primed, trimmed %d us startup surplus to start at target", surplus_us
             )
         # Count every consumer pull, including silence padding.
-        self._window_consumed_us += frames * 1_000_000 // self._out.sample_rate
+        pulled_us = frames * 1_000_000 // self._out.sample_rate
+        self._consumed_us += pulled_us
+        self._lead_us -= pulled_us
         take = min(wanted, len(self._buffer))
         out = bytes(self._buffer[:take])
         del self._buffer[:take]
@@ -219,7 +228,7 @@ class SourceBridge:
             logger.debug("Capture gap of %d us, inserting silence to hold latency", offset_us)
             self._append_silence(offset_us)
             self._frames_since_anchor += offset_us * self._in.sample_rate // 1_000_000
-            self._window_supplied_us += offset_us
+            self._lead_us += offset_us
         else:
             # Follow timestamp clock skew at up to the plausible rate; jitter stays within its band.
             step_us = int(duration_us * self._max_ratio_adjust)
@@ -361,8 +370,10 @@ class SourceBridge:
         self._window_fed_us = 0
         self._window_min_us = None
         self._window_max_us = None
-        self._window_supplied_us = 0
-        self._window_consumed_us = 0
+        self._lead_us = 0
+        self._consumed_us = 0
+        self._window_peak = None
+        self._rate_ref = None
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler = self._build_resampler(rate=self._resampler_rate)
@@ -455,10 +466,17 @@ class AsrcSourceBridge(SourceBridge):
         )
 
     def _apply_window_correction(self) -> None:
-        """Update measured rate skew from the latest window."""
-        if self._window_consumed_us <= 0:
+        """Update measured rate skew from the slope between successive lead peaks."""
+        if self._window_peak is None or self._rate_ref is None:
             return
-        skew = self._window_supplied_us / self._window_consumed_us - 1.0
+        lead_us, at_us = self._window_peak
+        ref_lead_us, ref_at_us = self._rate_ref
+        self._rate_ref = self._window_peak
+        elapsed_us = at_us - ref_at_us
+        # Peaks close together give a noisy slope.
+        if elapsed_us < _CORRECTION_WINDOW_US // 2:
+            return
+        skew = (lead_us - ref_lead_us) / elapsed_us
         if abs(skew) > self._max_ratio_adjust:
             return
         corroborated = (self._window_underruns > 0 and skew < self._rate_estimate) or (

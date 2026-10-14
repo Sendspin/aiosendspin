@@ -381,17 +381,44 @@ def test_asrc_relocks_quickly_after_skew_flip() -> None:
     assert bridge._rate_estimate <= -0.015  # noqa: SLF001
 
 
+def test_asrc_rate_estimate_ignores_delivery_stall() -> None:
+    """A network stall and block-sized pulls do not read as clock drift on a +300 ppm source."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    period_us = 20_000 / 1.0003
+    events: list[tuple[float, int]] = []
+    for i in range(3000):
+        produced_us = i * period_us
+        # The 1500th chunk completes the third 10s window, and the stall delays it.
+        arrival_us = 30_150_000 if 29_800_000 <= produced_us < 30_150_000 else produced_us + 5_000
+        events.append((arrival_us, round(produced_us)))
+    events += [(k * 25_000.0, -1) for k in range(2400)]
+    estimates = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            estimates.append(bridge._rate_estimate)  # noqa: SLF001
+    # Skip the first two windows while the estimate converges.
+    assert all(abs(e - 0.0003) <= 0.0002 for e in estimates[1000:])
+
+
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
     """A consumer-stalled window must not corrupt the measured rate estimate."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(
         input_format=FMT, output_format=FMT, target_latency_ms=100, max_latency_ms=2000
     )
-    bridge.feed(_pattern(4800), 0)  # exactly the target, primes without a trim
+    bridge.feed(_pattern(9600), 0)  # above target, since soxr holds back a few ms
     bridge.read(480)
-    ts = 100_000
+    ts = 200_000
     for _ in range(1100):  # a full window of supply with (almost) no consumption
         bridge.feed(_pattern(480), ts)
+        ts += 10_000
+    for _ in range(1100):  # consumption resumes, so this window measures across the stall
+        bridge.feed(_pattern(480), ts)
+        bridge.read(480)
         ts += 10_000
     assert bridge._rate_estimate == 0.0  # noqa: SLF001
 
