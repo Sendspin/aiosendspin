@@ -361,8 +361,8 @@ def test_asrc_converges_on_slightly_fast_source() -> None:
     assert abs(bridge.occupancy_us - 100_000) <= 30_000
 
 
-def test_asrc_relocks_quickly_after_skew_flip() -> None:
-    """A railed window corroborates its measurement, so a skew flip re-locks fast."""
+def test_asrc_relocks_after_skew_flip() -> None:
+    """A skew flip re-locks once the new rate holds across most of the recent windows."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(
         input_format=FMT, output_format=FMT, target_latency_ms=100, max_latency_ms=500
@@ -374,7 +374,7 @@ def test_asrc_relocks_quickly_after_skew_flip() -> None:
         bridge.feed(_pattern(612), ts)
         bridge.read(600)
         ts += 12_500
-    for _ in range(2100):  # the source flips to 2% slow
+    for _ in range(4000):  # the source flips to 2% slow
         bridge.feed(_pattern(588), ts)
         bridge.read(600)
         ts += 12_500
@@ -464,6 +464,41 @@ def test_asrc_starved_buffer_keeps_steady_arrivals() -> None:
         else:
             bridge.feed(_pattern(960), index * 20_000)
     assert bridge._rate_estimate <= -0.02  # noqa: SLF001
+
+
+@pytest.mark.parametrize("bunched", ["pulls", "arrivals"])
+def test_asrc_holds_pitch_when_timing_bunches(bunched: str) -> None:
+    """Pulls or arrivals that start bunching shift latency once instead of reading as drift."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    period_us = 20_000 / 1.0003
+    events: list[tuple[float, int]] = []
+    for i in range(4500):
+        arrival_us = i * period_us + 5_000
+        # From 40s the bunched side moves in bunches every 400ms at the same average rate.
+        if bunched == "arrivals" and arrival_us > 40_000_000:
+            arrival_us = (arrival_us // 400_000 + 1) * 400_000
+        events.append((arrival_us, round(i * period_us)))
+    for k in range(3580):
+        pull_us = k * 25_000
+        if bunched == "pulls" and pull_us > 40_000_000:
+            pull_us = (pull_us // 400_000 + 1) * 400_000
+        events.append((float(pull_us), -1))
+    estimates = []
+    ratios = []
+    late_occupancy = []
+    for at_us, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            estimates.append(bridge._rate_estimate)  # noqa: SLF001
+            ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+            if at_us > 70_000_000:
+                late_occupancy.append(bridge.occupancy_us)
+    assert all(abs(e - 0.0003) <= 0.0005 for e in estimates[1500:])
+    assert all(abs(r - 0.0003) <= 0.0011 for r in ratios[1500:])
+    assert abs(sum(late_occupancy) / len(late_occupancy) - 500_000) <= 60_000
 
 
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
