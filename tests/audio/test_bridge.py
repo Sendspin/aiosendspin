@@ -382,17 +382,26 @@ def test_asrc_relocks_quickly_after_skew_flip() -> None:
 
 
 def test_asrc_ignores_delivery_stall() -> None:
-    """A network stall and block-sized pulls do not shift the ratio for a +300 ppm source."""
+    """Network stalls, consumer pauses and block-sized pulls keep a +300 ppm source's ratio."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
     period_us = 20_000 / 1.0003
+    # One stall per window, and the first delays the 1500th chunk, which completes a window.
+    stalls = [(29_800_000 + k * 10_000_000, 30_250_000 + k * 10_000_000) for k in range(4)]
     events: list[tuple[float, int]] = []
-    for i in range(3000):
+    arrival_us = 0.0
+    for i in range(4000):
         produced_us = i * period_us
-        # The 1500th chunk completes the third 10s window, and the stall delays it.
-        arrival_us = 30_150_000 if 29_800_000 <= produced_us < 30_150_000 else produced_us + 5_000
+        sent_us = next((end for start, end in stalls if start <= produced_us < end), produced_us)
+        # After a stall the link catches up at 1.3 times real time.
+        arrival_us = max(sent_us + 5_000, arrival_us + period_us / 1.3)
         events.append((arrival_us, round(produced_us)))
-    events += [(k * 25_000.0, -1) for k in range(2400)]
+    for k in range(3200):
+        pull_us = k * 25_000
+        # The consumer pauses for 300ms while audio keeps arriving, then catches up.
+        if 66_000_000 <= pull_us < 66_300_000:
+            pull_us = 66_300_000
+        events.append((float(pull_us), -1))
     estimates = []
     ratios = []
     for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
@@ -402,9 +411,9 @@ def test_asrc_ignores_delivery_stall() -> None:
             bridge.feed(_pattern(960), capture_us)
             estimates.append(bridge._rate_estimate)  # noqa: SLF001
             ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
-    # Skip the first two windows while the estimate converges.
-    assert all(abs(e - 0.0003) <= 0.0002 for e in estimates[1000:])
-    assert all(abs(r - 0.0003) <= 0.0006 for r in ratios[1000:])
+    # Skip the first three windows while the estimate converges.
+    assert all(abs(e - 0.0003) <= 0.0002 for e in estimates[1500:])
+    assert all(abs(r - 0.0003) <= 0.0006 for r in ratios[1500:])
 
 
 def test_asrc_rate_estimate_skips_implausible_window() -> None:

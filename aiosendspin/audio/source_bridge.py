@@ -118,7 +118,8 @@ class SourceBridge:
         self._window_max_us: int | None = None
         self._lead_us = 0
         self._consumed_us = 0
-        self._window_peak: tuple[int, int] | None = None
+        self._window_leads: list[int] = []
+        self._window_lead_times: list[int] = []
         self._rate_ref: tuple[int, int] | None = None
         self._window_underruns = 0
         self._window_overflow_us = 0
@@ -164,20 +165,20 @@ class SourceBridge:
                 logger.debug("Occupancy over max by %d us, dropping oldest audio", overflow_us)
             self._window_overflow_us += overflow_us
             del self._buffer[: self._us_to_bytes(overflow_us)]
+        self._lead_us += duration_us
+        self._window_leads.append(self._lead_us)
+        self._window_lead_times.append(self._consumed_us)
         self._sample_occupancy()
         self._correct_drift()
         self._window_fed_us += duration_us
-        self._lead_us += duration_us
-        # Delivery delays only lower the lead, so its peak follows the source clock.
-        if self._window_peak is None or self._lead_us >= self._window_peak[0]:
-            self._window_peak = (self._lead_us, self._consumed_us)
         if self._window_fed_us >= _CORRECTION_WINDOW_US:
             self._apply_window_correction()
             self._log_drift_heartbeat()
             self._window_fed_us = 0
             self._window_min_us = None
             self._window_max_us = None
-            self._window_peak = None
+            self._window_leads.clear()
+            self._window_lead_times.clear()
             self._window_underruns = 0
             self._window_overflow_us = 0
 
@@ -191,9 +192,9 @@ class SourceBridge:
             # Rate measurement starts with playback, so the priming fill is not counted as surplus.
             self._lead_us = 0
             self._consumed_us = 0
-            self._window_peak = None
-            # Priming happens right after a feed, so it serves as the first lead peak.
-            self._rate_ref = (0, 0)
+            self._window_leads.clear()
+            self._window_lead_times.clear()
+            self._rate_ref = None
             # Trim inaudible startup surplus before playback begins.
             surplus_us = self.occupancy_us - self._target_us
             if surplus_us > 0:
@@ -375,7 +376,8 @@ class SourceBridge:
         self._window_max_us = None
         self._lead_us = 0
         self._consumed_us = 0
-        self._window_peak = None
+        self._window_leads.clear()
+        self._window_lead_times.clear()
         self._rate_ref = None
         self._window_underruns = 0
         self._window_overflow_us = 0
@@ -452,7 +454,13 @@ class AsrcSourceBridge(SourceBridge):
         cap = self._max_ratio_adjust
         elapsed_us = self._consumed_us - self._trim_at_us
         self._trim_at_us = self._consumed_us
-        error_us = self.occupancy_us - self._target_us
+        in_flight_us = 0
+        if self._rate_ref is not None:
+            ref_lead_us, ref_at_us = self._rate_ref
+            expected_lead_us = ref_lead_us + self._rate_estimate * (self._consumed_us - ref_at_us)
+            in_flight_us = round(expected_lead_us) - self._lead_us
+        # Audio running late counts as buffered, so delivery and pull timing leave the trim alone.
+        error_us = self.occupancy_us + in_flight_us - self._target_us
         weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
         self._trim_error_us += weight * (error_us - self._trim_error_us)
         raw = self._rate_estimate + self._trim_error_us / _RATIO_TIME_CONSTANT_US
@@ -475,14 +483,21 @@ class AsrcSourceBridge(SourceBridge):
         )
 
     def _apply_window_correction(self) -> None:
-        """Update measured rate skew from the slope between successive lead peaks."""
-        if self._window_peak is None or self._rate_ref is None:
+        """Update measured rate skew from the lead's trend across successive windows."""
+        if not self._window_leads or not self._primed:
             return
-        lead_us, at_us = self._window_peak
-        ref_lead_us, ref_at_us = self._rate_ref
-        self._rate_ref = self._window_peak
+        # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
+        count = len(self._window_leads)
+        upper_middle = sorted(self._window_leads)[count // 2 : count - count // 10]
+        lead_us = round(sum(upper_middle) / len(upper_middle))
+        at_us = self._window_lead_times[count // 2]
+        ref = self._rate_ref
+        self._rate_ref = (lead_us, at_us)
+        if ref is None:
+            return
+        ref_lead_us, ref_at_us = ref
         elapsed_us = at_us - ref_at_us
-        # Peaks close together give a noisy slope.
+        # Window centers close together give a noisy slope.
         if elapsed_us < _CORRECTION_WINDOW_US // 2:
             return
         skew = (lead_us - ref_lead_us) / elapsed_us
