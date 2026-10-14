@@ -487,9 +487,8 @@ class AsrcSourceBridge(SourceBridge):
             logger.debug("Delivery stalled %d us, playing the backlog as it arrives", gap_us)
         return out
 
-    def _correct_drift(self) -> None:
-        """Recover latency after a stall, then apply the rate estimate plus a slow trim."""
-        cap = self._max_ratio_adjust
+    def _advance_catch_up(self) -> None:
+        """End a catch-up with one skip once the backlog has arrived, or give up on no progress."""
         if self._catch_up_lead_us is not None:
             if self._lead_us >= self._catch_up_lead_us:
                 # The backlog has arrived, so the latency the stall added is cut in one skip.
@@ -505,7 +504,9 @@ class AsrcSourceBridge(SourceBridge):
                 check_lead_us, check_at_us = self._catch_up_check
                 self._catch_up_check = (self._lead_us, self._consumed_us)
                 # A lead rising faster than any clock skew means the backlog is still arriving.
-                if self._lead_us - check_lead_us <= cap * (self._consumed_us - check_at_us):
+                if self._lead_us - check_lead_us <= self._max_ratio_adjust * (
+                    self._consumed_us - check_at_us
+                ):
                     # Delivery stays late, so its delay becomes normal and the buffer refills.
                     deficit_us = self._catch_up_lead_us - self._lead_us
                     if self._rate_ref is not None:
@@ -519,6 +520,11 @@ class AsrcSourceBridge(SourceBridge):
                         refill_us,
                     )
                     self._catch_up_lead_us = None
+
+    def _correct_drift(self) -> None:
+        """Recover latency after a stall, then apply the rate estimate plus a slow trim."""
+        cap = self._max_ratio_adjust
+        self._advance_catch_up()
         late = self._catch_up_lead_us is not None
         # Audio arriving while catching up after a stall is late, so it stays out of the rate.
         if late:
