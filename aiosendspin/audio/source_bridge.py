@@ -39,6 +39,9 @@ _MAX_RATIO_ADJUST = 0.05
 # Scales occupancy error to the ratio trim that regulates buffer level.
 _RATIO_TIME_CONSTANT_US = 50_000_000
 
+# Consumer time over which the trim averages occupancy error, so a delivery stall barely moves it.
+_TRIM_SMOOTHING_US = 10_000_000
+
 # Smoothing and per-window step bound for the measured supply/consumption rate.
 _RATE_EST_ALPHA = 0.5
 _RATE_EST_MAX_STEP = 0.01
@@ -439,14 +442,20 @@ class AsrcSourceBridge(SourceBridge):
         )
         self._soxr_stream.set_io_ratio(input_format.sample_rate, output_format.sample_rate)
         self._rate_estimate = 0.0
+        self._trim_error_us = 0.0
+        self._trim_at_us = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
 
     def _correct_drift(self) -> None:
         """Apply the measured rate estimate plus a slow occupancy trim, clamped."""
         cap = self._max_ratio_adjust
+        elapsed_us = self._consumed_us - self._trim_at_us
+        self._trim_at_us = self._consumed_us
         error_us = self.occupancy_us - self._target_us
-        raw = self._rate_estimate + error_us / _RATIO_TIME_CONSTANT_US
+        weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
+        self._trim_error_us += weight * (error_us - self._trim_error_us)
+        raw = self._rate_estimate + self._trim_error_us / _RATIO_TIME_CONSTANT_US
         adjust = max(-cap, min(cap, raw))
         self._last_ratio_adjust = adjust
         clamped = abs(raw) >= cap
@@ -514,6 +523,8 @@ class AsrcSourceBridge(SourceBridge):
     def _reset(self) -> None:
         # The rate estimate survives resets: the hardware's clock skew does too.
         super()._reset()
+        self._trim_error_us = 0.0
+        self._trim_at_us = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
         self._soxr_stream.clear()
