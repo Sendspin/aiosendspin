@@ -5,6 +5,7 @@ from __future__ import annotations
 from aiosendspin.server.roles.registry import register_role
 
 from .events import (
+    SourceMetadataChangedEvent,
     SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStreamEndedEvent,
@@ -21,6 +22,7 @@ register_role(
 )
 
 __all__ = [
+    "SourceMetadataChangedEvent",
     "SourceNameChangedEvent",
     "SourceSignalChangedEvent",
     "SourceStream",
