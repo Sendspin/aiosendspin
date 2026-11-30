@@ -36,7 +36,7 @@ class _FakeClient:
     clock = _Clock()
     roles: tuple[Roles, ...] = ()
 
-    async def note_playback_activity(self, _conn: object) -> None:
+    async def _note_playback_activity(self, _conn: object) -> None:
         pass
 
 

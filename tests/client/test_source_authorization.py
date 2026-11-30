@@ -24,7 +24,7 @@ class _CommandClient(_FakeClient):
         self._ws = ws
         self.commands: list[tuple[ServerCommandPayload, list[str]]] = []
 
-    def notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
+    def _notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
         # Record what was on the wire when the embedder was notified.
         self.commands.append((payload, [orjson.loads(m)["type"] for m in self._ws.sent]))
 
