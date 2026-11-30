@@ -907,7 +907,7 @@ class SendspinClient:
         admitted = self._admitted_connection
         if admitted is not None:
             await admitted.send_goodbye(reason)
-            await admitted.disconnect()  # on_connection_closed fires the disconnect callback
+            await admitted.disconnect()  # _on_connection_closed fires the disconnect callback
         else:
             self._notify_disconnect_callback()
         if self._owns_session and self._session is not None:
@@ -999,7 +999,7 @@ class SendspinClient:
             await previous.disconnect()
         return True
 
-    async def note_playback_activity(self, connection: SendspinConnection) -> None:
+    async def _note_playback_activity(self, connection: SendspinConnection) -> None:
         """Record the admitted server as last-playback when it carries the playback activity."""
         if connection is self._admitted_connection:
             await self._record_last_playback(connection)
@@ -1040,7 +1040,7 @@ class SendspinClient:
             else:
                 await connection.send_goodbye(reason)
 
-    def on_connection_closed(self, connection: SendspinConnection) -> None:
+    def _on_connection_closed(self, connection: SendspinConnection) -> None:
         """Report a disconnect only when the admitted connection (not a provisional one) closes."""
         self._provisional_connections.discard(connection)
         self._open_connections.discard(connection)

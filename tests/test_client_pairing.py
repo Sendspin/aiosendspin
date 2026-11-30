@@ -606,7 +606,7 @@ async def test_window_admits_only_the_connection_of_its_first_attempt(
     await asyncio.sleep(0)
     assert not waiting.done()
 
-    client.on_connection_closed(first)
+    client._on_connection_closed(first)  # noqa: SLF001
     assert not client.pairing_window_open
     await asyncio.sleep(0)
     assert not waiting.done()

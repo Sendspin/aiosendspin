@@ -37,7 +37,7 @@ def _make_connection() -> tuple[SendspinConnection, MagicMock]:
 def _activated_connection() -> tuple[SendspinConnection, MagicMock]:
     """Return a long-term connection holding state for every active state role."""
     conn, client = _make_connection()
-    client.note_playback_activity = AsyncMock()
+    client._note_playback_activity = AsyncMock()  # noqa: SLF001
     conn._noise_psk = ResolvedPsk("id", b"\x00" * 32, PskCategory.LONG_TERM)  # noqa: SLF001
     conn._active_roles = list(_STATE_ROLES)  # noqa: SLF001
     conn._activities = [Activity.PLAYBACK]  # noqa: SLF001
@@ -294,7 +294,7 @@ async def test_clock_update_reschedules_scheduled_update() -> None:
 
 def _activatable(conn: SendspinConnection) -> None:
     """Give a scheduling connection what applying a server/activate needs."""
-    conn._client.note_playback_activity = AsyncMock()  # noqa: SLF001
+    conn._client._note_playback_activity = AsyncMock()  # noqa: SLF001
     conn._noise_psk = ResolvedPsk("id", b"\x00" * 32, PskCategory.LONG_TERM)  # noqa: SLF001
     conn._activities = [Activity.PLAYBACK]  # noqa: SLF001
     conn._source_stream_active = False  # noqa: SLF001

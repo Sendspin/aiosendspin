@@ -62,7 +62,7 @@ class _FakeConnection:
         """Mark disconnected and notify the owning client."""
         self.disconnected = True
         if self._client is not None:
-            self._client.on_connection_closed(self)  # type: ignore[arg-type]
+            self._client._on_connection_closed(self)  # type: ignore[arg-type]
 
 
 def _client() -> SendspinClient:
@@ -256,7 +256,7 @@ async def test_reject_pairing_sends_pair_abort() -> None:
     assert incoming.disconnected is True
 
 
-# --- note_playback_activity ---
+# --- _note_playback_activity ---
 
 
 async def test_admit_playback_connection_records_last_playback() -> None:
@@ -297,7 +297,7 @@ async def test_note_playback_activity_ignores_non_admitted() -> None:
     client._admitted_connection = admitted  # type: ignore[assignment]
     other = _FakeConnection(server_id="server-B", activities=[Activity.PLAYBACK], client=client)
 
-    await client.note_playback_activity(other)  # type: ignore[arg-type]
+    await client._note_playback_activity(other)  # type: ignore[arg-type]
 
     assert client.last_playback_server_id is None
 
@@ -310,7 +310,7 @@ async def test_note_playback_activity_persists_later_activation() -> None:
     client._admitted_connection = admitted  # type: ignore[assignment]
     admitted.activities = [Activity.PLAYBACK]  # a later activate declares playback
 
-    await client.note_playback_activity(admitted)  # type: ignore[arg-type]
+    await client._note_playback_activity(admitted)  # type: ignore[arg-type]
 
     assert await store.get_last_playback_server_id() == "server-A"
 
@@ -333,10 +333,10 @@ async def test_failed_last_playback_write_retries_on_next_activation(
     monkeypatch.setattr(store, "set_last_playback_server_id", flaky)
 
     with pytest.raises(OSError, match="store unavailable"):
-        await client.note_playback_activity(admitted)  # type: ignore[arg-type]
+        await client._note_playback_activity(admitted)  # type: ignore[arg-type]
     assert client.last_playback_server_id is None
 
-    await client.note_playback_activity(admitted)  # type: ignore[arg-type]
+    await client._note_playback_activity(admitted)  # type: ignore[arg-type]
 
     assert written == ["server-A", "server-A"]
 
@@ -390,7 +390,7 @@ async def test_failed_last_playback_read_retries_on_next_admission(
     assert client.last_playback_server_id == "server-Z"
 
 
-# --- on_connection_closed ---
+# --- _on_connection_closed ---
 
 
 async def test_admitted_close_clears_slot_and_notifies() -> None:
@@ -401,7 +401,7 @@ async def test_admitted_close_clears_slot_and_notifies() -> None:
     admitted = _FakeConnection(client=client)
     client._admitted_connection = admitted  # type: ignore[assignment]
 
-    client.on_connection_closed(admitted)  # type: ignore[arg-type]
+    client._on_connection_closed(admitted)  # type: ignore[arg-type]
 
     assert client._admitted_connection is None
     assert fired == [True]
@@ -415,7 +415,7 @@ async def test_provisional_close_is_silent() -> None:
     provisional = _FakeConnection(client=client)
     client._provisional_connections.add(provisional)  # type: ignore[arg-type]
 
-    client.on_connection_closed(provisional)  # type: ignore[arg-type]
+    client._on_connection_closed(provisional)  # type: ignore[arg-type]
 
     assert provisional not in client._provisional_connections
     assert fired == []
@@ -530,7 +530,7 @@ async def test_open_connections_stay_below_record_capacity() -> None:
 
     assert claimed == [True, True, True, True, False]
     assert not client._has_connection_slot(connections[4])  # type: ignore[arg-type]
-    client.on_connection_closed(connections[0])  # type: ignore[arg-type]
+    client._on_connection_closed(connections[0])  # type: ignore[arg-type]
     assert client._claim_connection_slot(connections[4])  # type: ignore[arg-type]
 
 
@@ -629,7 +629,7 @@ async def test_connection_protects_the_record_its_handshake_resolved() -> None:
 
     connection._noise_psk = ResolvedPsk("sentinel", bytes(32), PskCategory.SENTINEL)
     assert client._protected_psk_ids() == set()
-    client.on_connection_closed(connection)
+    client._on_connection_closed(connection)
     assert not client._open_connections
 
 
@@ -847,7 +847,7 @@ async def test_closing_a_connection_drops_the_record_a_repairing_replaced() -> N
     assert await store.record_by_server_id("server-0") == new
 
     connection._resolving_psk_id = None
-    client.on_connection_closed(connection)
+    client._on_connection_closed(connection)
     await asyncio.sleep(0)
 
     assert await store.record_by_psk_id(old.psk_id) is None

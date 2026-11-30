@@ -641,7 +641,7 @@ class SendspinConnection:
             if self.connected:
                 await self.send_client_stream_end()
         self._selected_pairing = payload.pairing
-        await self._client.note_playback_activity(self)
+        await self._client._note_playback_activity(self)  # noqa: SLF001
         return None
 
     async def start(self) -> None:
@@ -1095,7 +1095,7 @@ class SendspinConnection:
         self._active_roles = []
 
         self._closed.set()
-        self._client.on_connection_closed(self)
+        self._client._on_connection_closed(self)  # noqa: SLF001
 
     async def send_full_player_state(self) -> None:
         """Resend the last reported player state when the player role is active."""
