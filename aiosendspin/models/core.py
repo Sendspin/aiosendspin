@@ -842,19 +842,19 @@ class ServerActivatePayload(SendspinModel):
     server/activate messages that omit it."""
     pairing: ActivatePairing | None = None
     """Parameters of the admitted pairing attempt. Required when 'pairing' is in activities."""
-    ignored_activities: list[str] | None = None
+    unrecognized_activities: list[str] | None = None
     """Activities this implementation does not recognize, dropped during parse and
     recorded for the client to reject. Not part of the wire schema (omitted when None)."""
 
     @classmethod
     def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
         """Drop activities this implementation does not recognize, recording them."""
-        activities, ignored = split_enum_values(d.get("activities"), Activity)
+        activities, unrecognized = split_enum_values(d.get("activities"), Activity)
         normalized = dict(d)
         if "activities" in d:
             normalized["activities"] = activities
         # Always overwrite so a server cannot spoof the record via the wire.
-        normalized["ignored_activities"] = ignored or None
+        normalized["unrecognized_activities"] = unrecognized or None
         return super().__pre_deserialize__(normalized)
 
     class Config(SendspinConfig):
