@@ -1,4 +1,4 @@
-"""Tests for multi-server support (connection reasons and client reclaim)."""
+"""Tests for multi-server support (playback dials and client reclaim)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
-    ConnectionReason,
     PairAbortReason,
     PairMethod,
     PlaybackStateType,
@@ -39,7 +38,7 @@ from aiosendspin.noise.constants import (
     MSG_TYPE_FRAGMENT_MORE,
     MSG_TYPE_JSON_BODY,
 )
-from aiosendspin.noise.keys import generate_psk, psk_id_for
+from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
 from aiosendspin.noise.pairing import (
     PairingAbortError,
     PairingAttempt,
@@ -80,7 +79,7 @@ _PAIRING_HELLO_FIELDS = {
 
 @dataclass
 class _MockServer:
-    """Mock server for testing connection reason lookup."""
+    """Mock server for testing playback dial lookup."""
 
     loop: asyncio.AbstractEventLoop
     clock: LoopClock
@@ -91,7 +90,7 @@ class _MockServer:
     pairing_store: ServerPairingStore = field(default_factory=InMemoryServerPairingStore)
     remove_client: AsyncMock = field(default_factory=AsyncMock)
 
-    _connection_reasons: dict[str, ConnectionReason] = field(default_factory=dict)
+    _playback_dials: set[str] = field(default_factory=set)
     _client_urls: dict[str, str] = field(default_factory=dict)
     _clients: dict[str, SendspinClient] = field(default_factory=dict)
     _connection_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -103,10 +102,7 @@ class _MockServer:
     def on_client_first_connect(self, client_id: str) -> None:  # noqa: ARG002
         return
 
-    def get_connection_reason(self, url: str) -> ConnectionReason:
-        return self._connection_reasons.get(url, ConnectionReason.DISCOVERY)
-
-    _consume_playback_reason = SendspinServer._consume_playback_reason  # noqa: SLF001
+    _pop_playback_dial = SendspinServer._pop_playback_dial  # noqa: SLF001
 
     def register_client_url(self, client_id: str, url: str) -> None:
         self._client_urls[client_id] = url
@@ -233,24 +229,9 @@ async def _exchange_hellos_encrypted(
 
 @pytest.fixture
 async def mock_server() -> _MockServer:
-    """Create a mock server with connection reason tracking."""
+    """Create a mock server with playback dial tracking."""
     loop = asyncio.get_running_loop()
     return _MockServer(loop=loop, clock=LoopClock(loop))
-
-
-class TestConnectionReasonLookup:
-    """Tests for connection reason lookup from server."""
-
-    def test_get_connection_reason_defaults_to_discovery(self, mock_server: _MockServer) -> None:
-        """Connection reason defaults to DISCOVERY for unknown URLs."""
-        assert mock_server.get_connection_reason("ws://unknown:1234") == ConnectionReason.DISCOVERY
-
-    def test_get_connection_reason_returns_stored_reason(self, mock_server: _MockServer) -> None:
-        """Connection reason returns the stored value for known URLs."""
-        url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
-
-        assert mock_server.get_connection_reason(url) == ConnectionReason.PLAYBACK
 
 
 class TestClientUrlTracking:
@@ -896,11 +877,21 @@ class TestEncryptedActivities:
         assert conn._client_info.client_id is None  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_dialed_for_playback_declares_playback(self, mock_server: _MockServer) -> None:
+    async def test_dialed_for_playback_declares_playback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A connection dialed for playback declares the playback activity up front."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
-        conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
+        server = SendspinServer(
+            loop=asyncio.get_running_loop(),
+            identity=Identity.generate(),
+            server_name="server",
+            client_session=MagicMock(closed=True),
+            pairing_store=InMemoryServerPairingStore(),
+        )
+        monkeypatch.setattr(server, "_handle_client_connection", AsyncMock())
+        server.connect_to_client(url, for_playback=True)
+        conn = SendspinConnection(server, wsock_client=AsyncMock(), url=url)
         fake = await _exchange_hellos_encrypted(conn, category=PskCategory.LONG_TERM)
 
         activate = fake.sent_payloads()[1]["payload"]
@@ -913,7 +904,7 @@ class TestEncryptedActivities:
     ) -> None:
         """A playback dial seeds only its own connection, not later reconnects of the URL."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         first = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
         await _exchange_hellos_encrypted(first, category=PskCategory.LONG_TERM)
 
@@ -1052,7 +1043,7 @@ class TestLegacyServerHello:
     async def test_legacy_hello_carries_connection_reason(self, mock_server: _MockServer) -> None:
         """A legacy (unencrypted) hello exchange uses connection_reason, no server/activate."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
 
         fake = _FakeTransport()
@@ -1065,7 +1056,7 @@ class TestLegacyServerHello:
 
         payloads = fake.sent_payloads()
         assert [p["type"] for p in payloads] == ["server/hello"]
-        assert payloads[0]["payload"]["connection_reason"] == ConnectionReason.PLAYBACK.value
+        assert payloads[0]["payload"]["connection_reason"] == "playback"
 
     @pytest.mark.asyncio
     async def test_legacy_reconnect_after_playback_dial_sends_discovery(
@@ -1073,7 +1064,7 @@ class TestLegacyServerHello:
     ) -> None:
         """A legacy reconnect of a URL dialed for playback no longer claims playback."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         reasons = []
         for _ in range(2):
             conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
@@ -1085,25 +1076,7 @@ class TestLegacyServerHello:
             await conn._exchange_hellos()  # noqa: SLF001
             reasons.append(fake.sent_payloads()[0]["payload"]["connection_reason"])
 
-        assert reasons == [ConnectionReason.PLAYBACK.value, ConnectionReason.DISCOVERY.value]
-
-    # DEPRECATED(spec-pr-167): remove in aiosendspin <version>
-    @pytest.mark.asyncio
-    async def test_legacy_hello_clamps_post_legacy_reasons(self, mock_server: _MockServer) -> None:
-        """Reasons legacy clients cannot parse are sent as discovery."""
-        url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PAIRING  # noqa: SLF001
-        conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
-
-        fake = _FakeTransport()
-        conn._transport = fake  # type: ignore[assignment]  # noqa: SLF001
-        conn._pending_first_text = ClientHelloMessage(  # noqa: SLF001
-            payload=_player_hello("client-1")
-        ).to_json()
-        await conn._exchange_hellos()  # noqa: SLF001
-
-        reason = fake.sent_payloads()[0]["payload"]["connection_reason"]
-        assert reason == ConnectionReason.DISCOVERY.value
+        assert reasons == ["playback", "discovery"]
 
     # DEPRECATED(spec-pr-167): remove in aiosendspin <version>
     @pytest.mark.asyncio

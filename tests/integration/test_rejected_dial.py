@@ -17,7 +17,6 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
-    ConnectionReason,
     GoodbyeReason,
     PairAbortReason,
     PairMethod,
@@ -170,7 +169,7 @@ def _static_code_attempt(code: str) -> PairingAttempt:
 
 @asynccontextmanager
 async def _held_elsewhere(
-    holder_reason: ConnectionReason, *, opens_window: bool = True
+    *, holder_for_playback: bool = False, opens_window: bool = True
 ) -> AsyncIterator[tuple[SdkClient, str, SendspinServer, str]]:
     """Yield a client another server holds, its id, the unpaired server it rejected and its URL."""
     identity = Identity.generate()
@@ -210,7 +209,7 @@ async def _held_elsewhere(
     try:
         async with _host_incoming_client(client) as url:
             try:
-                holder.connect_to_client(url, connection_reason=holder_reason)
+                holder.connect_to_client(url, for_playback=holder_for_playback)
                 await _wait_connected(holder, client_id)
                 pairing.connect_to_client(url)
                 async with asyncio.timeout(5):
@@ -225,7 +224,7 @@ async def _held_elsewhere(
 
 async def test_initiate_pairing_pairs_a_client_held_elsewhere() -> None:
     """Pairing a client another server holds dials it, pairs, and declares no playback."""
-    async with _held_elsewhere(ConnectionReason.DISCOVERY) as (client, client_id, pairing, _url):
+    async with _held_elsewhere() as (client, client_id, pairing, _url):
         async with asyncio.timeout(5):
             await pairing.initiate_pairing(client_id, _static_code_attempt(_STATIC_PAIRING_CODE))
             assert await pairing.pairing_store.record_by_client_id(client_id) is not None
@@ -236,7 +235,7 @@ async def test_initiate_pairing_pairs_a_client_held_elsewhere() -> None:
 
 async def test_initiate_pairing_raises_the_client_abort() -> None:
     """A pairing dial the client aborts raises its abort reason and stores no record."""
-    async with _held_elsewhere(ConnectionReason.DISCOVERY) as (_client, client_id, pairing, _url):
+    async with _held_elsewhere() as (_client, client_id, pairing, _url):
         async with asyncio.timeout(5):
             with pytest.raises(RemotePairingAbortError) as excinfo:
                 await pairing.initiate_pairing(client_id, _static_code_attempt("87654321"))
@@ -247,7 +246,7 @@ async def test_initiate_pairing_raises_the_client_abort() -> None:
 async def test_pairing_refused_by_a_held_client_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A pairing dial refused with concurrent_attempt keeps the client past the cleanup delay."""
     monkeypatch.setattr(client_module, "CLIENT_CLEANUP_DELAY", 0.1)
-    async with _held_elsewhere(ConnectionReason.PLAYBACK) as (_client, client_id, pairing, _url):
+    async with _held_elsewhere(holder_for_playback=True) as (_client, client_id, pairing, _url):
         async with asyncio.timeout(5):
             with pytest.raises(RemotePairingAbortError) as excinfo:
                 await pairing.initiate_pairing(
@@ -264,7 +263,7 @@ async def test_pairing_refused_by_a_held_client_keeps_it(monkeypatch: pytest.Mon
 
 async def test_cancelled_initiate_pairing_closes_its_dial() -> None:
     """Cancelling a pairing that dialed the client closes that dial."""
-    async with _held_elsewhere(ConnectionReason.DISCOVERY, opens_window=False) as (
+    async with _held_elsewhere(opens_window=False) as (
         _client,
         client_id,
         pairing,
@@ -282,7 +281,7 @@ async def test_cancelled_initiate_pairing_closes_its_dial() -> None:
 
 async def test_end_pairing_aborts_a_pairing_dial() -> None:
     """``end_pairing`` aborts a pairing that runs on its dial with ``user_cancelled``."""
-    async with _held_elsewhere(ConnectionReason.DISCOVERY, opens_window=False) as (
+    async with _held_elsewhere(opens_window=False) as (
         client,
         client_id,
         pairing,

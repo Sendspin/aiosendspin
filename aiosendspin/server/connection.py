@@ -97,7 +97,6 @@ from aiosendspin.models.types import (
     Activity,
     BinaryMessageType,
     ClientMessage,
-    ConnectionReason,
     GoodbyeReason,
     PairAbortReason,
     PairingCodeFormat,
@@ -344,7 +343,7 @@ class SendspinConnection:
 
         Exactly one of `request` (client-initiated) or `wsock_client` (server-initiated)
         must be provided. For server-initiated connections, `url` should be provided
-        for connection reason lookup and client URL registration, and
+        for playback dial lookup and client URL registration, and
         ``expected_client_id`` names the client the dial's playback intent is for.
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial.
         """
@@ -1326,20 +1325,9 @@ class SendspinConnection:
             self._pending_first_text = None
             if not await self._ingest_client_hello(client_hello_text):
                 return False
-            connection_reason = (
-                self._server.get_connection_reason(self._url)
-                if self._url is not None
-                else ConnectionReason.DISCOVERY
+            dialed_playback = (
+                self._url is not None and self._server._pop_playback_dial(self._url)  # noqa: SLF001
             )
-            if self._url is not None:
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
-            if connection_reason not in (ConnectionReason.DISCOVERY, ConnectionReason.PLAYBACK):
-                # Legacy clients parse the enum strictly and predate the other reasons.
-                self._logger.debug(
-                    "Clamping connection_reason %s to discovery for a legacy client",
-                    connection_reason.value,
-                )
-                connection_reason = ConnectionReason.DISCOVERY
             await transport.send_str(
                 LegacyServerHelloMessage(
                     payload=LegacyServerHelloPayload(
@@ -1347,7 +1335,7 @@ class SendspinConnection:
                         name=truncate_utf8(self._server.name, FRIENDLY_NAME_MAX_BYTES),
                         version=1,
                         active_roles=self._negotiated_roles,
-                        connection_reason=connection_reason,
+                        connection_reason="playback" if dialed_playback else "discovery",
                     )
                 ).to_json()
             )
@@ -1572,7 +1560,7 @@ class SendspinConnection:
                     "Client at %s changed identity from %s", self._url, self._expected_client_id
                 )
                 # A playback or pairing dial targeted the previous client, not this one.
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
+                self._server._pop_playback_dial(self._url)  # noqa: SLF001
                 if self._dial_pairing_attempt is not None:
                     self._settle_dial_pairing(
                         PairingError("a different client answered at this address")
@@ -1866,14 +1854,9 @@ class SendspinConnection:
             activities.append(Activity.PLAYBACK)
         return activities
 
-    @property
-    def _initial_activities(self) -> list[Activity]:
+    def _initial_activities(self, *, dialed_playback: bool) -> list[Activity]:
         """Activities for the first server/activate, seeded by the dial intent."""
         activities: list[Activity] = []
-        dialed_playback = (
-            self._url is not None
-            and self._server.get_connection_reason(self._url) is ConnectionReason.PLAYBACK
-        )
         if self._playback_capable and (dialed_playback or self._client_in_playback):
             activities.append(Activity.PLAYBACK)
         return activities
@@ -2397,9 +2380,10 @@ class SendspinConnection:
         self._priority_messages.clear()
         awaiting_playback = self._roles_awaiting_playback()
         if self._declared_activities is None:
-            self._declared_activities = self._initial_activities
-            if self._url is not None:
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
+            dialed_playback = (
+                self._url is not None and self._server._pop_playback_dial(self._url)  # noqa: SLF001
+            )
+            self._declared_activities = self._initial_activities(dialed_playback=dialed_playback)
         else:
             previous = self._pairing_activities or self._declared_activities
             self._declared_activities = self._desired_activities

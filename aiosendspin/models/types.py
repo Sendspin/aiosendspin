@@ -238,17 +238,6 @@ class ArtworkSource(Enum):
     """No artwork - channel disabled."""
 
 
-class ConnectionReason(Enum):
-    """Reason for server connection (multi-server support)."""
-
-    DISCOVERY = "discovery"
-    """Server is connecting for general availability (e.g., initial discovery, reconnection)."""
-    PAIRING = "pairing"
-    """Server is performing a pairing handshake."""
-    PLAYBACK = "playback"
-    """Server needs client for active or upcoming playback."""
-
-
 class Activity(Enum):
     """A currently-active purpose on a connection, declared in server/activate."""
 

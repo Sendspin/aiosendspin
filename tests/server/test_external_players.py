@@ -13,7 +13,6 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     AudioCodec,
     BinaryMessageType,
-    ConnectionReason,
     GoodbyeReason,
     PlayerCommand,
     Roles,
@@ -562,15 +561,15 @@ async def test_reclaim_timeout_full_unregisters_disconnected_client(
 
     server.register_client_url("speaker-timeout", "ws://127.0.0.1:9000/sendspin")
 
-    connect_calls: list[tuple[str, ConnectionReason]] = []
+    connect_calls: list[tuple[str, bool]] = []
 
-    def _connect_to_client(url: str, *, connection_reason: ConnectionReason) -> None:
-        connect_calls.append((url, connection_reason))
+    def _connect_to_client(url: str, *, for_playback: bool) -> None:
+        connect_calls.append((url, for_playback))
 
     monkeypatch.setattr(server, "connect_to_client", _connect_to_client)
 
     assert server.reclaim_client_for_playback("speaker-timeout", timeout_s=0.05)
-    assert connect_calls == [("ws://127.0.0.1:9000/sendspin", ConnectionReason.PLAYBACK)]
+    assert connect_calls == [("ws://127.0.0.1:9000/sendspin", True)]
 
     await asyncio.sleep(0.08)
     await _flush_asyncio_callbacks()
@@ -667,7 +666,7 @@ async def test_reclaim_timeout_refreshes_on_repeated_requests(
     monkeypatch.setattr(
         server,
         "connect_to_client",
-        lambda _url, *, connection_reason: None,  # noqa: ARG005
+        lambda _url, *, for_playback: None,  # noqa: ARG005
     )
 
     # Inflated to ~5x the timeout to absorb CI scheduler jitter (#28 in REVIEW.md)
@@ -696,7 +695,7 @@ async def test_reclaim_timeout_cancelled_on_transport_attach(
     monkeypatch.setattr(
         server,
         "connect_to_client",
-        lambda _url, *, connection_reason: None,  # noqa: ARG005
+        lambda _url, *, for_playback: None,  # noqa: ARG005
     )
 
     assert server.reclaim_client_for_playback("speaker-connected", timeout_s=0.05)

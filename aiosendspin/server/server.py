@@ -33,7 +33,7 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 
 from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.core import ClientHelloPayload
-from aiosendspin.models.types import ConnectionReason, GoodbyeReason, PairMethod
+from aiosendspin.models.types import GoodbyeReason, PairMethod
 from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.pairing import (
@@ -172,7 +172,6 @@ class ExternalStreamStartRequest:
 
     client_id: str
     server: SendspinServer
-    connection_reason: ConnectionReason = ConnectionReason.PLAYBACK
 
 
 ExternalStreamStartCallback = Callable[[ExternalStreamStartRequest], None]
@@ -330,7 +329,7 @@ class SendspinServer:
         self._initial_connect_waiters: dict[str, list[asyncio.Future[None]]] = {}
         self._initial_connect_succeeded: set[str] = set()
         self._connection_options: dict[str, _ServerInitiatedConnectionOptions] = {}
-        self._connection_reasons: dict[str, ConnectionReason] = {}  # url → reason
+        self._playback_dials: set[str] = set()
         # Pairing intents handed to an already-running dial task, consumed on its next dial
         # or once its connection completes the handshake.
         self._pending_pairing_attempts: dict[str, PairingAttempt] = {}
@@ -640,7 +639,7 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason = ConnectionReason.DISCOVERY,
+        for_playback: bool = False,
         retry_initial_connection: bool = False,
         # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
         retry_indefinitely: bool = False,  # noqa: ARG002
@@ -664,15 +663,15 @@ class SendspinServer:
         the attempt runs on that connection instead and nothing is dialed. It is dropped when
         that connection is already in a pairing attempt.
 
-        A ``PLAYBACK`` reason applies to the next connection only. Later reconnects use
-        ``DISCOVERY``.
+        ``for_playback`` declares the playback activity on the next connection only. Later
+        reconnects declare activities from the client's live playback state.
         """
         if self._pair_on_existing_connection(url, pairing_attempt):
             return
         self._redial_if_closing(url)
         self._dial(
             url,
-            connection_reason=connection_reason,
+            for_playback=for_playback,
             retry_initial_connection=retry_initial_connection,
             pairing_attempt=pairing_attempt,
         )
@@ -681,13 +680,13 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason,
+        for_playback: bool,
         retry_initial_connection: bool = False,
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
-        self._connection_reasons[url] = connection_reason
+        self._set_playback_dial(url, for_playback=for_playback)
         prev_task = self._connection_tasks.get(url)
         if prev_task is not None:
             if pairing_attempt is not None:
@@ -704,7 +703,7 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason = ConnectionReason.DISCOVERY,
+        for_playback: bool = False,
         retry_initial_connection: bool = False,
         # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
         retry_indefinitely: bool = False,  # noqa: ARG002
@@ -715,7 +714,7 @@ class SendspinServer:
         With ``retry_initial_connection=True`` this waits until the client is reachable or
         the call is cancelled, so callers wanting a deadline must apply their own timeout.
         ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
-        A ``PLAYBACK`` reason applies to the next connection only, and a ``pairing_attempt``
+        ``for_playback`` applies to the next connection only, and a ``pairing_attempt``
         for a connected client runs on its connection, as in ``connect_to_client``.
 
         Raises:
@@ -729,12 +728,10 @@ class SendspinServer:
         self._redial_if_closing(url)
         self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
-        self._connection_reasons[url] = connection_reason
+        self._set_playback_dial(url, for_playback=for_playback)
         if url in self._initial_connect_succeeded:
             if pairing_attempt is not None:
-                self._dial(
-                    url, connection_reason=connection_reason, pairing_attempt=pairing_attempt
-                )
+                self._dial(url, for_playback=for_playback, pairing_attempt=pairing_attempt)
             return
 
         waiter: asyncio.Future[None] = self._loop.create_future()
@@ -1020,14 +1017,16 @@ class SendspinServer:
         """Return retry options for a server-initiated client URL."""
         return self._connection_options.get(url, _ServerInitiatedConnectionOptions())
 
-    def get_connection_reason(self, url: str) -> ConnectionReason:
-        """Get the connection reason for a URL (for use by SendspinConnection)."""
-        return self._connection_reasons.get(url, ConnectionReason.DISCOVERY)
+    def _set_playback_dial(self, url: str, *, for_playback: bool) -> None:
+        if for_playback:
+            self._playback_dials.add(url)
+        else:
+            self._playback_dials.discard(url)
 
-    def _consume_playback_reason(self, url: str) -> None:
-        """Downgrade a playback connection reason to discovery once a connection used it."""
-        if self._connection_reasons.get(url) is ConnectionReason.PLAYBACK:
-            self._connection_reasons[url] = ConnectionReason.DISCOVERY
+    def _pop_playback_dial(self, url: str) -> bool:
+        dialed = url in self._playback_dials
+        self._playback_dials.discard(url)
+        return dialed
 
     def register_client_url(self, client_id: str, url: str) -> None:
         """Record the URL used to connect to a client.
@@ -1074,7 +1073,7 @@ class SendspinServer:
         if url is None:
             return False
 
-        self.connect_to_client(url, connection_reason=ConnectionReason.PLAYBACK)
+        self.connect_to_client(url, for_playback=True)
         if timeout_s > 0:
             self._schedule_reclaim_timeout(client_id, timeout_s)
         else:
@@ -1111,7 +1110,7 @@ class SendspinServer:
     def disconnect_from_client(self, url: str) -> None:
         """Disconnect a server-initiated connection previously established via connect_to_client."""
         self._connection_options.pop(url, None)
-        self._connection_reasons.pop(url, None)
+        self._playback_dials.discard(url)
         self._initial_connect_succeeded.discard(url)
         connection_task = self._connection_tasks.pop(url, None)
         if connection_task is not None:
@@ -1357,7 +1356,7 @@ class SendspinServer:
             self._settle_pairing_attempt(pending_attempt, unused_error)
         self._initial_connect_succeeded.discard(url)
         self._connection_options.pop(url, None)
-        self._connection_reasons.pop(url, None)
+        self._playback_dials.discard(url)
 
     async def start_server(  # noqa: PLR0915
         self,
@@ -1633,7 +1632,7 @@ class SendspinServer:
                 url,
             )
         self._mdns_client_urls[name] = url
-        self._dial(url, connection_reason=self.get_connection_reason(url))
+        self._dial(url, for_playback=url in self._playback_dials)
 
     def _redial_moved_mdns_client(self, url: str) -> bool:
         """Dial a discovered client at its new address once ``url`` is no longer advertised."""
@@ -1655,7 +1654,7 @@ class SendspinServer:
             self._claim_client_url(client_id, new_url)
         self._dial(
             new_url,
-            connection_reason=self.get_connection_reason(url),
+            for_playback=url in self._playback_dials,
             retry_initial_connection=True,
         )
         return True
