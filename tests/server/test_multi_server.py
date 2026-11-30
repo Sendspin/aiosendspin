@@ -49,7 +49,7 @@ from aiosendspin.noise.trust_store import (
     PskCategory,
     ResolvedPsk,
     ServerPairingStore,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from aiosendspin.noise.wire import EncryptedWebSocket, QueuedEncryptedWebSocket
 from aiosendspin.server.client import SendspinClient
@@ -934,7 +934,7 @@ class TestEncryptedActivities:
         assert activates[-1].payload.activities == []
 
     @pytest.mark.asyncio
-    async def test_sentinel_untrusted_declares_no_roles(self, mock_server: _MockServer) -> None:
+    async def test_sentinel_unapproved_declares_no_roles(self, mock_server: _MockServer) -> None:
         """A Sentinel client the server hasn't trusted activates no roles."""
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(
@@ -948,10 +948,10 @@ class TestEncryptedActivities:
         assert activate["active_roles"] == []
 
     @pytest.mark.asyncio
-    async def test_sentinel_trusted_activates_roles(self, mock_server: _MockServer) -> None:
+    async def test_sentinel_approved_activates_roles(self, mock_server: _MockServer) -> None:
         """A trusted Sentinel client that admits unpaired access gets its roles provisioned."""
-        await mock_server.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id="client-1")
+        await mock_server.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id="client-1")
         )
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(
@@ -964,12 +964,12 @@ class TestEncryptedActivities:
         assert activate["active_roles"] == [Roles.PLAYER.value]
 
     @pytest.mark.asyncio
-    async def test_sentinel_trusted_but_client_disables_unpaired(
+    async def test_sentinel_approved_but_client_disables_unpaired(
         self, mock_server: _MockServer
     ) -> None:
         """A trusted client that itself refuses unpaired access gets no roles."""
-        await mock_server.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id="client-1")
+        await mock_server.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id="client-1")
         )
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(

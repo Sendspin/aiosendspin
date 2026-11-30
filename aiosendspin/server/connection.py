@@ -420,7 +420,7 @@ class SendspinConnection:
         self._hello_description = ""
         self._negotiated_roles: list[str] = []
         self._client: SendspinClient | None = None
-        self._trusted_unpaired = False
+        self._unpaired_approved = False
         self._approved_role_families: frozenset[str] = frozenset()
         self._credential_mismatch = False
         self._moved_off_record = False
@@ -1552,7 +1552,7 @@ class SendspinConnection:
                 clean_peer_text(", ".join(unimplemented), _MAX_LOGGED_PEER_TEXT),
             )
 
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
 
         if self._client is None:
             if self._url is not None and self._expected_client_id not in (None, client_id):
@@ -1755,14 +1755,14 @@ class SendspinConnection:
 
     async def _admit_legacy_client_id(self, client_id: str) -> bool:
         """Whether an unauthenticated (legacy) hello may claim ``client_id``."""
-        # A paired, pairing-staged, or trusted-unpaired client has proven it can
+        # A paired, pairing-staged, or approved unpaired client has proven it can
         # connect encrypted (its static key authenticated the Noise handshake);
         # never admit it unencrypted (downgrade protection).
         store = self._server.pairing_store
         if (
             await store.record_by_client_id(client_id) is not None
             or await store.staged_pairing_psk(client_id) is not None
-            or await store.trusted_unpaired(client_id) is not None
+            or await store.unpaired_approval(client_id) is not None
         ):
             self._logger.error(
                 "Rejecting unencrypted connection claiming known client %s", client_id
@@ -1788,7 +1788,7 @@ class SendspinConnection:
         # Legacy-generation clients admit only ['pairing'] on the pairing PSK.
         if self._noise_psk.category is PskCategory.PAIRING and self._legacy_hello:
             return False
-        return self._client_info.unpaired_access.enabled and self._trusted_unpaired
+        return self._client_info.unpaired_access.enabled and self._unpaired_approved
 
     def _roles_awaiting_playback(self) -> list[Role]:
         if self._client is None:
@@ -2366,7 +2366,7 @@ class SendspinConnection:
         self._noise_psk = result.psk
         self._handshake_hash = result.handshake_hash
         self._pairing_index = 0
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
         # DEPRECATED(spec-pr-287): remove in aiosendspin <version>
         if self._expects_rehandshake_hellos:
             return await self._send_server_hello_and_recv(transport)
@@ -2467,8 +2467,8 @@ class SendspinConnection:
         # Lenient: start the roles without their state.
         self._release_roles(held)
 
-    async def refresh_trusted_unpaired(self) -> None:
-        """Re-read the trusted-unpaired approval and re-activate roles.
+    async def refresh_unpaired_approval(self) -> None:
+        """Re-read the unpaired approval and re-activate roles.
 
         During pairing a grant takes effect when pairing ends, and a revocation ends pairing.
         On connect a revocation also waits for pairing to end.
@@ -2477,14 +2477,14 @@ class SendspinConnection:
             return
         if self._client is None:
             return
-        was_trusted = self._trusted_unpaired
+        had_approval = self._unpaired_approved
         was_approved = self._approved_role_families
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
         if self._declared_activities is None:
             return  # The first server/activate reads the reloaded approval.
         if self._in_pairing:
             # A server/activate would cancel the attempt; the one ending pairing carries the change.
-            if (was_trusted and not self._trusted_unpaired) or (
+            if (had_approval and not self._unpaired_approved) or (
                 was_approved - self._approved_role_families
             ):
                 await self.end_pairing()
@@ -2492,14 +2492,14 @@ class SendspinConnection:
         self._declared_activities = self._desired_activities
         self._send_activation(self._roles_to_activate)
 
-    async def _reload_trusted_unpaired(self) -> None:
-        """Re-read the client's trusted-unpaired approval; a long-term PSK leaves it unchanged."""
+    async def _reload_unpaired_approval(self) -> None:
+        """Re-read the client's unpaired approval; a long-term PSK leaves it unchanged."""
         if self._noise_psk is None or self._noise_psk.category is PskCategory.LONG_TERM:
             return
         assert self._client_id is not None
-        trusted = await self._server.pairing_store.trusted_unpaired(self._client_id)
-        self._trusted_unpaired = trusted is not None
-        self._approved_role_families = trusted.approved_roles if trusted else frozenset()
+        approval = await self._server.pairing_store.unpaired_approval(self._client_id)
+        self._unpaired_approved = approval is not None
+        self._approved_role_families = approval.approved_roles if approval else frozenset()
 
     def unpair(self) -> None:
         """Tell the client to drop this server's pairing record (it then closes)."""

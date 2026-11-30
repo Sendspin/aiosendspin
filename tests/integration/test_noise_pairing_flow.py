@@ -85,7 +85,7 @@ from aiosendspin.noise.trust_store import (
     ResolvedPsk,
     ServerPairingRecord,
     StagedPairingPsk,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from aiosendspin.noise.wire import EncryptedWebSocket
 from aiosendspin.server import connection as connection_module
@@ -448,10 +448,10 @@ async def test_transition_mode_rejects_pairing_staged_client() -> None:
     assert server.get_client("legacy-client") is None
 
 
-async def test_transition_mode_rejects_trusted_unpaired_client() -> None:
-    """A legacy hello claiming a trusted-unpaired client_id is refused."""
+async def test_transition_mode_rejects_approved_unpaired_client() -> None:
+    """A legacy hello claiming an approved unpaired client_id is refused."""
     store = InMemoryServerPairingStore()
-    await store.add_trusted_unpaired(TrustedUnpairedClient(client_id="legacy-client"))
+    await store.add_unpaired_approval(UnpairedApproval(client_id="legacy-client"))
     server = _make_server(store, allow_unencrypted=True)
     async with (
         _serve(server) as url,
@@ -616,7 +616,7 @@ def _server_active_role_count(server: SendspinServer, client_id: str) -> int:
     return len(client.active_roles) if client is not None else 0
 
 
-async def test_unpaired_sentinel_untrusted_activates_no_roles() -> None:
+async def test_unpaired_sentinel_unapproved_activates_no_roles() -> None:
     """Sentinel client, client-side unpaired access on, server offers neither → no roles."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
@@ -636,11 +636,11 @@ async def test_unpaired_sentinel_untrusted_activates_no_roles() -> None:
             await client.disconnect()
 
 
-async def test_trust_unpaired_before_connect_activates_roles() -> None:
-    """A client pinned as trusted-unpaired while offline is admitted on connect."""
+async def test_approve_unpaired_before_connect_activates_roles() -> None:
+    """A client approved for unpaired access while offline is admitted on connect."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
     async with _serve(server) as url:
         client = make_sdk_client(
             identity=identity,
@@ -653,27 +653,27 @@ async def test_trust_unpaired_before_connect_activates_roles() -> None:
             assert _server_active_role_count(server, identity.peer_id) == 1
         finally:
             await client.disconnect()
-    trusted = await server.pairing_store.list_trusted_unpaired()
+    trusted = await server.pairing_store.list_unpaired_approvals()
     assert [c.client_id for c in trusted] == [identity.peer_id]
 
 
-async def test_trust_unpaired_without_approved_roles_keeps_them() -> None:
-    """A plain trust_unpaired keeps approved role families, and an explicit set replaces them."""
+async def test_approve_unpaired_without_approved_roles_keeps_them() -> None:
+    """A plain approve_unpaired keeps approved role families, and an explicit set replaces them."""
     server = _make_server(InMemoryServerPairingStore())
-    await server.trust_unpaired("c", approved_roles={"source"})
-    await server.trust_unpaired("c")
-    trusted = await server.pairing_store.trusted_unpaired("c")
+    await server.approve_unpaired("c", approved_roles={"source"})
+    await server.approve_unpaired("c")
+    trusted = await server.pairing_store.unpaired_approval("c")
     assert trusted is not None
     assert trusted.approved_roles == {"source"}
 
-    await server.trust_unpaired("c", approved_roles=set())
-    trusted = await server.pairing_store.trusted_unpaired("c")
+    await server.approve_unpaired("c", approved_roles=set())
+    trusted = await server.pairing_store.unpaired_approval("c")
     assert trusted is not None
     assert trusted.approved_roles == frozenset()
 
 
-async def test_live_trust_then_untrust_toggles_roles() -> None:
-    """trust_unpaired/untrust_unpaired re-activate a live Sentinel session without reconnect."""
+async def test_live_approve_then_revoke_toggles_roles() -> None:
+    """approve_unpaired/revoke_unpaired re-activate a live Sentinel session without reconnect."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
     async with _serve(server) as url:
@@ -686,19 +686,19 @@ async def test_live_trust_then_untrust_toggles_roles() -> None:
         try:
             await client.connect(url)
             assert _server_active_role_count(server, identity.peer_id) == 0
-            await server.trust_unpaired(identity.peer_id)
+            await server.approve_unpaired(identity.peer_id)
             assert _server_active_role_count(server, identity.peer_id) == 1
-            await server.untrust_unpaired(identity.peer_id)
+            await server.revoke_unpaired(identity.peer_id)
             assert _server_active_role_count(server, identity.peer_id) == 0
         finally:
             await client.disconnect()
 
 
-async def test_trusted_client_still_blocked_when_client_disables_unpaired() -> None:
+async def test_approved_client_still_blocked_when_client_disables_unpaired() -> None:
     """A trusted client that itself refuses unpaired access gets no roles (client guard wins)."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
     async with _serve(server) as url:
         client = make_sdk_client(
             identity=identity,
@@ -1762,13 +1762,13 @@ async def test_revoking_approval_during_a_failed_dial_pairing_admits_no_playback
     """Approval revoked while a pairing dial runs is honored when the attempt fails."""
     server = _make_server(InMemoryServerPairingStore())
     client_identity = Identity.generate()
-    await server.trust_unpaired(client_identity.peer_id)
+    await server.approve_unpaired(client_identity.peer_id)
     shown: asyncio.Queue[str] = asyncio.Queue()
     asked = asyncio.Event()
 
     async def provide() -> str:
         await shown.get()
-        await server.untrust_unpaired(client_identity.peer_id)
+        await server.revoke_unpaired(client_identity.peer_id)
         asked.set()
         return "12x456"
 
@@ -3090,7 +3090,7 @@ async def test_message_under_new_keys_before_the_activation_is_flagged(
                     state_handled.set()
 
             conn._handle_message = tracking_handle_message  # type: ignore[method-assign]  # noqa: SLF001
-            reload_trusted_unpaired = conn._reload_trusted_unpaired  # noqa: SLF001
+            reload_unpaired_approval = conn._reload_unpaired_approval  # noqa: SLF001
 
             async def reload_after_client_state() -> None:
                 # Runs in the re-handshake after the key swap, before the server/activate.
@@ -3101,9 +3101,9 @@ async def test_message_under_new_keys_before_the_activation_is_flagged(
                         ClientStateMessage(payload=ClientStatePayload(available=True)).to_json()
                     )
                     await state_handled.wait()
-                await reload_trusted_unpaired()
+                await reload_unpaired_approval()
 
-            conn._reload_trusted_unpaired = reload_after_client_state  # type: ignore[method-assign]  # noqa: SLF001
+            conn._reload_unpaired_approval = reload_after_client_state  # type: ignore[method-assign]  # noqa: SLF001
             await conn.initiate_pairing(attempt)
 
             assert any(reason in message for message in caplog.messages)
@@ -3645,7 +3645,7 @@ async def test_unconsumed_pair_init_of_a_cancelled_attempt_blocks_the_legacy_fal
             await client.disconnect()
 
 
-async def test_pairing_finalize_clears_staged_and_trusted_unpaired() -> None:
+async def test_pairing_finalize_clears_staged_and_unpaired_approval() -> None:
     """A finalized pairing removes the client's staged Pairing PSK and unpaired-trust grant."""
     server_store = InMemoryServerPairingStore()
     server = _make_server(server_store)
@@ -3658,9 +3658,7 @@ async def test_pairing_finalize_clears_staged_and_trusted_unpaired() -> None:
     await server_store.stage_pairing_psk(
         client_identity.peer_id, StagedPairingPsk(psk_id=psk_id, psk=pairing)
     )
-    await server_store.add_trusted_unpaired(
-        TrustedUnpairedClient(client_id=client_identity.peer_id)
-    )
+    await server_store.add_unpaired_approval(UnpairedApproval(client_id=client_identity.peer_id))
 
     async with _serve(server) as url:
         client = make_sdk_client(
@@ -3674,7 +3672,7 @@ async def test_pairing_finalize_clears_staged_and_trusted_unpaired() -> None:
             await _await_paired_session(client)
             assert await server_store.record_by_client_id(client_identity.peer_id) is not None
             assert await server_store.staged_pairing_psk(client_identity.peer_id) is None
-            assert await server_store.trusted_unpaired(client_identity.peer_id) is None
+            assert await server_store.unpaired_approval(client_identity.peer_id) is None
         finally:
             await client.disconnect()
 
@@ -3775,8 +3773,8 @@ async def test_live_pairing_keeps_the_writer_running_during_exchange() -> None:
                 during["writer_running"] = conn._writer_task is not None  # noqa: SLF001
                 # A refresh that changes nothing leaves the attempt alone, and an approval
                 # granted now waits for the end of pairing instead of cancelling it.
-                await conn.refresh_trusted_unpaired()
-                await server.trust_unpaired(client_identity.peer_id)
+                await conn.refresh_unpaired_approval()
+                await server.approve_unpaired(client_identity.peer_id)
                 replies = time_replies
                 await sdk_conn._send_time_message()  # noqa: SLF001
                 await _wait_until(lambda: time_replies > replies)
@@ -3919,7 +3917,7 @@ async def test_live_pairing_runs_alongside_playback() -> None:
     """A playing unpaired client pairs without leaving its group, stream or roles."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
     code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     suspended: list[bool] = []
 
@@ -3975,8 +3973,8 @@ async def test_stream_started_during_pairing_waits_for_playback(trigger: str) ->
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
     other_identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
-    await server.trust_unpaired(other_identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
+    await server.approve_unpaired(other_identity.peer_id)
     code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
 
@@ -4068,7 +4066,7 @@ async def test_revoking_approval_mid_attempt_ends_pairing() -> None:
     """A revoked unpaired approval ends the attempt and withdraws playback and roles."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
     waiting = asyncio.Event()
 
     async def display(_pairing_code: str | None, **_kwargs: object) -> None:
@@ -4102,7 +4100,7 @@ async def test_revoking_approval_mid_attempt_ends_pairing() -> None:
             )
             await asyncio.wait_for(waiting.wait(), timeout=5)
 
-            await server.untrust_unpaired(identity.peer_id)
+            await server.revoke_unpaired(identity.peer_id)
 
             with pytest.raises(PairingAbortError):
                 await attempt
@@ -4119,7 +4117,7 @@ async def test_live_pairing_quiesces_a_legacy_generation_client() -> None:
     """A client on the previous wire generation leaves playback and its roles for pairing."""
     server = _make_server(InMemoryServerPairingStore())
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
     code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     build_client_hello = SdkConnection._build_client_hello  # noqa: SLF001
 
@@ -4553,14 +4551,14 @@ async def test_pairing_queued_on_a_connecting_dial_runs_on_it(
     )
     in_hello = asyncio.Event()
     release_hello = asyncio.Event()
-    reload_trusted_unpaired = SendspinConnection._reload_trusted_unpaired  # noqa: SLF001
+    reload_unpaired_approval = SendspinConnection._reload_unpaired_approval  # noqa: SLF001
 
     async def gated_reload(self: SendspinConnection) -> None:
         in_hello.set()
         await release_hello.wait()
-        await reload_trusted_unpaired(self)
+        await reload_unpaired_approval(self)
 
-    monkeypatch.setattr(SendspinConnection, "_reload_trusted_unpaired", gated_reload)
+    monkeypatch.setattr(SendspinConnection, "_reload_unpaired_approval", gated_reload)
     sdk = make_sdk_client(
         identity=identity, pairing_store=client_store, client_name="c", roles=[Roles.CONTROLLER]
     )
@@ -5237,9 +5235,9 @@ async def test_forgetting_a_mismatched_client_reactivates_it_in_place() -> None:
         try:
             await client.connect(url)
             conn = await _find_connection_by_client_id(server, identity.peer_id)
-            await server.trust_unpaired(identity.peer_id)
+            await server.approve_unpaired(identity.peer_id)
 
-            # Trusted-unpaired alone cannot lift the hold while the record stands.
+            # An unpaired approval alone cannot lift the hold while the record stands.
             assert conn._credential_mismatch is True  # noqa: SLF001
             assert conn._roles_to_activate == []  # noqa: SLF001
 
@@ -5329,7 +5327,7 @@ async def test_moving_onto_a_pairing_psk_keeps_the_playback_hold() -> None:
             conn = await _find_connection_by_client_id(server, identity.peer_id)
             # Granted for an ordinary unpaired client and never revoked; it must not
             # become the thing that admits playback once the hold is lost.
-            await server.trust_unpaired(identity.peer_id)
+            await server.approve_unpaired(identity.peer_id)
             assert conn._credential_mismatch is True  # noqa: SLF001
 
             with patch.object(connection_module, "run_pairing_psk_server", _observe_then_run):
@@ -5393,7 +5391,7 @@ async def test_an_aborted_attempt_off_a_long_term_session_admits_no_playback() -
         try:
             await client.connect(url)
             conn = await _find_connection_by_client_id(server, identity.peer_id)
-            await server.trust_unpaired(identity.peer_id)
+            await server.approve_unpaired(identity.peer_id)
             assert _server_active_role_count(server, identity.peer_id) == 1
             during: list[tuple[PskCategory | None, bool, int]] = []
 
@@ -5434,7 +5432,7 @@ async def test_pairing_attempts_that_abort_never_admit_playback() -> None:
 
     Two attempts of different methods walk the session onto a Pairing PSK and back to the
     Sentinel without replacing the record. Landing back on the Sentinel with a standing
-    trusted-unpaired grant is where a lost hold would show up as playback.
+    unpaired approval is where a lost hold would show up as playback.
     """
     server_store = InMemoryServerPairingStore()
     server = _make_server(server_store)
@@ -5473,7 +5471,7 @@ async def test_pairing_attempts_that_abort_never_admit_playback() -> None:
         try:
             await client.connect(url)
             conn = await _find_connection_by_client_id(server, identity.peer_id)
-            await server.trust_unpaired(identity.peer_id)
+            await server.approve_unpaired(identity.peer_id)
             assert conn._credential_mismatch is True  # noqa: SLF001
 
             with _client_aborts_pairing_psk(), pytest.raises(PairingAbortError):
@@ -5501,9 +5499,9 @@ async def test_pairing_attempts_that_abort_never_admit_playback() -> None:
                     )
                 )
 
-            # Back where trusted-unpaired admits playback, with the record still unusable.
+            # Back where the unpaired approval admits playback, with the record still unusable.
             assert conn._noise_psk.category is PskCategory.SENTINEL  # noqa: SLF001
-            assert conn._trusted_unpaired is True  # noqa: SLF001
+            assert conn._unpaired_approved is True  # noqa: SLF001
             assert await server_store.record_by_client_id(identity.peer_id) is not None
             assert conn._playback_capable is False  # noqa: SLF001
             assert conn._roles_to_activate == []  # noqa: SLF001
@@ -5785,12 +5783,12 @@ async def test_repeated_client_hello_during_pairing_is_flagged_not_routed(
             await client.disconnect()
 
 
-async def test_rehandshake_reloads_trusted_unpaired_for_the_new_psk() -> None:
+async def test_rehandshake_reloads_unpaired_approval_for_the_new_psk() -> None:
     """Leaving the long-term PSK re-reads the unpaired-access grant the session now runs under."""
     server_store = InMemoryServerPairingStore()
     server = _make_server(server_store)
     identity = Identity.generate()
-    await server_store.add_trusted_unpaired(TrustedUnpairedClient(client_id=identity.peer_id))
+    await server_store.add_unpaired_approval(UnpairedApproval(client_id=identity.peer_id))
     # Admits unpaired access and holds the Pairing PSK.
     client_store = await _unpaired_enabled_store()
     long_term = generate_psk()
@@ -5818,7 +5816,7 @@ async def test_rehandshake_reloads_trusted_unpaired_for_the_new_psk() -> None:
             await client.connect(url)
             conn = await _find_connection_by_client_id(server, identity.peer_id)
             # A long-term session never reads the grant.
-            assert conn._trusted_unpaired is False  # noqa: SLF001
+            assert conn._unpaired_approved is False  # noqa: SLF001
             await server_store.remove_record(identity.peer_id)
 
             with _client_aborts_pairing_psk(), pytest.raises(PairingAbortError):
@@ -5830,11 +5828,11 @@ async def test_rehandshake_reloads_trusted_unpaired_for_the_new_psk() -> None:
                     )
                 )
             assert conn.psk_category is PskCategory.PAIRING
-            assert conn._trusted_unpaired is True  # noqa: SLF001
+            assert conn._unpaired_approved is True  # noqa: SLF001
 
             # Once the record is gone, the grant alone admits playback on the Pairing PSK.
             conn.forget_credential_mismatch()
-            await conn.refresh_trusted_unpaired()
+            await conn.refresh_unpaired_approval()
             assert conn._playback_capable is True  # noqa: SLF001
             assert _server_active_role_count(server, identity.peer_id) == 1
         finally:

@@ -820,7 +820,7 @@ async def _commit_finalize(
             await ws.send_str(ServerPairFinalizeMessage().to_json())
             # The new record supersedes the client's lesser grants.
             await store.unstage_pairing_psk(client_id)
-            await store.remove_trusted_unpaired(client_id)
+            await store.remove_unpaired_approval(client_id)
     except TimeoutError as exc:
         raise PairingError("completing the stored pairing record timed out") from exc
     return record

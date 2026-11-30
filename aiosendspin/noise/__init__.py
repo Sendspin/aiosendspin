@@ -84,7 +84,7 @@ from .trust_store import (
     ServerPairingRecord,
     ServerPairingStore,
     StagedPairingPsk,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from .wire import EncryptedWebSocket, RawWebSocket
 
@@ -143,7 +143,7 @@ __all__ = [
     "ServerPairingRecord",
     "ServerPairingStore",
     "StagedPairingPsk",
-    "TrustedUnpairedClient",
+    "UnpairedApproval",
     "b64url_decode",
     "b64url_encode",
     "decode_pairing_code_token",

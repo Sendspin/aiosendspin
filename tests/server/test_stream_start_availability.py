@@ -33,7 +33,7 @@ from tests.server.test_role_activation import (
     _client,
     _connect,
     _hello,
-    _set_trusted,
+    _set_approved,
 )
 
 _FORMAT = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
@@ -390,7 +390,7 @@ async def test_first_state_after_roles_activate_leaves_a_solo_group_playing(
         lambda _client_id: False,
         raising=False,
     )
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=True)
     group = _client(conn).group
     stream = group.start_stream()
 
