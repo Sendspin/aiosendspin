@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
-from aiosendspin.models.types import RepeatMode
 from aiosendspin.util import truncate_utf8
 
 TEXT_MAX_BYTES = 255
@@ -35,12 +34,6 @@ class Metadata:
     """Release year of the current media."""
     track: int | None = None
     """Track number of the current media."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    repeat: RepeatMode | None = None
-    """Ignored. Use `ControllerGroupRole.set_repeat` instead."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    shuffle: bool | None = None
-    """Ignored. Use `ControllerGroupRole.set_shuffle` instead."""
 
     # Progress fields:
     # A track_progress requires a playback_speed; progress is sent whenever both are set

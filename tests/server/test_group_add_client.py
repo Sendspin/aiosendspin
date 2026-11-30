@@ -32,7 +32,6 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
-    visualizer_pitch_enabled: bool = True
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002

@@ -35,7 +35,6 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
-    visualizer_pitch_enabled: bool = True
     allow_noncompliant_clients: bool = True
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
