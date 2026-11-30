@@ -425,7 +425,7 @@ class SendspinClient:
 
         for group in all_groups:
             client_count = len(group.clients)
-            is_playing = group.state == PlaybackStateType.PLAYING
+            is_playing = group.playback_state == PlaybackStateType.PLAYING
             if client_count > 1 and is_playing:
                 if any(has_role_family("player", c.negotiated_role_ids) for c in group.clients):
                     multi_client_playing.append(group)

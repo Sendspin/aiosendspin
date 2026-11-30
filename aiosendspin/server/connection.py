@@ -1805,7 +1805,8 @@ class SendspinConnection:
     def _client_in_playback(self) -> bool:
         """Whether the client's group is in active/upcoming (non-stopped) playback."""
         return (
-            self._client is not None and self._client.group.state is not PlaybackStateType.STOPPED
+            self._client is not None
+            and self._client.group.playback_state is not PlaybackStateType.STOPPED
         )
 
     @property

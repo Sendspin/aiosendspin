@@ -374,7 +374,7 @@ async def test_initial_unavailable_state_leaves_a_solo_group_playing(
     )
 
     assert not _client(conn).available
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
     stream.stop()
 
 
@@ -399,7 +399,7 @@ async def test_first_state_after_roles_activate_leaves_a_solo_group_playing(
     )
 
     assert not _client(conn).available
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
     stream.stop()
 
 

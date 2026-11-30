@@ -62,7 +62,7 @@ async def test_credential_mismatch_activates_no_roles() -> None:
 def _put_group_in_playback(conn: SendspinConnection) -> None:
     """Give the connection a client whose group is playing, so playback is warranted."""
     client = MagicMock()
-    client.group.state = PlaybackStateType.PLAYING
+    client.group.playback_state = PlaybackStateType.PLAYING
     conn._client = client  # noqa: SLF001
 
 

@@ -53,7 +53,7 @@ class SendspinGroup:
     """Reference to the SendspinServer instance."""
     _event_cbs: list[Callable[[SendspinGroup, GroupEvent], None]]
     """List of event callbacks for this group."""
-    _current_state: PlaybackStateType = PlaybackStateType.STOPPED
+    _playback_state: PlaybackStateType = PlaybackStateType.STOPPED
     """Current playback state of the group."""
     _group_id: str
     """Unique identifier for this group."""
@@ -212,7 +212,7 @@ class SendspinGroup:
         """Build a group/update carrying this group's current state."""
         return GroupUpdateServerMessage(
             GroupUpdateServerPayload(
-                playback_state=self._current_state,
+                playback_state=self._playback_state,
                 group_id=self.group_id,
                 group_name=truncate_utf8(self.group_name, FRIENDLY_NAME_MAX_BYTES),
             )
@@ -256,10 +256,10 @@ class SendspinGroup:
 
     def _set_playback_state(self, new_state: PlaybackStateType) -> None:
         """Set playback state and notify listeners/clients when it changes."""
-        if self._current_state == new_state:
+        if self._playback_state == new_state:
             return
 
-        self._current_state = new_state
+        self._playback_state = new_state
         self._signal_event(GroupStateChangedEvent(new_state))
         self._send_group_update_to_clients()
 
@@ -281,7 +281,7 @@ class SendspinGroup:
 
         async with self._playback_lock:
             active = self._push_stream is not None and not self._push_stream.is_stopped
-            needs_cleanup = self._current_state != PlaybackStateType.STOPPED
+            needs_cleanup = self._playback_state != PlaybackStateType.STOPPED
 
             if not active and not needs_cleanup:
                 return False
@@ -419,9 +419,9 @@ class SendspinGroup:
         self._publish_if_name_changed(previous)
 
     @property
-    def state(self) -> PlaybackStateType:
+    def playback_state(self) -> PlaybackStateType:
         """Current playback state of the group."""
-        return self._current_state
+        return self._playback_state
 
     async def remove_client(self, client: SendspinClient) -> None:
         """
@@ -479,7 +479,7 @@ class SendspinGroup:
         STOPPED group has nothing buffered, so no stream/end is sent (sending one
         would tear a client down right before it rejoins another group's stream).
         """
-        was_playing = self._current_state != PlaybackStateType.STOPPED
+        was_playing = self._playback_state != PlaybackStateType.STOPPED
         had_active_stream = self.has_active_stream
         await self.stop()
         if was_playing and not had_active_stream:

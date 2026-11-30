@@ -53,10 +53,10 @@ class GroupRoleEvent(GroupEvent):
 
 @dataclass
 class GroupStateChangedEvent(GroupEvent):
-    """Group state has changed."""
+    """Group playback state has changed."""
 
-    state: PlaybackStateType
-    """The new group state."""
+    playback_state: PlaybackStateType
+    """The new group playback state."""
 
 
 @dataclass
