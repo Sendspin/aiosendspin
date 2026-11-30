@@ -49,7 +49,6 @@ from .types import (
     SECRET_LOCATIONS,
     Activity,
     ClientMessage,
-    ConnectionReason,
     GoodbyeReason,
     MediaCommand,
     PairingCodeFormat,
@@ -773,12 +772,13 @@ class LegacyServerHelloPayload(SendspinModel):
     """Friendly name of the server."""
     version: int
     """Version of the core message format (independent of role versions)."""
-    connection_reason: ConnectionReason
+    # DEPRECATED(spec-pr-84): remove in aiosendspin <version>
+    connection_reason: Literal["discovery", "playback"]
     """Reason for this connection (relevant for multi-server environments)."""
     active_roles: list[str]
     """Versioned role IDs active for this client (e.g., 'player@v1')."""
     selected_pair_method: PairMethod | None = None
-    """Pairing method the server picked; present when connection_reason is 'pairing'."""
+    """Pairing method the server picked."""
 
     class Config(SendspinConfig):
         """Config for parsing json messages."""

@@ -41,7 +41,6 @@ from aiosendspin.models.types import (
     Activity,
     AudioCodec,
     ClientMessage,
-    ConnectionReason,
     GoodbyeReason,
     PairAbortReason,
     PairingCodeFormat,
@@ -523,7 +522,7 @@ async def test_dial_admits_legacy_hello_from_a_new_identity_without_playback() -
     server = _make_server(InMemoryServerPairingStore(), allow_unencrypted=True)
     try:
         async with _serve_legacy_peer() as (url, closed, frames):
-            server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+            server._playback_dials.add(url)  # noqa: SLF001
             async with ClientSession() as session, session.ws_connect(url) as wsock:
                 conn = SendspinConnection(
                     server,
@@ -539,7 +538,7 @@ async def test_dial_admits_legacy_hello_from_a_new_identity_without_playback() -
             await asyncio.wait_for(closed.wait(), timeout=5)
             server_hello = json.loads(frames[0])
             assert server_hello["type"] == "server/hello"
-            assert server_hello["payload"]["connection_reason"] == ConnectionReason.DISCOVERY.value
+            assert server_hello["payload"]["connection_reason"] == "discovery"
     finally:
         await server.close()
 

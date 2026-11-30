@@ -40,7 +40,6 @@ from aiosendspin.models.types import (
     ArtworkSource,
     AudioCodec,
     BinaryMessageType,
-    ConnectionReason,
     GoodbyeReason,
     PairMethod,
     PictureFormat,
@@ -1064,7 +1063,7 @@ async def _player_syncing_its_clock(
     """Dial a player for playback and start a stream before its first client/state."""
     url = "ws://player:8927/sendspin"
     server = _MockServer(loop=asyncio.get_running_loop(), clock=clock)  # type: ignore[arg-type]
-    server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+    server._playback_dials.add(url)  # noqa: SLF001
     server.request_client_playback_connection = lambda _client_id: True  # type: ignore[attr-defined]
     conn, _fake = await _connect(
         _hello([Roles.PLAYER.value]),
