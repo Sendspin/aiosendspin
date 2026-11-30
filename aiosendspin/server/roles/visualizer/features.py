@@ -1,4 +1,4 @@
-"""Feature extraction for draft visualizer role."""
+"""Feature extraction for the visualizer role."""
 
 from __future__ import annotations
 

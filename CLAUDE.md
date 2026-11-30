@@ -69,7 +69,7 @@ Two-level architecture: **`Role`** (per-connection) and **`GroupRole`** (per-gro
 - Hooks: `on_member_join()`, `on_member_leave()`, `on_client_added()`, `on_client_removed()`
 - Emits events via `emit_group_event()`
 
-**Built-in role families** (each under `server/roles/{family}/`): `player`, `controller`, `metadata`, `artwork`, `color`, `visualizer`, `source`. Each has a `v1.py` (Role impl), and all but `source` have a `group.py` (GroupRole impl). `visualizer_draft_r1/` keeps the deprecated `visualizer@_draft_r1` wire working.
+**Built-in role families** (each under `server/roles/{family}/`): `player`, `controller`, `metadata`, `artwork`, `color`, `visualizer`, `source`. Each has a `v1.py` (Role impl), and all but `source` have a `group.py` (GroupRole impl).
 
 **Registration**: Roles auto-register via `ROLE_FACTORIES` / `GROUP_ROLE_FACTORIES` in `server/roles/registry.py`. Negotiation (`server/roles/negotiation.py`) picks the first mutually supported role per family from the client's `client/hello`.
 

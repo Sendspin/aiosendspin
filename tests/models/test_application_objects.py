@@ -187,14 +187,10 @@ def test_hello_application_objects_cannot_be_set_from_the_wire() -> None:
 
 
 def test_hello_application_objects_leave_built_in_keys_alone() -> None:
-    """Legacy keys and the draft visualizer alias still parse beside application objects."""
+    """Legacy keys and the versioned visualizer key still parse beside application objects."""
     wire = HELLO_BASE | {
-        "supported_roles": ["visualizer@_draft_r1", "_ma_local_pairing@v1"],
-        "visualizer@_draft_r1_support": {
-            "types": ["loudness"],
-            "buffer_capacity": 1024,
-            "batch_max": 1,
-        },
+        "supported_roles": ["visualizer@v1", "_ma_local_pairing@v1"],
+        "visualizer@v1_support": {"buffer_capacity": 1024},
         "player_support": {
             "supported_formats": [
                 {"codec": "pcm", "sample_rate": 48000, "bit_depth": 16, "channels": 2}
@@ -206,6 +202,6 @@ def test_hello_application_objects_leave_built_in_keys_alone() -> None:
 
     payload = ClientHelloPayload.from_dict(wire)
 
-    assert payload.visualizer_draft_r1_support is not None
+    assert payload.visualizer_support is not None
     assert payload.legacy_support_keys_used == ["player_support"]
     assert payload.application_objects == {"_ma_local_pairing@v1_support": {"port": 1234}}

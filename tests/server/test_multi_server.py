@@ -522,42 +522,47 @@ class TestEncryptedActivities:
         assert "client-1" not in strict_server._clients  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_strict_server_excludes_draft_visualizer_without_rejecting(self) -> None:
-        """Strict mode does not activate the legacy draft wire, but admits the client."""
+    @pytest.mark.parametrize("allow_noncompliant", [True, False])
+    async def test_server_admits_draft_visualizer_hello_without_visualizer(
+        self, *, allow_noncompliant: bool
+    ) -> None:
+        """A hello still listing visualizer@_draft_r1 is admitted and negotiates its other roles."""
         loop = asyncio.get_running_loop()
-        strict_server = _MockServer(
-            loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=False
+        server = _MockServer(
+            loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=allow_noncompliant
         )
-        raw = orjson.dumps(
+        hello = orjson.dumps(
             {
                 "type": "client/hello",
                 "payload": {
-                    "client_id": "client-1",
                     "name": "client-1",
-                    "version": 1,
-                    "supported_roles": ["visualizer@_draft_r1"],
+                    "supported_roles": ["visualizer@_draft_r1", "player@v1"],
                     "visualizer@_draft_r1_support": {
-                        "buffer_capacity": 1024,
-                        "types": ["loudness"],
+                        "buffer_capacity": 65_536,
+                        "types": ["loudness", "spectrum"],
                         "batch_max": 8,
+                        "spectrum": {
+                            "n_disp_bins": 48,
+                            "scale": "mel",
+                            "f_min": 20,
+                            "f_max": 20_000,
+                            "rate_max": 30,
+                        },
+                    },
+                    "player@v1_support": {
+                        "supported_formats": [
+                            {"codec": "pcm", "channels": 2, "sample_rate": 48000, "bit_depth": 16}
+                        ],
+                        "buffer_capacity": 100_000,
                     },
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
         ).decode()
-        conn = SendspinConnection(strict_server, wsock_client=AsyncMock())
-        psk = generate_psk()
-        conn._client_id = "client-1"  # noqa: SLF001
-        conn._noise_psk = ResolvedPsk(  # noqa: SLF001
-            psk_id=psk_id_for(psk),
-            psk=psk,
-            category=PskCategory.LONG_TERM,
-            counterparty_id="client-1",
-        )
-        conn._transport = _FakeTransport([WSMessage(WSMsgType.TEXT, raw, "")])  # type: ignore[assignment]  # noqa: SLF001
+        conn = self._long_term_connection(server, hello)
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
-        assert "visualizer@_draft_r1" not in conn._negotiated_roles  # noqa: SLF001
+        assert conn._negotiated_roles == ["player@v1"]  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_strict_server_rejects_noncompliant_hello(self) -> None:
@@ -2092,42 +2097,6 @@ class TestCustomRoleSupportParsing:
         assert isinstance(msg, ClientHelloMessage)
         assert msg.payload.artwork_support is None
 
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def test_hello_with_draft_r1_only_parses_and_negotiates(self) -> None:
-        """Legacy `visualizer@_draft_r1` clients are still fully supported.
-
-        Wire-format round-trip: deserialize the hello, then run negotiation and
-        confirm the legacy role is the one that gets activated.
-        """
-        raw = orjson.dumps(
-            {
-                "type": "client/hello",
-                "payload": {
-                    "client_id": "c1",
-                    "name": "Client",
-                    "version": 1,
-                    "supported_roles": ["visualizer@_draft_r1"],
-                    "visualizer@_draft_r1_support": {
-                        "types": ["loudness"],
-                        "buffer_capacity": 65_536,
-                        "spectrum": {
-                            "n_disp_bins": 48,
-                            "scale": "mel",
-                            "f_min": 20,
-                            "f_max": 20000,
-                            "rate_max": 30,
-                        },
-                    },
-                },
-            }
-        ).decode()
-
-        msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
-        assert isinstance(msg, ClientHelloMessage)
-        assert msg.payload.visualizer_draft_r1_support is not None
-        assert msg.payload.visualizer_support is None
-        assert "visualizer@_draft_r1" in negotiate_roles(msg.payload.supported_roles)
-
     def test_hello_with_v2_and_v1_mixed_falls_back_to_v1(self) -> None:
         """When client offers `[v2, v1]` and server knows only v1, v1 is activated.
 
@@ -2180,7 +2149,6 @@ class TestCustomRoleSupportParsing:
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
         assert msg.payload.visualizer_support is None
-        assert msg.payload.visualizer_draft_r1_support is None
         assert negotiate_roles(msg.payload.supported_roles) == []
 
     @pytest.mark.parametrize(

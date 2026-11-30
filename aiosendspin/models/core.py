@@ -66,12 +66,6 @@ from .visualizer import (
     StreamStartVisualizer,
     VisualizerStatePayload,
 )
-from .visualizer_draft_r1 import (
-    ClientHelloVisualizerSupport as ClientHelloVisualizerSupportDraftR1,
-)
-from .visualizer_draft_r1 import (
-    StreamStartVisualizer as StreamStartVisualizerDraftR1,
-)
 
 
 def _has_merge_value(value: Any) -> bool:
@@ -357,11 +351,6 @@ class ClientHelloPayload(SendspinModel):
         ClientHelloVisualizerSupport | None, Alias("visualizer@v1_support")
     ] = None
     """Visualizer support configuration - only if visualizer@v1 role is in supported_roles."""
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    visualizer_draft_r1_support: Annotated[
-        ClientHelloVisualizerSupportDraftR1 | None, Alias("visualizer@_draft_r1_support")
-    ] = None
-    """Visualizer support for clients on the legacy `visualizer@_draft_r1` wire."""
     supported_pair_methods: SupportedPairMethods | None = None
     """Pairing methods this client offers."""
     unpaired_access: UnpairedAccess = field(default_factory=UnpairedAccess)
@@ -406,8 +395,6 @@ class ClientHelloPayload(SendspinModel):
         "player_support": "player@v1_support",
         "artwork_support": "artwork@v1_support",
         "visualizer_support": "visualizer@v1_support",
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        "visualizer_draft_r1_support": "visualizer@_draft_r1_support",
     }
 
     @classmethod
@@ -484,15 +471,6 @@ class ClientHelloPayload(SendspinModel):
             if self.visualizer_support is not None:
                 unlisted.append(Roles.VISUALIZER.value)
             self.visualizer_support = None
-
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        visualizer_draft_supported = "visualizer@_draft_r1" in self.supported_roles
-        if visualizer_draft_supported and self.visualizer_draft_r1_support is None:
-            missing.append("visualizer@_draft_r1")
-        if not visualizer_draft_supported:
-            if self.visualizer_draft_r1_support is not None:
-                unlisted.append("visualizer@_draft_r1")
-            self.visualizer_draft_r1_support = None
 
         # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
         if Roles.SOURCE.value not in self.supported_roles:
@@ -1125,44 +1103,6 @@ class ServerCommandMessage(ServerMessage):
     type: Literal["server/command"] = "server/command"
 
 
-# Shape carried by `StreamStartPayload.visualizer`. The field is typed `Any`
-# so mashumaro defers to the dispatch hooks below, but callers should annotate
-# against this alias for static checking.
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-StreamStartVisualizerLike = StreamStartVisualizer | StreamStartVisualizerDraftR1 | None
-
-
-def _serialize_stream_start_visualizer(value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    if not isinstance(value, (StreamStartVisualizer, StreamStartVisualizerDraftR1)):
-        raise TypeError(
-            "StreamStartPayload.visualizer must be a StreamStartVisualizer, "
-            f"StreamStartVisualizerDraftR1, or None; got {type(value).__name__}"
-        )
-    return value.to_dict()
-
-
-def _deserialize_stream_start_visualizer(
-    value: Any,
-) -> StreamStartVisualizer | StreamStartVisualizerDraftR1 | None:
-    """Pick the visualizer wire schema by its discriminating field.
-
-    The v1 and draft schemas overlap on `types`/`spectrum` and share the
-    class name `StreamStartVisualizer`, so mashumaro's bare-union resolution
-    cannot tell them apart (it yields None / raises for a draft payload).
-    They are distinguished by the required `rate_max` (v1) vs `batch_max`
-    (draft); dispatch explicitly. The field is annotated `Any` so mashumaro
-    defers to these hooks instead of generating union codec.
-    """
-    if not isinstance(value, dict):
-        return None
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    if "batch_max" in value and "rate_max" not in value:
-        return StreamStartVisualizerDraftR1.from_dict(value)
-    return StreamStartVisualizer.from_dict(value)
-
-
 # Server -> Client: stream/start
 @dataclass
 class StreamStartPayload(SendspinModel):
@@ -1174,22 +1114,8 @@ class StreamStartPayload(SendspinModel):
     """Information about the player."""
     artwork: StreamStartArtwork | None = None
     """Artwork information (sent to clients with artwork role)."""
-    # Typed `Any` (rather than `StreamStartVisualizerLike`) so mashumaro defers
-    # to the explicit serialize/deserialize hooks; the bare union cannot
-    # disambiguate the two same-named schemas. The serialize hook rejects
-    # anything other than the alias's members at runtime.
-    visualizer: Any = field(
-        default=None,
-        metadata={
-            "serialize": _serialize_stream_start_visualizer,
-            "deserialize": _deserialize_stream_start_visualizer,
-        },
-    )
-    """Visualizer information (sent to clients with visualizer role).
-
-    Carries the v1 schema by default; legacy clients on `visualizer@_draft_r1`
-    get the draft schema. Roles emit whichever matches their negotiated wire.
-    """
+    visualizer: StreamStartVisualizer | None = None
+    """Visualizer information (sent to clients with visualizer role)."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
 

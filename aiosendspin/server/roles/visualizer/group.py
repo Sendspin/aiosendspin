@@ -21,10 +21,9 @@ class VisualizerGroupRole(GroupRole):
     feeding them in via `append_beat_schedule()`.
 
     The group role is shared across all visualizer wire versions
-    (`visualizer@v1`, `visualizer@_draft_r1`, …). Only members that
-    satisfy `VisualizerRoleProtocol` are treated as beat-capable; older
-    wire versions that lack the protocol attributes are silently
-    skipped.
+    (`visualizer@v1`, …). Only members that satisfy
+    `VisualizerRoleProtocol` are treated as beat-capable; other wire
+    versions that lack the protocol attributes are silently skipped.
     """
 
     role_family = "visualizer"
