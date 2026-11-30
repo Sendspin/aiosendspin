@@ -33,7 +33,6 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 
 from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.core import ClientHelloPayload
-from aiosendspin.models.management import MANAGEMENT_DEPRECATION
 from aiosendspin.models.types import ConnectionReason, GoodbyeReason, PairMethod
 from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
@@ -46,13 +45,7 @@ from aiosendspin.noise.pairing import (
     PairingTimeoutError,
 )
 from aiosendspin.noise.trust_store import ServerPairingStore, TrustedUnpairedClient
-from aiosendspin.util import (
-    FRIENDLY_NAME_MAX_BYTES,
-    create_task,
-    get_local_ip,
-    truncate_utf8,
-    warn_deprecated,
-)
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task, get_local_ip, truncate_utf8
 
 from .client import SendspinClient
 from .connection import SendspinConnection
@@ -676,9 +669,6 @@ class SendspinServer:
         """
         if self._pair_on_existing_connection(url, pairing_attempt):
             return
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if connection_reason is ConnectionReason.MANAGEMENT:
-            warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
         self._redial_if_closing(url)
         self._dial(
             url,
@@ -739,9 +729,6 @@ class SendspinServer:
         self._redial_if_closing(url)
         self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if connection_reason is ConnectionReason.MANAGEMENT:
-            warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
         self._connection_reasons[url] = connection_reason
         if url in self._initial_connect_succeeded:
             if pairing_attempt is not None:
@@ -968,26 +955,6 @@ class SendspinServer:
         If an attempt has already been finalized by the client, it completes as a success instead.
         """
         await self._connection_for(client_id).end_pairing()
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def enable_management(self, client_id: str) -> SendspinConnection:
-        """Enable a management session on a connected client and return its connection.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinServer.enable_management", MANAGEMENT_DEPRECATION)
-        connection = self._connection_for(client_id)
-        connection._set_management(active=True)  # noqa: SLF001
-        return connection
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def disable_management(self, client_id: str) -> None:
-        """End a client's management session, leaving any playback on the connection intact.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinServer.disable_management", MANAGEMENT_DEPRECATION)
-        self._connection_for(client_id)._set_management(active=False)  # noqa: SLF001
 
     async def unpair(self, client_id: str) -> None:
         """Drop the pairing with a connected client: remove our record and tell it to drop its own.
