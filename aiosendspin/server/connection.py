@@ -1108,13 +1108,6 @@ class SendspinConnection:
                 continue
 
             custom_support_key = f"{selected_role}_support"
-            # If the role's support key has a mashumaro-aliased field on
-            # ClientHelloPayload (e.g. legacy `visualizer@_draft_r1` running
-            # alongside the primary `visualizer@v1`), let mashumaro parse it
-            # via the alias and skip the custom-role path so the schema is
-            # picked correctly for the role version.
-            if custom_support_key in ClientHelloPayload._SUPPORT_KEY_ALIASES.values():  # noqa: SLF001
-                continue
             custom_support = payload.get(custom_support_key)
             primary_support_key = (
                 f"{primary_role_id}_support" if primary_role_id is not None else None
@@ -1539,9 +1532,7 @@ class SendspinConnection:
 
         self._client_info = client_info
         self._client_id = client_id
-        self._negotiated_roles = negotiate_roles(
-            client_info.activatable_roles, strict=not self._server.allow_noncompliant_clients
-        )
+        self._negotiated_roles = negotiate_roles(client_info.activatable_roles)
         self._logger = PrefixLoggerAdapter(logger, client_id)
         self._logger.debug("Received client/hello: %s", client_info)
         self._note_client_hello_wire(client_info)

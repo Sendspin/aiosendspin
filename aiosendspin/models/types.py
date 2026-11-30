@@ -128,12 +128,7 @@ class BinaryMessageType(Enum):
 
     # Visualizer role (bits 00010xxx, IDs 16-23):
     VISUALIZATION_LOUDNESS = 16
-    """Loudness frame (Visualizer role, slot 0). Also reused for the legacy
-    `visualizer@_draft_r1` `VISUALIZATION_DATA` blob — same wire byte, the
-    negotiated role's `get_binary_handling` selects the framing."""
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    VISUALIZATION_DATA = 16  # noqa: PIE796
-    """Alias of `VISUALIZATION_LOUDNESS` for the legacy draft_r1 wire."""
+    """Loudness frame (Visualizer role, slot 0)."""
     VISUALIZATION_BEAT = 17
     """Musical beat event (Visualizer role, slot 1)."""
     VISUALIZATION_F_PEAK = 18

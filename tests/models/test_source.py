@@ -74,7 +74,6 @@ def test_hello_preserves_supported_pair_methods_positional_argument() -> None:
         None,
         None,
         None,
-        None,
         pair_methods,
     )
 
