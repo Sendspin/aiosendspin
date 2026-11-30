@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from aiosendspin.clock import ManualClock
-from aiosendspin.models.artwork import ArtworkChannel, ClientStateArtwork
+from aiosendspin.models.artwork import ArtworkChannel, ArtworkStatePayload
 from aiosendspin.models.color import SessionUpdateColor
 from aiosendspin.models.core import ClientStatePayload, ServerStateMessage
 from aiosendspin.models.metadata import SessionUpdateMetadata
@@ -366,7 +366,7 @@ async def _run_artwork_scenario(rng: random.Random) -> None:
         source=ArtworkSource.ALBUM, format=PictureFormat.PNG, width=1, height=1
     )
     role.on_client_state(
-        ClientStatePayload(available=True, artwork=ClientStateArtwork(channels=[channel] * 2))
+        ClientStatePayload(available=True, artwork=ArtworkStatePayload(channels=[channel] * 2))
     )
     # What the group role asks for, per channel.
     intents: list[ScheduledRoleState[bytes]] = [ScheduledRoleState(), ScheduledRoleState()]

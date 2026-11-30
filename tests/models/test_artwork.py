@@ -9,7 +9,7 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_PART_DATA_SIZE,
     ArtworkAnnounce,
     ArtworkChannel,
-    ClientStateArtwork,
+    ArtworkStatePayload,
     StreamArtworkChannelConfig,
     StreamStartArtwork,
     pack_artwork_announce,
@@ -52,7 +52,7 @@ def test_client_state_artwork_channel_requires_fields_unless_none(missing: str) 
 def test_client_state_artwork_rejects_channel_count(count: int) -> None:
     """An artwork object must declare 1-4 channels."""
     with pytest.raises(ValueError, match="1-4"):
-        ClientStateArtwork.from_dict({"channels": [{"source": "none"}] * count})
+        ArtworkStatePayload.from_dict({"channels": [{"source": "none"}] * count})
 
 
 def test_client_state_rejects_invalid_artwork_object() -> None:

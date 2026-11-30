@@ -24,7 +24,7 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ARTWORK_PREFIX_SIZE,
     ARTWORK_RESERVED_FLAGS,
-    ClientStateArtwork,
+    ArtworkStatePayload,
     StreamArtworkChannelConfig,
     StreamStartArtwork,
     unpack_artwork_announce,
@@ -1186,7 +1186,7 @@ class SendspinConnection:
             return None
         return SourceStatePayload(signal=self._reported_source_signal)
 
-    def _active_artwork_state(self) -> ClientStateArtwork | None:
+    def _active_artwork_state(self) -> ArtworkStatePayload | None:
         """Return the artwork object every client/state carries while the role is active."""
         return self._client.artwork_state if self._is_role_active("artwork") else None
 

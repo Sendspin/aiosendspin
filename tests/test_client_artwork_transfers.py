@@ -12,6 +12,7 @@ from aiosendspin.clock import ManualClock
 from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ArtworkChannel,
+    ArtworkStatePayload,
     StreamArtworkChannelConfig,
     StreamStartArtwork,
     pack_artwork_announce,
@@ -50,11 +51,13 @@ async def _artwork_connection(
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=[
-            ArtworkChannel(
-                source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=64, height=64
-            )
-        ],
+        artwork_state=ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(
+                    source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=64, height=64
+                )
+            ]
+        ),
         clock=ManualClock(now_us_value=_NOW_US),
     )
     delivered: list[tuple[int, bytes]] = []

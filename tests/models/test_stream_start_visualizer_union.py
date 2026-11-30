@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from aiosendspin.models.core import StreamStartPayload
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     StreamStartVisualizer,
+    VisualizerSpectrum,
 )
 from aiosendspin.models.visualizer_draft_r1 import (
     ClientHelloVisualizerSpectrum as ClientHelloVisualizerSpectrumDraftR1,
@@ -25,8 +25,8 @@ from aiosendspin.models.visualizer_draft_r1 import (
 )
 
 
-def _spectrum() -> ClientHelloVisualizerSpectrum:
-    return ClientHelloVisualizerSpectrum(n_disp_bins=8, scale="lin", f_min=20, f_max=16_000)
+def _spectrum() -> VisualizerSpectrum:
+    return VisualizerSpectrum(n_disp_bins=8, scale="lin", f_min=20, f_max=16_000)
 
 
 def _draft_spectrum() -> ClientHelloVisualizerSpectrumDraftR1:

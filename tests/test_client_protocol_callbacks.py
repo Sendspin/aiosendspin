@@ -20,6 +20,7 @@ from aiosendspin.client.models import AudioFormat, PairingSupport
 from aiosendspin.clock import ManualClock
 from aiosendspin.models.artwork import (
     ArtworkChannel,
+    ArtworkStatePayload,
     StreamArtworkChannelConfig,
     StreamStartArtwork,
     pack_artwork_announce,
@@ -68,9 +69,9 @@ from aiosendspin.models.types import (
     SignalState,
 )
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     VisualizerFrame,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 from aiosendspin.noise.keys import generate_psk, psk_id_for
@@ -168,7 +169,7 @@ async def _connection(
     client = make_sdk_client(
         client_name="Test Client",
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
         pairing_store=store,
         **client_kwargs,
     )
@@ -639,7 +640,7 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -669,15 +670,17 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
     assert captured == [(0, payload)]
 
 
-def _artwork_channels() -> list[ArtworkChannel]:
-    return [
-        ArtworkChannel(
-            source=ArtworkSource.ALBUM,
-            format=PictureFormat.JPEG,
-            width=256,
-            height=256,
-        )
-    ]
+def _artwork_state() -> ArtworkStatePayload:
+    return ArtworkStatePayload(
+        channels=[
+            ArtworkChannel(
+                source=ArtworkSource.ALBUM,
+                format=PictureFormat.JPEG,
+                width=256,
+                height=256,
+            )
+        ]
+    )
 
 
 def _visualizer_support() -> ClientHelloVisualizerSupport:
@@ -764,7 +767,7 @@ async def test_artwork_binary_dropped_when_only_player_stream_active() -> None:
         client_name="Test Client",
         roles=[Roles.PLAYER, Roles.ARTWORK],
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -788,7 +791,7 @@ async def test_audio_binary_dropped_when_only_artwork_stream_active() -> None:
         client_name="Test Client",
         roles=[Roles.PLAYER, Roles.ARTWORK],
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes, AudioFormat, int]] = []
     client.add_audio_chunk_listener(
@@ -891,7 +894,7 @@ async def test_artwork_binary_dispatched_when_artwork_stream_active() -> None:
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -1828,19 +1831,21 @@ async def test_artwork_activation_sends_artwork_object() -> None:
     assert sent[-1]["artwork"] == _ARTWORK_STATE
 
 
-async def test_set_artwork_channels_reports_new_channels() -> None:
-    """set_artwork_channels sends the full artwork object in a client/state."""
+async def test_set_artwork_state_reports_new_channels() -> None:
+    """set_artwork_state sends the full artwork object in a client/state."""
     connection, sent = await _state_connection([Roles.ARTWORK.value])
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
 
-    await client.set_artwork_channels(
-        [
-            ArtworkChannel(source=ArtworkSource.NONE),
-            ArtworkChannel(
-                source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=64, height=32
-            ),
-        ]
+    await client.set_artwork_state(
+        ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(source=ArtworkSource.NONE),
+                ArtworkChannel(
+                    source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=64, height=32
+                ),
+            ]
+        )
     )
 
     assert sent == [
@@ -1856,36 +1861,22 @@ async def test_set_artwork_channels_reports_new_channels() -> None:
     ]
 
 
-async def test_set_artwork_channels_skipped_while_role_inactive() -> None:
-    """set_artwork_channels stores the channels but sends nothing while artwork is inactive."""
+async def test_set_artwork_state_skipped_while_role_inactive() -> None:
+    """set_artwork_state stores the state but sends nothing while artwork is inactive."""
     connection, sent = await _state_connection([Roles.PLAYER.value])
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
-    channels = [ArtworkChannel(source=ArtworkSource.NONE)]
+    state = ArtworkStatePayload(channels=[ArtworkChannel(source=ArtworkSource.NONE)])
 
-    await client.set_artwork_channels(channels)
+    await client.set_artwork_state(state)
 
     assert sent == []
-    assert client.artwork_state is not None
-    assert client.artwork_state.channels == channels
+    assert client.artwork_state == state
 
 
-@pytest.mark.parametrize("count", [0, 5])
-async def test_set_artwork_channels_rejects_invalid_length(count: int) -> None:
-    """set_artwork_channels accepts only 1-4 channels."""
-    client = make_sdk_client(
-        client_name="Test Client",
-        roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
-    )
-
-    with pytest.raises(ValueError, match="1-4"):
-        await client.set_artwork_channels(_artwork_channels() * count)
-
-
-async def test_artwork_role_requires_artwork_channels() -> None:
-    """The ARTWORK role cannot be declared without its channels."""
-    with pytest.raises(ValueError, match="artwork_channels"):
+async def test_artwork_role_requires_artwork_state() -> None:
+    """The ARTWORK role cannot be declared without its state."""
+    with pytest.raises(ValueError, match="artwork_state"):
         make_sdk_client(client_name="Test Client", roles=[Roles.ARTWORK])
 
 
@@ -1894,7 +1885,7 @@ async def test_build_client_hello_omits_artwork_support() -> None:
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     connection = SendspinConnection(client)
 
@@ -1993,7 +1984,7 @@ async def test_set_visualizer_state_sends_client_state() -> None:
     connection, sent = await _state_connection([Roles.VISUALIZER.value], **_VISUALIZER_CLIENT)
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
-    spectrum = ClientHelloVisualizerSpectrum(n_disp_bins=16, scale="mel", f_min=20, f_max=16_000)
+    spectrum = VisualizerSpectrum(n_disp_bins=16, scale="mel", f_min=20, f_max=16_000)
     state = VisualizerStatePayload(types=["spectrum", "beat"], rate_max=15, spectrum=spectrum)
 
     await client.set_visualizer_state(state)

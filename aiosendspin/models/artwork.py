@@ -148,7 +148,7 @@ class ArtworkChannel(SendspinModel):
 
 # Client -> Server: client/state artwork object
 @dataclass
-class ClientStateArtwork(SendspinModel):
+class ArtworkStatePayload(SendspinModel):
     """Artwork channel configuration the client wants - only if artwork role is active."""
 
     channels: list[ArtworkChannel]

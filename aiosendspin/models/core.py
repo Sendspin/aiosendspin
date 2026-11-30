@@ -14,8 +14,8 @@ from typing import Annotated, Any, ClassVar, Literal
 from mashumaro.types import Alias
 
 from .artwork import (
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     StreamRequestFormatArtwork,
     StreamStartArtwork,
 )
@@ -574,7 +574,7 @@ class ClientStatePayload(SendspinModel):
     to flag. Not part of the wire schema (omitted when None)."""
     source: SourceStatePayload | None = None
     """Source state."""
-    artwork: ClientStateArtwork | None = None
+    artwork: ArtworkStatePayload | None = None
     """Artwork channel configuration - only if client has artwork role."""
     visualizer: VisualizerStatePayload | None = None
     """Visualizer stream configuration - only if client has visualizer role."""

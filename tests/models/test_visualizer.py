@@ -7,9 +7,9 @@ from mashumaro.exceptions import MissingField
 
 from aiosendspin.models.core import ClientHelloPayload, ClientStatePayload
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     StreamStartVisualizer,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 
@@ -23,7 +23,7 @@ def test_client_state_visualizer_round_trips() -> None:
         visualizer=VisualizerStatePayload(
             types=["spectrum", "beat"],
             rate_max=30,
-            spectrum=ClientHelloVisualizerSpectrum.from_dict(_SPECTRUM),
+            spectrum=VisualizerSpectrum.from_dict(_SPECTRUM),
         ),
     )
 
@@ -101,7 +101,7 @@ def test_stream_start_from_request_allows_empty_types() -> None:
 
 def test_stream_start_from_request_carries_spectrum_only_with_its_type() -> None:
     """The spectrum configuration is echoed only when `spectrum` is streamed."""
-    spectrum = ClientHelloVisualizerSpectrum.from_dict(_SPECTRUM)
+    spectrum = VisualizerSpectrum.from_dict(_SPECTRUM)
     request = VisualizerStatePayload(types=["loudness"], rate_max=10, spectrum=spectrum)
 
     assert StreamStartVisualizer.from_request(request).spectrum is None

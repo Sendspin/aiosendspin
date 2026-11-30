@@ -20,10 +20,10 @@ from aiosendspin.models.types import BinaryMessageType
 from aiosendspin.models.visualizer import (
     BeatAvailability,
     BeatTiming,
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     StreamRequestFormatVisualizer,
     SupportedVisualizerType,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 from aiosendspin.server.roles.base import AudioChunk
@@ -896,9 +896,7 @@ def test_request_format_replaces_spectrum() -> None:
     role.on_stream_start()
     original_extractor = role._extractor  # noqa: SLF001
 
-    new_spectrum = ClientHelloVisualizerSpectrum(
-        n_disp_bins=24, scale="mel", f_min=40, f_max=14_000
-    )
+    new_spectrum = VisualizerSpectrum(n_disp_bins=24, scale="mel", f_min=40, f_max=14_000)
     payload = StreamRequestFormatPayload(
         visualizer=StreamRequestFormatVisualizer(spectrum=new_spectrum)
     )

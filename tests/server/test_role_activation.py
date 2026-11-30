@@ -13,8 +13,8 @@ from aiohttp import WSMessage, WSMsgType
 
 from aiosendspin.models.artwork import (
     ArtworkChannel,
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     pack_artwork_cancel,
 )
 from aiosendspin.models.core import (
@@ -123,7 +123,7 @@ def _full_state() -> ClientStatePayload:
     return ClientStatePayload(
         available=True,
         player=_PLAYER_STATE,
-        artwork=ClientStateArtwork(channels=[_ARTWORK_CHANNEL]),
+        artwork=ArtworkStatePayload(channels=[_ARTWORK_CHANNEL]),
         visualizer=VisualizerStatePayload(types=["loudness"], rate_max=30),
     )
 

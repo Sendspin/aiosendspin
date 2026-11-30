@@ -9,6 +9,7 @@ import pytest
 from aiosendspin.client.connection import SendspinConnection
 from aiosendspin.models.artwork import (
     ArtworkChannel,
+    ArtworkStatePayload,
     StreamArtworkChannelConfig,
     StreamStartArtwork,
     pack_artwork_announce,
@@ -73,11 +74,13 @@ async def _streaming_connection(
             ],
             buffer_capacity=100_000,
         ),
-        artwork_channels=[
-            ArtworkChannel(
-                source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=256, height=256
-            )
-        ],
+        artwork_state=ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(
+                    source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=256, height=256
+                )
+            ]
+        ),
         visualizer_support=ClientHelloVisualizerSupport(buffer_capacity=4096),
         visualizer_state=VisualizerStatePayload(types=["loudness"], rate_max=30),
     )

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from aiosendspin.models.artwork import ClientStateArtwork
+from aiosendspin.models.artwork import ArtworkStatePayload
 from aiosendspin.models.core import ClientStatePayload, StreamStartMessage
 from aiosendspin.models.source import SourceStatePayload
 from aiosendspin.models.types import PlaybackStateType, Roles
@@ -453,7 +453,7 @@ async def test_artwork_starts_with_the_current_image_once_available() -> None:
     group_role = _client(conn).group.group_role("artwork")
     assert isinstance(group_role, ArtworkGroupRole)
     await group_role.set_album_artwork(Image.new("RGB", (10, 10)))
-    artwork = ClientStateArtwork(channels=[_ARTWORK_CHANNEL])
+    artwork = ArtworkStatePayload(channels=[_ARTWORK_CHANNEL])
 
     await conn._handle_client_state(  # noqa: SLF001
         ClientStatePayload(available=False, artwork=artwork)
@@ -478,12 +478,14 @@ async def test_artwork_starts_with_the_channels_of_the_state_that_makes_it_avail
     """A client/state reporting available: true with new channels starts only those channels."""
     conn, _fake = await _connect(_hello([Roles.ARTWORK.value]), send_state=False)
     await conn._handle_client_state(  # noqa: SLF001
-        ClientStatePayload(available=False, artwork=ClientStateArtwork(channels=[_ARTWORK_CHANNEL]))
+        ClientStatePayload(
+            available=False, artwork=ArtworkStatePayload(channels=[_ARTWORK_CHANNEL])
+        )
     )
     channel = dataclasses.replace(_ARTWORK_CHANNEL, width=600)
 
     await conn._handle_client_state(  # noqa: SLF001
-        ClientStatePayload(available=True, artwork=ClientStateArtwork(channels=[channel]))
+        ClientStatePayload(available=True, artwork=ArtworkStatePayload(channels=[channel]))
     )
 
     starts = [
