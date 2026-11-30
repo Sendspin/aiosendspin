@@ -6,7 +6,7 @@ import logging
 from dataclasses import replace
 
 from aiosendspin.models.core import ServerStateMessage, ServerStatePayload
-from aiosendspin.models.metadata import SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.server.roles.metadata.events import MetadataClearedEvent, MetadataUpdatedEvent
 from aiosendspin.server.roles.metadata.state import (
     ARTWORK_URL_MAX_BYTES,
@@ -251,7 +251,7 @@ class MetadataGroupRole(ScheduledStateGroupRole[Metadata]):
 
     def _state_message(self, state: Metadata | None, timestamp_us: int) -> ServerStateMessage:
         metadata_update = (
-            SessionUpdateMetadata(timestamp=timestamp_us)
+            MetadataStatePayload(timestamp=timestamp_us)
             if state is None
             else state.snapshot_update(timestamp_us)
         )

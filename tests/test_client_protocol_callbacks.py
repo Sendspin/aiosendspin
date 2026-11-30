@@ -21,12 +21,12 @@ from aiosendspin.clock import ManualClock
 from aiosendspin.models.artwork import (
     ArtworkChannel,
     ArtworkStatePayload,
-    StreamArtworkChannelConfig,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_parts,
 )
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     ActivatePairing,
@@ -44,7 +44,7 @@ from aiosendspin.models.core import (
     StreamStartMessage,
     StreamStartPayload,
 )
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
 from aiosendspin.models.player import (
     SEND_AHEAD_MAX,
     ClientHelloPlayerSupport,
@@ -651,7 +651,7 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
             payload=StreamStartPayload(
                 artwork=StreamStartArtwork(
                     channels=[
-                        StreamArtworkChannelConfig(
+                        StreamStartArtworkChannel(
                             source=ArtworkSource.ALBUM,
                             format=PictureFormat.JPEG,
                             width=512,
@@ -704,7 +704,7 @@ def _artwork_stream_start() -> StreamStartMessage:
         payload=StreamStartPayload(
             artwork=StreamStartArtwork(
                 channels=[
-                    StreamArtworkChannelConfig(
+                    StreamStartArtworkChannel(
                         source=ArtworkSource.ALBUM,
                         format=PictureFormat.JPEG,
                         width=512,
@@ -1064,7 +1064,7 @@ async def test_client_send_group_command_rejects_unlisted_command() -> None:
 
 
 def _position_connection(
-    metadata: SessionUpdateMetadata | None, *, synced: bool = True
+    metadata: MetadataStatePayload | None, *, synced: bool = True
 ) -> tuple[SendspinConnection, ManualClock]:
     """Return a connection whose server clock runs 5 s ahead, with `metadata` received."""
     clock = ManualClock(now_us_value=1_000_000)
@@ -1085,8 +1085,8 @@ def _progress_metadata(
     track_duration: int = 180_000,
     playback_speed: int = 1000,
     timestamp: int = 4_000_000,
-) -> SessionUpdateMetadata:
-    return SessionUpdateMetadata(
+) -> MetadataStatePayload:
+    return MetadataStatePayload(
         timestamp=timestamp,
         progress=Progress(
             track_progress=track_progress,
@@ -1117,7 +1117,7 @@ async def test_current_track_position_advances_with_server_clock() -> None:
     ids=["speed", "paused", "clamped-to-duration", "live"],
 )
 async def test_current_track_position_formula(
-    metadata: SessionUpdateMetadata, expected: int
+    metadata: MetadataStatePayload, expected: int
 ) -> None:
     """The position follows the spec formula, clamped to 0 and a non-zero duration."""
     connection, _ = _position_connection(metadata)
@@ -1157,13 +1157,13 @@ async def test_current_track_position_ignores_scheduled_metadata() -> None:
     ("metadata", "synced"),
     [
         (None, True),
-        (SessionUpdateMetadata(timestamp=4_000_000, title="Song"), True),
+        (MetadataStatePayload(timestamp=4_000_000, title="Song"), True),
         (_progress_metadata(30_000), False),
     ],
     ids=["no-metadata", "no-progress", "unsynchronized"],
 )
 async def test_current_track_position_unknown(
-    metadata: SessionUpdateMetadata | None, *, synced: bool
+    metadata: MetadataStatePayload | None, *, synced: bool
 ) -> None:
     """The position is None without progress or before time sync converges."""
     connection, _ = _position_connection(metadata, synced=synced)
@@ -1192,9 +1192,9 @@ async def test_state_listeners_receive_none_on_discard() -> None:
     client.add_controller_state_listener(lambda payload: received.append(("controller", payload)))
     client.add_color_listener(lambda payload: received.append(("color", payload)))
     state = ServerStatePayload(
-        metadata=SessionUpdateMetadata(timestamp=1),
+        metadata=MetadataStatePayload(timestamp=1),
         controller=_controller_state([MediaCommand.PLAY]),
-        color=SessionUpdateColor(timestamp=1),
+        color=ColorStatePayload(timestamp=1),
     )
     connection._handle_server_state(state)  # noqa: SLF001
     received.clear()

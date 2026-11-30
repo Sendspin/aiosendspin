@@ -71,7 +71,7 @@ class SourceStatePayload(SendspinModel):
 
 # Server -> Client: server/command source object
 @dataclass
-class SourceCommandServerPayload(SendspinModel):
+class SourceCommandPayload(SendspinModel):
     """Source object in server/command message (server-requested streaming change)."""
 
     command: Literal["start", "stop"]

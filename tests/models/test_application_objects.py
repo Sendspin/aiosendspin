@@ -21,7 +21,7 @@ from aiosendspin.models.core import (
     StreamStartMessage,
     StreamStartPayload,
 )
-from aiosendspin.models.metadata import SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.models.types import ClientMessage, ServerMessage
 
 PAYLOADS = pytest.mark.parametrize(
@@ -115,7 +115,7 @@ def test_server_state_merge_keeps_application_objects_per_key() -> None:
     """A merged server/state replaces present application objects and keeps the rest."""
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=100, title="Song"),
+            metadata=MetadataStatePayload(timestamp=100, title="Song"),
             application_objects={"_a": {"v": 1}, "_b": {"v": 1}},
         )
     )
@@ -126,7 +126,7 @@ def test_server_state_merge_keeps_application_objects_per_key() -> None:
     merged = existing.merge(incoming)
 
     assert isinstance(merged, ServerStateMessage)
-    assert merged.payload.metadata == SessionUpdateMetadata(timestamp=100, title="Song")
+    assert merged.payload.metadata == MetadataStatePayload(timestamp=100, title="Song")
     assert merged.payload.application_objects == {"_a": {"v": 1}, "_b": {"v": 2}, "_c": {"v": 3}}
     assert existing.payload.application_objects == {"_a": {"v": 1}, "_b": {"v": 1}}
 

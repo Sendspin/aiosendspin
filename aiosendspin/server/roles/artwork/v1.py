@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING
 from aiosendspin.models import pack_binary_header_raw
 from aiosendspin.models.artwork import (
     ArtworkChannel,
-    StreamArtworkChannelConfig,
     StreamRequestFormatArtwork,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     artwork_message_type,
     pack_artwork_announce,
     pack_artwork_cancel,
@@ -367,7 +367,7 @@ class ArtworkV1Role(Role):
         self._scheduled_announced.clear()
         self._stream_started = False
 
-    def _send_stream_start(self, configs: list[StreamArtworkChannelConfig]) -> None:
+    def _send_stream_start(self, configs: list[StreamStartArtworkChannel]) -> None:
         """Send stream/start with `configs` truncated after the last streamed channel."""
         streamed = [
             i for i, config in enumerate(configs) if config.source is not ArtworkSource.NONE
@@ -379,7 +379,7 @@ class ArtworkV1Role(Role):
         if self._client.info.artwork_support is not None:
             # A hello-wire client requires every declared channel, with format and size.
             stream_channels = [
-                StreamArtworkChannelConfig(
+                StreamStartArtworkChannel(
                     source=channel.source,
                     format=channel.format,
                     width=channel.width,
@@ -526,12 +526,12 @@ class ArtworkV1Role(Role):
             self._in_flight = None
 
 
-def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamArtworkChannelConfig]:
+def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamStartArtworkChannel]:
     """Return the stream/start config of every channel number, uncovered ones as `none`."""
     configs = [
-        StreamArtworkChannelConfig(source=ArtworkSource.NONE)
+        StreamStartArtworkChannel(source=ArtworkSource.NONE)
         if channel.source is ArtworkSource.NONE
-        else StreamArtworkChannelConfig(
+        else StreamStartArtworkChannel(
             source=channel.source,
             format=channel.format,
             width=channel.width,
@@ -540,4 +540,4 @@ def _stream_configs(channels: list[ArtworkChannel]) -> list[StreamArtworkChannel
         for channel in channels
     ]
     missing = MAX_ARTWORK_CHANNELS - len(configs)
-    return configs + [StreamArtworkChannelConfig(source=ArtworkSource.NONE)] * missing
+    return configs + [StreamStartArtworkChannel(source=ArtworkSource.NONE)] * missing

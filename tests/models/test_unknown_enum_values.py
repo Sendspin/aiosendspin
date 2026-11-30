@@ -7,7 +7,7 @@ import pytest
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     ClientGoodbyePayload,
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerActivatePayload,
 )
 from aiosendspin.models.player import PlayerStatePayload
@@ -58,14 +58,14 @@ def test_activate_non_string_activity_is_still_rejected() -> None:
 
 def test_group_update_drops_unrecognized_playback_state() -> None:
     """An unknown playback state is ignored and the other group fields apply."""
-    payload = GroupUpdateServerPayload.from_dict(
+    payload = GroupUpdatePayload.from_dict(
         {"playback_state": "rewinding", "group_id": "g1", "group_name": "Kitchen"}
     )
     assert payload.playback_state is None
     assert payload.group_id == "g1"
     assert payload.group_name == "Kitchen"
     assert (
-        GroupUpdateServerPayload.from_dict({"playback_state": "playing"}).playback_state
+        GroupUpdatePayload.from_dict({"playback_state": "playing"}).playback_state
         is PlaybackStateType.PLAYING
     )
 

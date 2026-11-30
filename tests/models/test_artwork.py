@@ -10,8 +10,8 @@ from aiosendspin.models.artwork import (
     ArtworkAnnounce,
     ArtworkChannel,
     ArtworkStatePayload,
-    StreamArtworkChannelConfig,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_cancel,
     pack_artwork_parts,
@@ -82,8 +82,8 @@ def test_stream_start_artwork_none_channel_serializes_bare() -> None:
     """A none channel in stream/start carries only its source."""
     artwork = StreamStartArtwork(
         channels=[
-            StreamArtworkChannelConfig(source=ArtworkSource.NONE),
-            StreamArtworkChannelConfig(
+            StreamStartArtworkChannel(source=ArtworkSource.NONE),
+            StreamStartArtworkChannel(
                 source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=300, height=200
             ),
         ]

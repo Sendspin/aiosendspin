@@ -15,7 +15,7 @@ from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.artwork import ArtworkStatePayload
 from aiosendspin.models.core import (
     DeviceInfo,
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerCommandPayload,
     ServerStatePayload,
     StreamStartMessage,
@@ -82,7 +82,7 @@ MetadataCallback = Callable[[ServerStatePayload | None], None]
 ScheduledMetadataCallback = Callable[[ServerStatePayload], None]
 
 # Callback invoked when group state updates are received.
-GroupUpdateCallback = Callable[[GroupUpdateServerPayload], None]
+GroupUpdateCallback = Callable[[GroupUpdatePayload], None]
 
 # Callback invoked when controller state updates are received, or with None when
 # a server/activate removed the controller role and its state was discarded.
@@ -1463,7 +1463,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in scheduled metadata callback %s", callback)
 
-    def _notify_group_callback(self, payload: GroupUpdateServerPayload) -> None:
+    def _notify_group_callback(self, payload: GroupUpdatePayload) -> None:
         """Dispatch a group/update to the registered listeners."""
         for callback in list(self._group_callbacks):
             try:

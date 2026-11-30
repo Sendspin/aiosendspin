@@ -10,8 +10,8 @@ from aiosendspin.client.connection import SendspinConnection
 from aiosendspin.models.artwork import (
     ArtworkChannel,
     ArtworkStatePayload,
-    StreamArtworkChannelConfig,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_parts,
 )
@@ -103,7 +103,7 @@ async def _streaming_connection(
                 ),
                 artwork=StreamStartArtwork(
                     channels=[
-                        StreamArtworkChannelConfig(
+                        StreamStartArtworkChannel(
                             source=ArtworkSource.ALBUM,
                             format=PictureFormat.JPEG,
                             width=256,

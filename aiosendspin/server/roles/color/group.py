@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.core import ServerStateMessage, ServerStatePayload
 from aiosendspin.server.roles.color.events import ColorClearedEvent, ColorUpdatedEvent
 from aiosendspin.server.roles.color.state import Color
@@ -65,7 +65,7 @@ class ColorGroupRole(ScheduledStateGroupRole[Color]):
 
     def _state_message(self, state: Color | None, timestamp_us: int) -> ServerStateMessage:
         color_update = (
-            SessionUpdateColor(timestamp=timestamp_us)
+            ColorStatePayload(timestamp=timestamp_us)
             if state is None
             else state.snapshot_update(timestamp_us)
         )

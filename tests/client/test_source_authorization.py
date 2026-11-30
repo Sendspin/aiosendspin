@@ -12,7 +12,7 @@ import pytest
 from aiosendspin.client.connection import SendspinConnection
 from aiosendspin.models.core import ServerActivatePayload, ServerCommandPayload
 from aiosendspin.models.player import PlayerCommandPayload
-from aiosendspin.models.source import SourceCommandServerPayload
+from aiosendspin.models.source import SourceCommandPayload
 from aiosendspin.models.types import Activity, AudioCodec, PlayerCommand, Roles
 from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk
 from tests.client.test_source_deactivation import _connection, _FakeClient, _FakeWs
@@ -40,7 +40,7 @@ def _source_connection(
 
 
 def _command(command: Literal["start", "stop"]) -> ServerCommandPayload:
-    return ServerCommandPayload(source=SourceCommandServerPayload(command=command))
+    return ServerCommandPayload(source=SourceCommandPayload(command=command))
 
 
 async def _open(conn: SendspinConnection) -> None:
@@ -168,7 +168,7 @@ async def test_ignored_source_command_keeps_player_command() -> None:
     player = PlayerCommandPayload(command=PlayerCommand.MUTE, mute=True)
 
     await conn._handle_server_command(  # noqa: SLF001
-        ServerCommandPayload(player=player, source=SourceCommandServerPayload(command="stop"))
+        ServerCommandPayload(player=player, source=SourceCommandPayload(command="stop"))
     )
 
     assert [payload for payload, _ in client.commands] == [ServerCommandPayload(player=player)]
