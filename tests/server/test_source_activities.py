@@ -9,7 +9,7 @@ import pytest
 from aiosendspin.models.core import ClientStatePayload
 from aiosendspin.models.source import SourceStatePayload
 from aiosendspin.models.types import Activity, PlaybackStateType, Roles
-from aiosendspin.noise.trust_store import PskCategory, TrustedUnpairedClient
+from aiosendspin.noise.trust_store import PskCategory, UnpairedApproval
 from aiosendspin.server.connection import SendspinConnection
 from aiosendspin.server.roles.source.v1 import SourceV1Role
 from tests.server.test_role_activation import (
@@ -88,8 +88,8 @@ async def test_revoking_source_approval_drops_playback() -> None:
     assert conn._declared_activities == [Activity.PLAYBACK]  # noqa: SLF001
 
     store = conn._server.pairing_store  # noqa: SLF001
-    await store.add_trusted_unpaired(TrustedUnpairedClient(client_id=CLIENT_ID))
-    await conn.refresh_trusted_unpaired()
+    await store.add_unpaired_approval(UnpairedApproval(client_id=CLIENT_ID))
+    await conn.refresh_unpaired_approval()
 
     assert conn._declared_activities == []  # noqa: SLF001
 

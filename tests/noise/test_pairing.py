@@ -891,10 +891,10 @@ async def test_server_acks_a_stored_record_before_a_stalled_grant_cleanup(
     client_store = InMemoryClientPairingStore()
     server_store = InMemoryServerPairingStore()
 
-    async def stalled_remove_trusted_unpaired(_client_id: str) -> None:
+    async def stalled_remove_unpaired_approval(_client_id: str) -> None:
         await asyncio.Event().wait()
 
-    server_store.remove_trusted_unpaired = stalled_remove_trusted_unpaired  # type: ignore[method-assign]
+    server_store.remove_unpaired_approval = stalled_remove_unpaired_approval  # type: ignore[method-assign]
     server = asyncio.create_task(
         run_pairing_psk_server(
             server_ews, pairing_index=1, client_id="client-A", store=server_store

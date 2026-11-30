@@ -167,7 +167,7 @@ async def test_unpaired_source_client_cannot_activate_source() -> None:
     )
 
     identity = Identity.generate()
-    await server.trust_unpaired(identity.peer_id)
+    await server.approve_unpaired(identity.peer_id)
 
     async with _serve(server) as url:
         client = make_sdk_client(

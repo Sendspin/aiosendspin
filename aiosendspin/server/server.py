@@ -44,7 +44,7 @@ from aiosendspin.noise.pairing import (
     PairingError,
     PairingTimeoutError,
 )
-from aiosendspin.noise.trust_store import ServerPairingStore, TrustedUnpairedClient
+from aiosendspin.noise.trust_store import ServerPairingStore, UnpairedApproval
 from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task, get_local_ip, truncate_utf8
 
 from .client import SendspinClient
@@ -916,10 +916,10 @@ class SendspinServer:
         connection.forget_credential_mismatch()
         # A Sentinel session ignores server/unpair and stays up, so re-announce what it may
         # now do; a long-term one closes on the message and never sees the activation.
-        await connection.refresh_trusted_unpaired()
+        await connection.refresh_unpaired_approval()
         connection.unpair()
 
-    async def trust_unpaired(
+    async def approve_unpaired(
         self, client_id: str, *, approved_roles: AbstractSet[str] | None = None
     ) -> None:
         """Approve ``client_id`` for unpaired playback, re-activating it if connected.
@@ -927,24 +927,24 @@ class SendspinServer:
         ``approved_roles`` replaces the approved pairing-required families. ``None`` keeps them.
         """
         if approved_roles is None:
-            existing = await self.pairing_store.trusted_unpaired(client_id)
+            existing = await self.pairing_store.unpaired_approval(client_id)
             approved_roles = existing.approved_roles if existing is not None else frozenset()
-        await self.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id=client_id, approved_roles=frozenset(approved_roles))
+        await self.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id=client_id, approved_roles=frozenset(approved_roles))
         )
-        await self._refresh_trusted_unpaired(client_id)
+        await self._refresh_unpaired_approval(client_id)
 
-    async def untrust_unpaired(self, client_id: str) -> None:
+    async def revoke_unpaired(self, client_id: str) -> None:
         """Revoke ``client_id``'s unpaired-playback approval, re-activating it if connected."""
-        await self.pairing_store.remove_trusted_unpaired(client_id)
-        await self._refresh_trusted_unpaired(client_id)
+        await self.pairing_store.remove_unpaired_approval(client_id)
+        await self._refresh_unpaired_approval(client_id)
 
-    async def _refresh_trusted_unpaired(self, client_id: str) -> None:
+    async def _refresh_unpaired_approval(self, client_id: str) -> None:
         """Re-activate a connected client's roles after a trust change (no-op if offline)."""
         client = self.get_client(client_id)
         connection = client.connection if client is not None else None
         if connection is not None:
-            await connection.refresh_trusted_unpaired()
+            await connection.refresh_unpaired_approval()
 
     def _connection_for(self, client_id: str) -> SendspinConnection:
         """Return the connected client's connection, or raise if it is not connected."""
