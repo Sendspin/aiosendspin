@@ -529,7 +529,7 @@ async def test_open_connections_stay_below_record_capacity() -> None:
     claimed = [client._claim_connection_slot(c) for c in connections]  # type: ignore[arg-type]
 
     assert claimed == [True, True, True, True, False]
-    assert not client.has_connection_slot(connections[4])  # type: ignore[arg-type]
+    assert not client._has_connection_slot(connections[4])  # type: ignore[arg-type]
     client.on_connection_closed(connections[0])  # type: ignore[arg-type]
     assert client._claim_connection_slot(connections[4])  # type: ignore[arg-type]
 
@@ -544,7 +544,7 @@ async def test_protected_psk_ids_cover_every_open_connection() -> None:
         assert client._claim_connection_slot(connection)  # type: ignore[arg-type]
     client._admitted_connection = admitted  # type: ignore[assignment]
 
-    assert client.protected_psk_ids() == {"psk-a", "psk-b", "psk-c"}
+    assert client._protected_psk_ids() == {"psk-a", "psk-b", "psk-c"}
 
 
 async def test_connect_over_the_open_connection_limit_raises() -> None:
@@ -618,17 +618,17 @@ async def test_connection_protects_the_record_its_handshake_resolved() -> None:
     client = make_sdk_client(client_name="c", roles=[Roles.CONTROLLER], pairing_store=store)
     connection = SendspinConnection(client)
     assert client._claim_connection_slot(connection)
-    assert client.protected_psk_ids() == set()
+    assert client._protected_psk_ids() == set()
 
     await connection._resolve_psk(record.psk_id, PskCategory.LONG_TERM)
-    assert client.protected_psk_ids() == {record.psk_id}
+    assert client._protected_psk_ids() == {record.psk_id}
 
     connection._noise_psk = record.as_resolved()
     connection._resolving_psk_id = None
-    assert client.protected_psk_ids() == {record.psk_id}
+    assert client._protected_psk_ids() == {record.psk_id}
 
     connection._noise_psk = ResolvedPsk("sentinel", bytes(32), PskCategory.SENTINEL)
-    assert client.protected_psk_ids() == set()
+    assert client._protected_psk_ids() == set()
     client.on_connection_closed(connection)
     assert not client._open_connections
 
@@ -809,8 +809,8 @@ async def test_over_limit_handshake_protects_the_record_it_resolved() -> None:
 
     await connection._resolve_psk(record.psk_id, PskCategory.LONG_TERM)
 
-    assert not client.has_connection_slot(connection)
-    assert client.protected_psk_ids() == {record.psk_id}
+    assert not client._has_connection_slot(connection)
+    assert client._protected_psk_ids() == {record.psk_id}
 
 
 async def test_handshake_failure_closes_the_raw_socket(
@@ -842,7 +842,7 @@ async def test_closing_a_connection_drops_the_record_a_repairing_replaced() -> N
     psk = generate_psk()
     new = ClientPairingRecord(psk_id=psk_id_for(psk), psk=psk, server_id=old.server_id)
 
-    await store.replace_record_for_server_id(new, protected=client.protected_psk_ids())
+    await store.replace_record_for_server_id(new, protected=client._protected_psk_ids())
     assert await store.record_by_psk_id(old.psk_id) is not None
     assert await store.record_by_server_id("server-0") == new
 

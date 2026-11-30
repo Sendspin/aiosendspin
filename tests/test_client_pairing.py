@@ -466,7 +466,7 @@ async def test_held_back_attempt_aborted_after_claiming_keeps_the_window() -> No
 
     with pytest.raises(RemotePairingAbortError):
         await asyncio.wait_for(attempt, timeout=1)
-    assert client.pairing_window_admits(connection)
+    assert client._pairing_window_admits(connection)  # noqa: SLF001
 
 
 async def _static_attempt_connection() -> tuple[SendspinConnection, _FakeWS]:
@@ -554,7 +554,7 @@ async def test_static_attempt_ending_otherwise_keeps_the_window(
 
     for _ in range(5):
         await _run_static_attempt(connection, ws, outcome)
-    assert client.pairing_window_admits(connection)
+    assert client._pairing_window_admits(connection)  # noqa: SLF001
     assert ws.sent == []  # each later attempt ran under the same window
 
 
@@ -622,13 +622,13 @@ async def test_close_pairing_window_ends_a_bound_window() -> None:
     sibling, _sibling_ws = _sibling_connection(connection)
     client = connection._client  # noqa: SLF001
     client.open_pairing_window()
-    await client.await_pairing_window(connection)
-    assert not client.pairing_window_admits(sibling)
+    await client._await_pairing_window(connection)  # noqa: SLF001
+    assert not client._pairing_window_admits(sibling)  # noqa: SLF001
 
     client.close_pairing_window()
     assert not client.pairing_window_open
     client.open_pairing_window()
-    assert client.pairing_window_admits(sibling)
+    assert client._pairing_window_admits(sibling)  # noqa: SLF001
 
 
 async def test_attempt_in_progress_outlives_window_expiry(
@@ -695,7 +695,7 @@ async def test_await_pairing_window_prompts_for_gesture() -> None:
         roles=[Roles.CONTROLLER],
         pairing_support=PairingSupport(gesture_prompt=prompt),
     )
-    waiter = asyncio.ensure_future(client.await_pairing_window(SendspinConnection(client)))
+    waiter = asyncio.ensure_future(client._await_pairing_window(SendspinConnection(client)))  # noqa: SLF001
     await asyncio.sleep(0)
     assert not waiter.done()
     assert prompts == [True]
@@ -716,7 +716,7 @@ async def test_await_pairing_window_clears_prompt_on_cancel() -> None:
         roles=[Roles.CONTROLLER],
         pairing_support=PairingSupport(gesture_prompt=prompt),
     )
-    waiter = asyncio.ensure_future(client.await_pairing_window(SendspinConnection(client)))
+    waiter = asyncio.ensure_future(client._await_pairing_window(SendspinConnection(client)))  # noqa: SLF001
     await asyncio.sleep(0)
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -830,15 +830,15 @@ async def test_one_window_is_bound_to_the_first_waiting_connection() -> None:
     client = make_sdk_client(client_name="C", roles=[Roles.CONTROLLER])
     connection = SendspinConnection(client)
     other = SendspinConnection(client)
-    first = asyncio.ensure_future(client.await_pairing_window(connection))
-    second = asyncio.ensure_future(client.await_pairing_window(other))
+    first = asyncio.ensure_future(client._await_pairing_window(connection))  # noqa: SLF001
+    second = asyncio.ensure_future(client._await_pairing_window(other))  # noqa: SLF001
     await asyncio.sleep(0)
     client.open_pairing_window()
     await asyncio.wait_for(first, timeout=1)
     await asyncio.sleep(0)
     assert not second.done()
     assert client.pairing_window_open
-    await asyncio.wait_for(client.await_pairing_window(connection), timeout=1)
+    await asyncio.wait_for(client._await_pairing_window(connection), timeout=1)  # noqa: SLF001
     client.close_pairing_window()
     client.open_pairing_window()
     await asyncio.wait_for(second, timeout=1)
@@ -856,8 +856,8 @@ async def test_overlapping_window_waits_share_the_prompt() -> None:
         roles=[Roles.CONTROLLER],
         pairing_support=PairingSupport(gesture_prompt=prompt),
     )
-    first = asyncio.ensure_future(client.await_pairing_window(SendspinConnection(client)))
-    second = asyncio.ensure_future(client.await_pairing_window(SendspinConnection(client)))
+    first = asyncio.ensure_future(client._await_pairing_window(SendspinConnection(client)))  # noqa: SLF001
+    second = asyncio.ensure_future(client._await_pairing_window(SendspinConnection(client)))  # noqa: SLF001
     await asyncio.sleep(0)
     assert prompts == [True]
     first.cancel()  # a displaced connection's wait unwinding
@@ -873,13 +873,13 @@ async def test_await_pairing_window_resolves_on_explicit_open() -> None:
     """open_pairing_window (gesture handler) satisfies the wait directly."""
     client = make_sdk_client(client_name="C", roles=[Roles.CONTROLLER])
     connection = SendspinConnection(client)
-    waiter = asyncio.ensure_future(client.await_pairing_window(connection))
+    waiter = asyncio.ensure_future(client._await_pairing_window(connection))  # noqa: SLF001
     await asyncio.sleep(0)
     assert not waiter.done()
     client.open_pairing_window()
     await asyncio.wait_for(waiter, timeout=1)
     assert client.pairing_window_open
-    assert not client.pairing_window_admits(SendspinConnection(client))
+    assert not client._pairing_window_admits(SendspinConnection(client))  # noqa: SLF001
 
 
 async def _cancel_time_task(connection: SendspinConnection) -> None:

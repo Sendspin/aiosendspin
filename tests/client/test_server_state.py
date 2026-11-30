@@ -61,9 +61,9 @@ def test_absent_role_does_not_fire_callback() -> None:
     conn._handle_server_state(  # noqa: SLF001
         ServerStatePayload(metadata=SessionUpdateMetadata(timestamp=1))
     )
-    client.notify_metadata_callback.assert_called_once()
-    client.notify_color_callback.assert_not_called()
-    client.notify_controller_callback.assert_not_called()
+    client._notify_metadata_callback.assert_called_once()  # noqa: SLF001
+    client._notify_color_callback.assert_not_called()  # noqa: SLF001
+    client._notify_controller_callback.assert_not_called()  # noqa: SLF001
 
 
 def test_server_state_keeps_omitted_roles_and_replaces_present_ones() -> None:
@@ -116,9 +116,9 @@ async def test_activation_discards_removed_role_state(
     assert await conn._apply_activation(payload) is None  # noqa: SLF001
 
     assert conn._server_state == ServerStatePayload()  # noqa: SLF001
-    client.notify_metadata_callback.assert_called_once_with(None)
-    client.notify_color_callback.assert_called_once_with(None)
-    client.notify_controller_callback.assert_called_once_with(None)
+    client._notify_metadata_callback.assert_called_once_with(None)  # noqa: SLF001
+    client._notify_color_callback.assert_called_once_with(None)  # noqa: SLF001
+    client._notify_controller_callback.assert_called_once_with(None)  # noqa: SLF001
 
 
 async def test_activation_keeps_state_of_retained_roles() -> None:
@@ -134,9 +134,9 @@ async def test_activation_keeps_state_of_retained_roles() -> None:
     assert conn._server_state == ServerStatePayload(  # noqa: SLF001
         metadata=_METADATA, application_objects={"_acme": {"on": True}}
     )
-    client.notify_metadata_callback.assert_not_called()
-    client.notify_color_callback.assert_called_once_with(None)
-    client.notify_controller_callback.assert_called_once_with(None)
+    client._notify_metadata_callback.assert_not_called()  # noqa: SLF001
+    client._notify_color_callback.assert_called_once_with(None)  # noqa: SLF001
+    client._notify_controller_callback.assert_called_once_with(None)  # noqa: SLF001
 
 
 async def test_activation_signals_no_discard_for_role_without_state() -> None:
@@ -150,9 +150,9 @@ async def test_activation_signals_no_discard_for_role_without_state() -> None:
     )
 
     assert conn._server_state == ServerStatePayload(metadata=_METADATA)  # noqa: SLF001
-    client.notify_metadata_callback.assert_not_called()
-    client.notify_color_callback.assert_not_called()
-    client.notify_controller_callback.assert_not_called()
+    client._notify_metadata_callback.assert_not_called()  # noqa: SLF001
+    client._notify_color_callback.assert_not_called()  # noqa: SLF001
+    client._notify_controller_callback.assert_not_called()  # noqa: SLF001
 
 
 _NOW_US = 1_000_000
@@ -185,13 +185,13 @@ async def test_future_metadata_is_pending_until_its_timestamp() -> None:
 
     conn._handle_server_state(scheduled)  # noqa: SLF001
 
-    client.notify_scheduled_metadata.assert_called_once_with(scheduled)
-    client.notify_metadata_callback.assert_called_once_with(current)
+    client._notify_scheduled_metadata.assert_called_once_with(scheduled)  # noqa: SLF001
+    client._notify_metadata_callback.assert_called_once_with(current)  # noqa: SLF001
     assert conn._server_state == current  # noqa: SLF001
 
     await asyncio.sleep(0.05)
 
-    client.notify_metadata_callback.assert_called_with(scheduled)
+    client._notify_metadata_callback.assert_called_with(scheduled)  # noqa: SLF001
     assert conn._server_state == scheduled  # noqa: SLF001
     assert conn._pending_state == {}  # noqa: SLF001
 
@@ -206,7 +206,7 @@ async def test_past_color_applies_at_once() -> None:
 
     conn._handle_server_state(current)  # noqa: SLF001
 
-    client.notify_color_callback.assert_called_once_with(current)
+    client._notify_color_callback.assert_called_once_with(current)  # noqa: SLF001
     assert conn._pending_state == {}  # noqa: SLF001
 
 
@@ -220,7 +220,7 @@ async def test_later_arrival_replaces_scheduled_update() -> None:
     conn._handle_server_state(second)  # noqa: SLF001
     await asyncio.sleep(0.05)
 
-    client.notify_color_callback.assert_called_once_with(second)
+    client._notify_color_callback.assert_called_once_with(second)  # noqa: SLF001
     assert conn._pending_state == {}  # noqa: SLF001
 
 
@@ -235,7 +235,7 @@ async def test_present_clear_discards_scheduled_update() -> None:
     conn._handle_server_state(cleared)  # noqa: SLF001
     await asyncio.sleep(0.05)
 
-    client.notify_metadata_callback.assert_called_once_with(cleared)
+    client._notify_metadata_callback.assert_called_once_with(cleared)  # noqa: SLF001
     assert conn._server_state == cleared  # noqa: SLF001
 
 
@@ -253,9 +253,9 @@ async def test_other_role_objects_apply_while_one_is_scheduled() -> None:
 
     conn._handle_server_state(payload)  # noqa: SLF001
 
-    client.notify_controller_callback.assert_called_once_with(payload)
-    client.notify_color_callback.assert_called_once_with(payload)
-    client.notify_metadata_callback.assert_not_called()
+    client._notify_controller_callback.assert_called_once_with(payload)  # noqa: SLF001
+    client._notify_color_callback.assert_called_once_with(payload)  # noqa: SLF001
+    client._notify_metadata_callback.assert_not_called()  # noqa: SLF001
     assert conn._server_state == ServerStatePayload(  # noqa: SLF001
         controller=controller, color=SessionUpdateColor(timestamp=_NOW_US)
     )
@@ -268,8 +268,8 @@ async def test_unsynchronized_client_applies_at_once() -> None:
 
     conn._handle_server_state(payload)  # noqa: SLF001
 
-    client.notify_metadata_callback.assert_called_once_with(payload)
-    client.notify_scheduled_metadata.assert_not_called()
+    client._notify_metadata_callback.assert_called_once_with(payload)  # noqa: SLF001
+    client._notify_scheduled_metadata.assert_not_called()  # noqa: SLF001
 
 
 async def test_clock_update_reschedules_scheduled_update() -> None:
@@ -289,7 +289,7 @@ async def test_clock_update_reschedules_scheduled_update() -> None:
     )
     await asyncio.sleep(0.05)
 
-    client.notify_metadata_callback.assert_called_once_with(payload)
+    client._notify_metadata_callback.assert_called_once_with(payload)  # noqa: SLF001
 
 
 def _activatable(conn: SendspinConnection) -> None:
@@ -320,8 +320,8 @@ async def test_activation_discards_removed_role_scheduled_state() -> None:
     )
     await asyncio.sleep(0.05)
 
-    client.notify_metadata_callback.assert_called_once_with(None)
-    client.notify_color_callback.assert_not_called()
+    client._notify_metadata_callback.assert_called_once_with(None)  # noqa: SLF001
+    client._notify_color_callback.assert_not_called()  # noqa: SLF001
     assert conn._pending_state == {}  # noqa: SLF001
     assert conn._server_state == color  # noqa: SLF001
 
@@ -340,5 +340,5 @@ async def test_activation_discards_scheduled_state_of_role_without_current_state
     )
     await asyncio.sleep(0.05)
 
-    client.notify_color_callback.assert_called_once_with(None)
+    client._notify_color_callback.assert_called_once_with(None)  # noqa: SLF001
     assert conn._pending_state == {}  # noqa: SLF001
