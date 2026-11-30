@@ -65,8 +65,8 @@ def test_group_update_drops_unrecognized_playback_state() -> None:
     assert payload.group_id == "g1"
     assert payload.group_name == "Kitchen"
     assert (
-        GroupUpdateServerPayload.from_dict({"playback_state": "paused"}).playback_state
-        is PlaybackStateType.PAUSED
+        GroupUpdateServerPayload.from_dict({"playback_state": "playing"}).playback_state
+        is PlaybackStateType.PLAYING
     )
 
 

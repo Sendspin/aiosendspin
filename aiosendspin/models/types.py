@@ -174,7 +174,6 @@ class PlaybackStateType(Enum):
     """Enum for Playback States."""
 
     PLAYING = "playing"
-    PAUSED = "paused"
     STOPPED = "stopped"
 
 
