@@ -30,6 +30,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -56,6 +60,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -79,6 +87,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -100,6 +112,10 @@ class TestAudioTransformerProtocol:
             @property
             def frame_duration_us(self) -> int:
                 return 25_000
+
+            @property
+            def lookahead_us(self) -> int:
+                return 0
 
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
@@ -529,6 +545,10 @@ class TestTransformerPool:
             @property
             def frame_duration_us(self) -> int:
                 return 25_000
+
+            @property
+            def lookahead_us(self) -> int:
+                return 0
 
             def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
                 return [(pcm, 25_000)]
