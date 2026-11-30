@@ -856,8 +856,7 @@ def _resume_lead_us(encoder: AudioTransformer | None) -> int:
     """Return how far before a resume point encoding starts so that a frame begins at it."""
     if encoder is None:
         return 0
-    # TODO: add lookahead_us to AudioTransformer in the next breaking release and read it directly
-    return -getattr(encoder, "lookahead_us", 0) % encoder.frame_duration_us
+    return -encoder.lookahead_us % encoder.frame_duration_us
 
 
 def _trim_pcm_chunk_start(chunk: CachedPCMChunk, start_us: int) -> CachedPCMChunk:

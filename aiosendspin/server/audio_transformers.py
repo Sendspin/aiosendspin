@@ -30,6 +30,11 @@ class AudioTransformer(Protocol):
         """
         ...
 
+    @property
+    def lookahead_us(self) -> int:
+        """Encoder delay ahead of the first input sample, 0 when there is none."""
+        ...
+
     def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:
         """Transform PCM chunk into output frames.
 
