@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from aiosendspin.models.color import SessionUpdateColor, _validate_rgb
+from aiosendspin.models.color import ColorStatePayload, _validate_rgb
 
 _RGB = tuple[int, int, int]
 _WHITE: _RGB = (255, 255, 255)
@@ -87,9 +87,9 @@ class Color:
         if self.on_light is not None:
             _assert_contrast("on_light vs white text", self.on_light, _WHITE)
 
-    def snapshot_update(self, timestamp: int) -> SessionUpdateColor:
-        """Build a SessionUpdateColor carrying the full current state."""
-        return SessionUpdateColor(
+    def snapshot_update(self, timestamp: int) -> ColorStatePayload:
+        """Build a ColorStatePayload carrying the full current state."""
+        return ColorStatePayload(
             timestamp=timestamp,
             background_dark=self.background_dark,
             background_light=self.background_light,

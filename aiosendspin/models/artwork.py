@@ -148,7 +148,7 @@ class ArtworkChannel(SendspinModel):
 
 # Client -> Server: client/state artwork object
 @dataclass
-class ClientStateArtwork(SendspinModel):
+class ArtworkStatePayload(SendspinModel):
     """Artwork channel configuration the client wants - only if artwork role is active."""
 
     channels: list[ArtworkChannel]
@@ -179,7 +179,7 @@ class ClientHelloArtworkSupport(SendspinModel):
 
 
 @dataclass
-class StreamArtworkChannelConfig(SendspinModel):
+class StreamStartArtworkChannel(SendspinModel):
     """Configuration for an artwork channel in stream/start."""
 
     source: ArtworkSource
@@ -206,7 +206,7 @@ class StreamStartArtwork(SendspinModel):
     Sent to clients with the artwork role.
     """
 
-    channels: list[StreamArtworkChannelConfig]
+    channels: list[StreamStartArtworkChannel]
     """Configuration for each artwork channel (at most 4), array index is the channel number.
 
     An index the array does not cover is not streamed.

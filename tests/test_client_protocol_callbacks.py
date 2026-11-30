@@ -20,12 +20,13 @@ from aiosendspin.client.models import AudioFormat, PairingSupport
 from aiosendspin.clock import ManualClock
 from aiosendspin.models.artwork import (
     ArtworkChannel,
-    StreamArtworkChannelConfig,
+    ArtworkStatePayload,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_parts,
 )
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     ActivatePairing,
@@ -43,7 +44,7 @@ from aiosendspin.models.core import (
     StreamStartMessage,
     StreamStartPayload,
 )
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
 from aiosendspin.models.player import (
     SEND_AHEAD_MAX,
     ClientHelloPlayerSupport,
@@ -68,9 +69,9 @@ from aiosendspin.models.types import (
     SignalState,
 )
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     VisualizerFrame,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 from aiosendspin.noise.keys import generate_psk, psk_id_for
@@ -168,7 +169,7 @@ async def _connection(
     client = make_sdk_client(
         client_name="Test Client",
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
         pairing_store=store,
         **client_kwargs,
     )
@@ -639,7 +640,7 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -650,7 +651,7 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
             payload=StreamStartPayload(
                 artwork=StreamStartArtwork(
                     channels=[
-                        StreamArtworkChannelConfig(
+                        StreamStartArtworkChannel(
                             source=ArtworkSource.ALBUM,
                             format=PictureFormat.JPEG,
                             width=512,
@@ -669,15 +670,17 @@ async def test_artwork_listener_receives_binary_frames_after_artwork_stream_star
     assert captured == [(0, payload)]
 
 
-def _artwork_channels() -> list[ArtworkChannel]:
-    return [
-        ArtworkChannel(
-            source=ArtworkSource.ALBUM,
-            format=PictureFormat.JPEG,
-            width=256,
-            height=256,
-        )
-    ]
+def _artwork_state() -> ArtworkStatePayload:
+    return ArtworkStatePayload(
+        channels=[
+            ArtworkChannel(
+                source=ArtworkSource.ALBUM,
+                format=PictureFormat.JPEG,
+                width=256,
+                height=256,
+            )
+        ]
+    )
 
 
 def _visualizer_support() -> ClientHelloVisualizerSupport:
@@ -701,7 +704,7 @@ def _artwork_stream_start() -> StreamStartMessage:
         payload=StreamStartPayload(
             artwork=StreamStartArtwork(
                 channels=[
-                    StreamArtworkChannelConfig(
+                    StreamStartArtworkChannel(
                         source=ArtworkSource.ALBUM,
                         format=PictureFormat.JPEG,
                         width=512,
@@ -764,7 +767,7 @@ async def test_artwork_binary_dropped_when_only_player_stream_active() -> None:
         client_name="Test Client",
         roles=[Roles.PLAYER, Roles.ARTWORK],
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -788,7 +791,7 @@ async def test_audio_binary_dropped_when_only_artwork_stream_active() -> None:
         client_name="Test Client",
         roles=[Roles.PLAYER, Roles.ARTWORK],
         player_support=_player_support(),
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes, AudioFormat, int]] = []
     client.add_audio_chunk_listener(
@@ -891,7 +894,7 @@ async def test_artwork_binary_dispatched_when_artwork_stream_active() -> None:
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     captured: list[tuple[int, bytes]] = []
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
@@ -1061,7 +1064,7 @@ async def test_client_send_group_command_rejects_unlisted_command() -> None:
 
 
 def _position_connection(
-    metadata: SessionUpdateMetadata | None, *, synced: bool = True
+    metadata: MetadataStatePayload | None, *, synced: bool = True
 ) -> tuple[SendspinConnection, ManualClock]:
     """Return a connection whose server clock runs 5 s ahead, with `metadata` received."""
     clock = ManualClock(now_us_value=1_000_000)
@@ -1082,8 +1085,8 @@ def _progress_metadata(
     track_duration: int = 180_000,
     playback_speed: int = 1000,
     timestamp: int = 4_000_000,
-) -> SessionUpdateMetadata:
-    return SessionUpdateMetadata(
+) -> MetadataStatePayload:
+    return MetadataStatePayload(
         timestamp=timestamp,
         progress=Progress(
             track_progress=track_progress,
@@ -1114,7 +1117,7 @@ async def test_current_track_position_advances_with_server_clock() -> None:
     ids=["speed", "paused", "clamped-to-duration", "live"],
 )
 async def test_current_track_position_formula(
-    metadata: SessionUpdateMetadata, expected: int
+    metadata: MetadataStatePayload, expected: int
 ) -> None:
     """The position follows the spec formula, clamped to 0 and a non-zero duration."""
     connection, _ = _position_connection(metadata)
@@ -1154,13 +1157,13 @@ async def test_current_track_position_ignores_scheduled_metadata() -> None:
     ("metadata", "synced"),
     [
         (None, True),
-        (SessionUpdateMetadata(timestamp=4_000_000, title="Song"), True),
+        (MetadataStatePayload(timestamp=4_000_000, title="Song"), True),
         (_progress_metadata(30_000), False),
     ],
     ids=["no-metadata", "no-progress", "unsynchronized"],
 )
 async def test_current_track_position_unknown(
-    metadata: SessionUpdateMetadata | None, *, synced: bool
+    metadata: MetadataStatePayload | None, *, synced: bool
 ) -> None:
     """The position is None without progress or before time sync converges."""
     connection, _ = _position_connection(metadata, synced=synced)
@@ -1189,9 +1192,9 @@ async def test_state_listeners_receive_none_on_discard() -> None:
     client.add_controller_state_listener(lambda payload: received.append(("controller", payload)))
     client.add_color_listener(lambda payload: received.append(("color", payload)))
     state = ServerStatePayload(
-        metadata=SessionUpdateMetadata(timestamp=1),
+        metadata=MetadataStatePayload(timestamp=1),
         controller=_controller_state([MediaCommand.PLAY]),
-        color=SessionUpdateColor(timestamp=1),
+        color=ColorStatePayload(timestamp=1),
     )
     connection._handle_server_state(state)  # noqa: SLF001
     received.clear()
@@ -1828,19 +1831,21 @@ async def test_artwork_activation_sends_artwork_object() -> None:
     assert sent[-1]["artwork"] == _ARTWORK_STATE
 
 
-async def test_set_artwork_channels_reports_new_channels() -> None:
-    """set_artwork_channels sends the full artwork object in a client/state."""
+async def test_set_artwork_state_reports_new_channels() -> None:
+    """set_artwork_state sends the full artwork object in a client/state."""
     connection, sent = await _state_connection([Roles.ARTWORK.value])
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
 
-    await client.set_artwork_channels(
-        [
-            ArtworkChannel(source=ArtworkSource.NONE),
-            ArtworkChannel(
-                source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=64, height=32
-            ),
-        ]
+    await client.set_artwork_state(
+        ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(source=ArtworkSource.NONE),
+                ArtworkChannel(
+                    source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=64, height=32
+                ),
+            ]
+        )
     )
 
     assert sent == [
@@ -1856,36 +1861,22 @@ async def test_set_artwork_channels_reports_new_channels() -> None:
     ]
 
 
-async def test_set_artwork_channels_skipped_while_role_inactive() -> None:
-    """set_artwork_channels stores the channels but sends nothing while artwork is inactive."""
+async def test_set_artwork_state_skipped_while_role_inactive() -> None:
+    """set_artwork_state stores the state but sends nothing while artwork is inactive."""
     connection, sent = await _state_connection([Roles.PLAYER.value])
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
-    channels = [ArtworkChannel(source=ArtworkSource.NONE)]
+    state = ArtworkStatePayload(channels=[ArtworkChannel(source=ArtworkSource.NONE)])
 
-    await client.set_artwork_channels(channels)
+    await client.set_artwork_state(state)
 
     assert sent == []
-    assert client.artwork_state is not None
-    assert client.artwork_state.channels == channels
+    assert client.artwork_state == state
 
 
-@pytest.mark.parametrize("count", [0, 5])
-async def test_set_artwork_channels_rejects_invalid_length(count: int) -> None:
-    """set_artwork_channels accepts only 1-4 channels."""
-    client = make_sdk_client(
-        client_name="Test Client",
-        roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
-    )
-
-    with pytest.raises(ValueError, match="1-4"):
-        await client.set_artwork_channels(_artwork_channels() * count)
-
-
-async def test_artwork_role_requires_artwork_channels() -> None:
-    """The ARTWORK role cannot be declared without its channels."""
-    with pytest.raises(ValueError, match="artwork_channels"):
+async def test_artwork_role_requires_artwork_state() -> None:
+    """The ARTWORK role cannot be declared without its state."""
+    with pytest.raises(ValueError, match="artwork_state"):
         make_sdk_client(client_name="Test Client", roles=[Roles.ARTWORK])
 
 
@@ -1894,7 +1885,7 @@ async def test_build_client_hello_omits_artwork_support() -> None:
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=_artwork_channels(),
+        artwork_state=_artwork_state(),
     )
     connection = SendspinConnection(client)
 
@@ -1993,7 +1984,7 @@ async def test_set_visualizer_state_sends_client_state() -> None:
     connection, sent = await _state_connection([Roles.VISUALIZER.value], **_VISUALIZER_CLIENT)
     client = connection._client  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
-    spectrum = ClientHelloVisualizerSpectrum(n_disp_bins=16, scale="mel", f_min=20, f_max=16_000)
+    spectrum = VisualizerSpectrum(n_disp_bins=16, scale="mel", f_min=20, f_max=16_000)
     state = VisualizerStatePayload(types=["spectrum", "beat"], rate_max=15, spectrum=spectrum)
 
     await client.set_visualizer_state(state)

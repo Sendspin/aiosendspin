@@ -10,14 +10,14 @@ import pytest
 from aiohttp import WSMessage, WSMsgType
 
 from aiosendspin.client.connection import SendspinConnection
-from aiosendspin.models.core import GroupUpdateServerPayload
+from aiosendspin.models.core import GroupUpdatePayload
 from aiosendspin.models.types import Roles
 from tests.conftest import make_sdk_client
 
 
-def _connection() -> tuple[SendspinConnection, list[GroupUpdateServerPayload]]:
+def _connection() -> tuple[SendspinConnection, list[GroupUpdatePayload]]:
     client = make_sdk_client(client_name="Test Client", roles=[Roles.CONTROLLER])
-    updates: list[GroupUpdateServerPayload] = []
+    updates: list[GroupUpdatePayload] = []
     client.add_group_update_listener(updates.append)
     conn = SendspinConnection(client)
     conn._ws = MagicMock(closed=False, send_str=AsyncMock(), close=AsyncMock())  # noqa: SLF001

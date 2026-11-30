@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from aiosendspin.models.core import (
-    GroupUpdateServerMessage,
-    GroupUpdateServerPayload,
+    GroupUpdateMessage,
+    GroupUpdatePayload,
 )
 from aiosendspin.models.types import PlaybackStateType, has_role_family
 from aiosendspin.server.events import (
@@ -208,17 +208,17 @@ class SendspinGroup:
             for role in client.active_roles
         }
 
-    def _group_update_message(self) -> GroupUpdateServerMessage:
+    def _group_update_message(self) -> GroupUpdateMessage:
         """Build a group/update carrying this group's current state."""
-        return GroupUpdateServerMessage(
-            GroupUpdateServerPayload(
+        return GroupUpdateMessage(
+            GroupUpdatePayload(
                 playback_state=self._playback_state,
                 group_id=self.group_id,
                 group_name=truncate_utf8(self.group_name, FRIENDLY_NAME_MAX_BYTES),
             )
         )
 
-    def _send_group_update(self, client: SendspinClient, message: GroupUpdateServerMessage) -> None:
+    def _send_group_update(self, client: SendspinClient, message: GroupUpdateMessage) -> None:
         """Send one group/update to a client whose first server/activate is out.
 
         The connection sends the group's current state with that activation, so anything

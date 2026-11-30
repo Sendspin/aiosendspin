@@ -46,7 +46,7 @@ class Progress(SendspinModel):
 
 # Server -> Client: server/state metadata object
 @dataclass
-class SessionUpdateMetadata(SendspinModel):
+class MetadataStatePayload(SendspinModel):
     """Metadata object in server/state message."""
 
     timestamp: int

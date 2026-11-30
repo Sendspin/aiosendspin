@@ -10,7 +10,7 @@ import pytest
 
 from aiosendspin.models.core import (
     ClientHelloPayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
 )
 from aiosendspin.models.types import PlaybackStateType
 from aiosendspin.server.client import SendspinClient
@@ -83,10 +83,10 @@ def _connected_member(server: _DummyServer, client_id: str, name: str) -> Sendsp
     return client
 
 
-def _group_updates(client: SendspinClient) -> list[GroupUpdateServerMessage]:
+def _group_updates(client: SendspinClient) -> list[GroupUpdateMessage]:
     connection = client.connection
     assert isinstance(connection, _RecordingConnection)
-    return [m for m in connection.messages if isinstance(m, GroupUpdateServerMessage)]
+    return [m for m in connection.messages if isinstance(m, GroupUpdateMessage)]
 
 
 @pytest.mark.asyncio

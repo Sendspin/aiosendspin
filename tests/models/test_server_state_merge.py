@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import pytest
 
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     LegacyServerStateClearMessage,
     ServerStateMessage,
     ServerStatePayload,
 )
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
 from aiosendspin.models.types import MediaCommand, RepeatMode, ServerMessage, UndefinedField
 
 
 def test_server_state_absent_role_omitted_from_wire() -> None:
     """A role left unset is UndefinedField and omitted from serialization."""
-    payload = ServerStatePayload(metadata=SessionUpdateMetadata(timestamp=100, title="X"))
+    payload = ServerStatePayload(metadata=MetadataStatePayload(timestamp=100, title="X"))
     encoded = payload.to_dict()
     assert "color" not in encoded
     assert "controller" not in encoded
@@ -37,11 +37,11 @@ def test_server_state_merge_timestamp_only_object_clears_role() -> None:
     """A timestamp-only role object replaces every field of the queued one."""
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=100, title="Song Title"),
+            metadata=MetadataStatePayload(timestamp=100, title="Song Title"),
         )
     )
     incoming = ServerStateMessage(
-        payload=ServerStatePayload(metadata=SessionUpdateMetadata(timestamp=200))
+        payload=ServerStatePayload(metadata=MetadataStatePayload(timestamp=200))
     )
 
     merged = existing.merge(incoming)
@@ -73,16 +73,16 @@ def test_server_state_merge_absent_role_preserved() -> None:
     """An incoming message that omits a role leaves the existing role state intact."""
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=100, title="Song Title"),
+            metadata=MetadataStatePayload(timestamp=100, title="Song Title"),
         )
     )
-    color = SessionUpdateColor(timestamp=200, primary=(1, 2, 3))
+    color = ColorStatePayload(timestamp=200, primary=(1, 2, 3))
     incoming = ServerStateMessage(payload=ServerStatePayload(color=color))
 
     merged = existing.merge(incoming)
 
     assert isinstance(merged, ServerStateMessage)
-    assert merged.payload.metadata == SessionUpdateMetadata(timestamp=100, title="Song Title")
+    assert merged.payload.metadata == MetadataStatePayload(timestamp=100, title="Song Title")
     assert merged.payload.color == color
 
 
@@ -90,7 +90,7 @@ def test_server_state_merge_replaces_metadata_object_wholesale() -> None:
     """A later metadata object replaces the earlier one; no stale field survives."""
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(
+            metadata=MetadataStatePayload(
                 timestamp=100,
                 title="Song Title",
                 album="Some Album",
@@ -104,14 +104,14 @@ def test_server_state_merge_replaces_metadata_object_wholesale() -> None:
     )
     incoming = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=200, title="Other Title"),
+            metadata=MetadataStatePayload(timestamp=200, title="Other Title"),
         )
     )
 
     merged = existing.merge(incoming)
 
     assert isinstance(merged, ServerStateMessage)
-    assert merged.payload.metadata == SessionUpdateMetadata(timestamp=200, title="Other Title")
+    assert merged.payload.metadata == MetadataStatePayload(timestamp=200, title="Other Title")
     assert merged.payload.to_dict() == {"metadata": {"timestamp": 200, "title": "Other Title"}}
 
 
@@ -124,23 +124,23 @@ def test_server_state_merge_replaces_each_role_object_independently() -> None:
         repeat=RepeatMode.OFF,
         shuffle=False,
     )
-    color = SessionUpdateColor(timestamp=100, primary=(1, 2, 3))
+    color = ColorStatePayload(timestamp=100, primary=(1, 2, 3))
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=100, title="Song Title"),
+            metadata=MetadataStatePayload(timestamp=100, title="Song Title"),
             color=color,
         )
     )
     incoming = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=200), controller=controller
+            metadata=MetadataStatePayload(timestamp=200), controller=controller
         )
     )
 
     merged = existing.merge(incoming)
 
     assert isinstance(merged, ServerStateMessage)
-    assert merged.payload.metadata == SessionUpdateMetadata(timestamp=200)
+    assert merged.payload.metadata == MetadataStatePayload(timestamp=200)
     assert merged.payload.controller == controller
     assert merged.payload.color == color
 
@@ -183,10 +183,10 @@ def test_legacy_metadata_repeat_and_shuffle_are_ignored_on_parse() -> None:
     decoded = ServerStatePayload.from_dict(
         {"metadata": {"timestamp": 1, "title": "X", "repeat": "all", "shuffle": True}}
     )
-    assert decoded.metadata == SessionUpdateMetadata(timestamp=1, title="X")
+    assert decoded.metadata == MetadataStatePayload(timestamp=1, title="X")
 
 
 def test_metadata_object_never_carries_leaf_nulls() -> None:
     """Unset metadata fields are omitted rather than sent as null."""
-    payload = ServerStatePayload(metadata=SessionUpdateMetadata(timestamp=1, title=None))
+    payload = ServerStatePayload(metadata=MetadataStatePayload(timestamp=1, title=None))
     assert payload.to_dict() == {"metadata": {"timestamp": 1}}

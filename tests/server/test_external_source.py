@@ -18,7 +18,7 @@ from aiosendspin.models.controller import ControllerCommandPayload
 from aiosendspin.models.core import (
     ClientCommandPayload,
     ClientHelloPayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
     StreamEndMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
@@ -269,7 +269,7 @@ async def test_leave_moves_client_out_of_multi_group(monkeypatch: pytest.MonkeyP
     assert player_a._leave_solo_group_id == player_a.group.group_id  # noqa: SLF001
     assert player_a.available is True
     assert hook_calls == []
-    assert any(isinstance(msg, GroupUpdateServerMessage) for msg in conn_a.sent_messages)
+    assert any(isinstance(msg, GroupUpdateMessage) for msg in conn_a.sent_messages)
     assert any(isinstance(msg, StreamEndMessage) for msg in conn_a.sent_messages)
 
 

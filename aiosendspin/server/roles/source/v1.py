@@ -16,7 +16,7 @@ from aiosendspin.audio.codecs import (
 )
 from aiosendspin.audio.format import AudioFormat
 from aiosendspin.models.core import ServerCommandMessage, ServerCommandPayload
-from aiosendspin.models.source import SourceCommandServerPayload
+from aiosendspin.models.source import SourceCommandPayload
 from aiosendspin.models.types import AudioCodec, BinaryMessageType
 from aiosendspin.server.roles.base import Role
 from aiosendspin.util import WARN_INTERVAL_S
@@ -177,7 +177,7 @@ class SourceV1Role(Role):
         self._stream_wanted = False
         self.send_message(
             ServerCommandMessage(
-                payload=ServerCommandPayload(source=SourceCommandServerPayload(command="stop"))
+                payload=ServerCommandPayload(source=SourceCommandPayload(command="stop"))
             )
         )
         self._refresh_activities()
@@ -486,6 +486,6 @@ class SourceV1Role(Role):
         self._stream_wanted = True
         self.send_message(
             ServerCommandMessage(
-                payload=ServerCommandPayload(source=SourceCommandServerPayload(command="start"))
+                payload=ServerCommandPayload(source=SourceCommandPayload(command="start"))
             )
         )

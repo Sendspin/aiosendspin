@@ -13,15 +13,15 @@ from aiohttp import WSMessage, WSMsgType
 
 from aiosendspin.models.artwork import (
     ArtworkChannel,
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     pack_artwork_cancel,
 )
 from aiosendspin.models.core import (
     ClientHelloMessage,
     ClientHelloPayload,
     ClientStatePayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
     PairMethodDescriptor,
     ServerCommandMessage,
     ServerCommandPayload,
@@ -123,7 +123,7 @@ def _full_state() -> ClientStatePayload:
     return ClientStatePayload(
         available=True,
         player=_PLAYER_STATE,
-        artwork=ClientStateArtwork(channels=[_ARTWORK_CHANNEL]),
+        artwork=ArtworkStatePayload(channels=[_ARTWORK_CHANNEL]),
         visualizer=VisualizerStatePayload(types=["loudness"], rate_max=30),
     )
 
@@ -648,8 +648,8 @@ async def test_group_update_follows_the_first_activation_before_client_state() -
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]), send_state=False)
     client = _client(conn)
 
-    def group_updates() -> list[GroupUpdateServerMessage]:
-        return [m for m in conn._normal_messages if isinstance(m, GroupUpdateServerMessage)]  # noqa: SLF001
+    def group_updates() -> list[GroupUpdateMessage]:
+        return [m for m in conn._normal_messages if isinstance(m, GroupUpdateMessage)]  # noqa: SLF001
 
     assert not client.is_connected
     assert len(group_updates()) == 1

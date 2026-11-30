@@ -14,8 +14,8 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ARTWORK_MAX_PART_DATA_SIZE,
     ArtworkChannel,
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     StreamRequestFormatArtwork,
     unpack_artwork_announce,
 )
@@ -103,7 +103,7 @@ def _make_legacy_client_stub(*channels: ArtworkChannel) -> MagicMock:
 
 
 def _state(*channels: ArtworkChannel) -> ClientStatePayload:
-    return ClientStatePayload(available=True, artwork=ClientStateArtwork(channels=list(channels)))
+    return ClientStatePayload(available=True, artwork=ArtworkStatePayload(channels=list(channels)))
 
 
 def _record(client: MagicMock, monkeypatch: pytest.MonkeyPatch) -> list[Any]:

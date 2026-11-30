@@ -14,8 +14,8 @@ from typing import Annotated, Any, ClassVar, Literal
 from mashumaro.types import Alias
 
 from .artwork import (
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     StreamRequestFormatArtwork,
     StreamStartArtwork,
 )
@@ -27,9 +27,9 @@ from .base import (
     is_unknown_enum_value,
     split_enum_values,
 )
-from .color import SessionUpdateColor
+from .color import ColorStatePayload
 from .controller import ControllerCommandPayload, ControllerStatePayload
-from .metadata import SessionUpdateMetadata
+from .metadata import MetadataStatePayload
 from .player import (
     ClientHelloPlayerSupport,
     PlayerCommandPayload,
@@ -40,7 +40,7 @@ from .player import (
 from .source import (
     ClientHelloSourceSupport,
     ServerHelloSourceSupport,
-    SourceCommandServerPayload,
+    SourceCommandPayload,
     SourceStatePayload,
 )
 from .types import (
@@ -574,7 +574,7 @@ class ClientStatePayload(SendspinModel):
     to flag. Not part of the wire schema (omitted when None)."""
     source: SourceStatePayload | None = None
     """Source state."""
-    artwork: ClientStateArtwork | None = None
+    artwork: ArtworkStatePayload | None = None
     """Artwork channel configuration - only if client has artwork role."""
     visualizer: VisualizerStatePayload | None = None
     """Visualizer stream configuration - only if client has visualizer role."""
@@ -934,11 +934,11 @@ class ServerTimeMessage(ServerMessage):
 class ServerStatePayload(SendspinModel):
     """Server sends state updates to the client."""
 
-    metadata: SessionUpdateMetadata | UndefinedField = field(default_factory=undefined_field)
+    metadata: MetadataStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Metadata state - only sent to clients with metadata role."""
     controller: ControllerStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Controller state - only sent to clients with controller role."""
-    color: SessionUpdateColor | UndefinedField = field(default_factory=undefined_field)
+    color: ColorStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Color state - only sent to clients with color role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
@@ -1020,7 +1020,7 @@ class LegacyServerStateMessage(ServerMessage):
     def __post_serialize__(self, d: dict[str, Any]) -> dict[str, Any]:
         """Add every unset metadata and color field as null, and any metadata repeat and shuffle."""
         payload = d["payload"]
-        for key, model in (("metadata", SessionUpdateMetadata), ("color", SessionUpdateColor)):
+        for key, model in (("metadata", MetadataStatePayload), ("color", ColorStatePayload)):
             if isinstance(role_object := payload.get(key), dict):
                 payload[key] = {f.name: None for f in fields(model)} | role_object
         # DEPRECATED(spec-pr-81): remove in aiosendspin <version>
@@ -1049,7 +1049,7 @@ class ServerStateMessage(ServerMessage):
 
 # Server -> Client: group/update
 @dataclass
-class GroupUpdateServerPayload(SendspinModel):
+class GroupUpdatePayload(SendspinModel):
     """State update of the group this client is part of."""
 
     playback_state: PlaybackStateType | None = None
@@ -1075,19 +1075,19 @@ class GroupUpdateServerPayload(SendspinModel):
 
 
 @dataclass
-class GroupUpdateServerMessage(ServerMessage):
+class GroupUpdateMessage(ServerMessage):
     """Message sent by the server to update group state."""
 
-    payload: GroupUpdateServerPayload
+    payload: GroupUpdatePayload
     type: Literal["group/update"] = "group/update"
 
     def merge(self, other: ServerMessage) -> ServerMessage | None:
         """Merge with another group/update message, preferring defined incoming fields."""
-        if not isinstance(other, GroupUpdateServerMessage):
+        if not isinstance(other, GroupUpdateMessage):
             return None
 
         merged_payload = _merge_optional_dataclass_fields(self.payload, other.payload)
-        return GroupUpdateServerMessage(merged_payload)
+        return GroupUpdateMessage(merged_payload)
 
 
 # Server -> Client: server/command
@@ -1097,7 +1097,7 @@ class ServerCommandPayload(SendspinModel):
 
     player: PlayerCommandPayload | None = None
     """Player commands - only sent to clients with player role."""
-    source: SourceCommandServerPayload | None = None
+    source: SourceCommandPayload | None = None
     """Source command - only sent to clients with source role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""

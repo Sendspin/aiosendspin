@@ -31,7 +31,7 @@ def test_float_duration_from_caller_reaches_the_wire_as_an_integer() -> None:
 
     Music Assistant hands durations in as floats. The spec types track_duration as an
     integer and strict clients drop a mistyped field, so the coercion has to survive the
-    whole Metadata -> SessionUpdateMetadata path, not just direct model construction.
+    whole Metadata -> MetadataStatePayload path, not just direct model construction.
     """
     metadata = Metadata(
         track_progress=1000.0,

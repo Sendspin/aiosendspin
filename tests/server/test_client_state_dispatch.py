@@ -12,7 +12,7 @@ import pytest
 
 from aiosendspin.models.artwork import (
     ArtworkChannel,
-    ClientStateArtwork,
+    ArtworkStatePayload,
     StreamRequestFormatArtwork,
 )
 from aiosendspin.models.controller import ControllerCommandPayload
@@ -399,7 +399,7 @@ async def test_client_state_objects_for_inactive_roles_are_ignored() -> None:
     payload = ClientStatePayload(
         available=True,
         player=PlayerStatePayload(),
-        artwork=ClientStateArtwork(channels=[ArtworkChannel(source=ArtworkSource.NONE)]),
+        artwork=ArtworkStatePayload(channels=[ArtworkChannel(source=ArtworkSource.NONE)]),
         visualizer=_VISUALIZER_STATE,
     )
     await conn._handle_message(ClientStateMessage(payload=payload), timestamp_us=0)  # noqa: SLF001

@@ -17,7 +17,7 @@ import aiosendspin.models as models_package
 import aiosendspin.noise.models as noise_models
 from aiosendspin.models.base import SendspinConfig, int_to_wire
 from aiosendspin.models.controller import ControllerStatePayload
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
 from aiosendspin.models.player import StreamStartPlayer
 from aiosendspin.models.types import AudioCodec, RepeatMode
 
@@ -122,7 +122,7 @@ def test_float_track_duration_serializes_as_integer() -> None:
 
 def test_metadata_role_path_emits_integers() -> None:
     """The whole metadata update, including the nested Progress, is integer-typed."""
-    update = SessionUpdateMetadata(
+    update = MetadataStatePayload(
         timestamp=1.5e6,
         year=2020.0,
         track=3.0,
@@ -143,8 +143,8 @@ def test_metadata_role_path_emits_integers() -> None:
 
 def test_optional_union_members_still_work() -> None:
     """Coercion must not disturb optional int fields: None is omitted, a value is coerced."""
-    assert "year" not in json.loads(SessionUpdateMetadata(timestamp=0, year=None).to_json())
-    payload = json.loads(SessionUpdateMetadata(timestamp=0, year=2020.0).to_json())  # type: ignore[arg-type]
+    assert "year" not in json.loads(MetadataStatePayload(timestamp=0, year=None).to_json())
+    payload = json.loads(MetadataStatePayload(timestamp=0, year=2020.0).to_json())  # type: ignore[arg-type]
     assert payload["year"] == 2020
     assert type(payload["year"]) is int
 

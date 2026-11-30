@@ -11,10 +11,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from aiosendspin.clock import ManualClock
-from aiosendspin.models.artwork import ArtworkChannel, ClientStateArtwork
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.artwork import ArtworkChannel, ArtworkStatePayload
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.core import ClientStatePayload, ServerStateMessage
-from aiosendspin.models.metadata import SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.models.types import ArtworkSource, PictureFormat, ServerMessage, UndefinedField
 from aiosendspin.server.connection import SendspinConnection
 from aiosendspin.server.roles.artwork.v1 import MAX_ANNOUNCE_LEAD_US, ArtworkV1Role
@@ -31,7 +31,7 @@ _STEP_COUNT = 30
 # Transit delay keeps a message from arriving before its send time on that estimate.
 _CLOCK_ERROR_US = 2_000
 
-_StateObject = SessionUpdateMetadata | SessionUpdateColor
+_StateObject = MetadataStatePayload | ColorStatePayload
 
 
 @dataclass(order=True)
@@ -366,7 +366,7 @@ async def _run_artwork_scenario(rng: random.Random) -> None:
         source=ArtworkSource.ALBUM, format=PictureFormat.PNG, width=1, height=1
     )
     role.on_client_state(
-        ClientStatePayload(available=True, artwork=ClientStateArtwork(channels=[channel] * 2))
+        ClientStatePayload(available=True, artwork=ArtworkStatePayload(channels=[channel] * 2))
     )
     # What the group role asks for, per channel.
     intents: list[ScheduledRoleState[bytes]] = [ScheduledRoleState(), ScheduledRoleState()]
@@ -422,7 +422,7 @@ async def test_scheduled_artwork_reaches_client_consistently() -> None:
 
 def test_state_fields_extrapolate_progress() -> None:
     """The fuzz comparison extrapolates progress like a spec client."""
-    update = SessionUpdateMetadata.from_dict(
+    update = MetadataStatePayload.from_dict(
         {
             "timestamp": 0,
             "title": "A",

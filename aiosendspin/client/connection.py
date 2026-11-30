@@ -24,9 +24,9 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ARTWORK_PREFIX_SIZE,
     ARTWORK_RESERVED_FLAGS,
-    ClientStateArtwork,
-    StreamArtworkChannelConfig,
+    ArtworkStatePayload,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     unpack_artwork_announce,
 )
 from aiosendspin.models.controller import ControllerCommandPayload
@@ -45,8 +45,8 @@ from aiosendspin.models.core import (
     ClientTimeMessage,
     ClientTimePayload,
     DynamicPairMethodDescriptor,
-    GroupUpdateServerMessage,
-    GroupUpdateServerPayload,
+    GroupUpdateMessage,
+    GroupUpdatePayload,
     PairMethodDescriptor,
     ServerActivateMessage,
     ServerActivatePayload,
@@ -175,7 +175,7 @@ _ARTWORK_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
         BinaryMessageType.ARTWORK_CHANNEL_3,
     }
 )
-_ARTWORK_CHANNEL_NONE = StreamArtworkChannelConfig(source=ArtworkSource.NONE)
+_ARTWORK_CHANNEL_NONE = StreamStartArtworkChannel(source=ArtworkSource.NONE)
 
 _VISUALIZATION_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
     {
@@ -238,7 +238,7 @@ def _malformed_artwork_message(payload: bytes) -> str | None:
 
 def _artwork_channel_config(
     artwork: StreamStartArtwork | None, channel: int
-) -> StreamArtworkChannelConfig:
+) -> StreamStartArtworkChannel:
     """Return the stream/start configuration of `channel`, uncovered ones as `none`."""
     if artwork is None or channel >= len(artwork.channels):
         return _ARTWORK_CHANNEL_NONE
@@ -330,7 +330,7 @@ class SendspinConnection:
     _protocol_error_task: asyncio.Task[None] | None = None
     """Task closing the connection after a protocol error."""
 
-    _group_state: GroupUpdateServerPayload | None = None
+    _group_state: GroupUpdatePayload | None = None
     """Latest group state received from server."""
     _server_state: ServerStatePayload | None = None
     """Current state of each role object received from server."""
@@ -1186,7 +1186,7 @@ class SendspinConnection:
             return None
         return SourceStatePayload(signal=self._reported_source_signal)
 
-    def _active_artwork_state(self) -> ClientStateArtwork | None:
+    def _active_artwork_state(self) -> ArtworkStatePayload | None:
         """Return the artwork object every client/state carries while the role is active."""
         return self._client.artwork_state if self._is_role_active("artwork") else None
 
@@ -1506,7 +1506,7 @@ class SendspinConnection:
                 self._handle_stream_clear(message)
             case StreamEndMessage():
                 self._handle_stream_end(message)
-            case GroupUpdateServerMessage(payload=payload):
+            case GroupUpdateMessage(payload=payload):
                 self._handle_group_update(payload)
             case ServerStateMessage(payload=payload):
                 self._handle_server_state(payload)
@@ -1788,7 +1788,7 @@ class SendspinConnection:
         self._end_streams(ended)
         self._client._notify_stream_end(ended)  # noqa: SLF001
 
-    def _handle_group_update(self, payload: GroupUpdateServerPayload) -> None:
+    def _handle_group_update(self, payload: GroupUpdatePayload) -> None:
         if payload.group_id is not None and not _GROUP_ID_RE.fullmatch(payload.group_id):
             self._close_on_protocol_error("group/update group_id is not 43 base64url characters")
             return
