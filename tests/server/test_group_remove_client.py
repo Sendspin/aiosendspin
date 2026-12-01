@@ -35,6 +35,7 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     allow_noncompliant_clients: bool = True
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 

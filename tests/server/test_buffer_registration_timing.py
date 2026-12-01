@@ -27,6 +27,7 @@ class _DummyServer:
     clock: Any
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def get_or_create_client(self, client_id: str) -> Any:  # noqa: ARG002
         raise AssertionError("unexpected get_or_create_client() in this test")
