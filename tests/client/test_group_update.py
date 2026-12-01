@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -37,7 +38,6 @@ async def _receive_group_update(conn: SendspinConnection, group_id: str) -> None
 @pytest.mark.parametrize(
     "group_id",
     [
-        "0b7d5f0e-3c1a-4e4b-9a52-6d1c1f7a2b90",
         "A" * 42 + "+",
         "A" * 44,
     ],
@@ -58,6 +58,18 @@ async def test_base64url_group_id_is_delivered() -> None:
     """A group_id of 32 random bytes in base64url reaches the listeners."""
     conn, updates = _connection()
     group_id = secrets.token_urlsafe(32)
+
+    await _receive_group_update(conn, group_id)
+
+    conn.disconnect.assert_not_awaited()  # type: ignore[attr-defined]
+    assert [update.group_id for update in updates] == [group_id]
+
+
+# DEPRECATED(spec-pr-340): remove in aiosendspin <version>
+async def test_uuid_group_id_is_delivered() -> None:
+    """A UUID group_id from an aiosendspin 10.x server reaches the listeners."""
+    conn, updates = _connection()
+    group_id = str(uuid.uuid4())
 
     await _receive_group_update(conn, group_id)
 
