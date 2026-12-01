@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from PIL import Image
 
@@ -34,7 +34,9 @@ _ENCODE_EXECUTOR = ThreadPoolExecutor(
     max_workers=_ENCODE_WORKERS, thread_name_prefix="aiosendspin-artwork"
 )
 # Shared by every group on a loop, so encodes wait here rather than in the executor queue.
-_ENCODE_SLOTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_ENCODE_SLOTS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakValueDictionary()
+)
 
 
 def _encode_slots() -> asyncio.Semaphore:

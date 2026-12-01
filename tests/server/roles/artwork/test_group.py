@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import threading
+import weakref
 from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock
@@ -17,7 +18,7 @@ from aiosendspin.models import BINARY_HEADER_SIZE
 from aiosendspin.models.artwork import ArtworkChannel, ClientHelloArtworkSupport
 from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.roles.artwork.events import ArtworkClearedEvent, ArtworkUpdatedEvent
-from aiosendspin.server.roles.artwork.group import ArtworkGroupRole
+from aiosendspin.server.roles.artwork.group import ArtworkGroupRole, _encode_slots
 from aiosendspin.server.roles.artwork.v1 import ArtworkV1Role
 
 
@@ -552,3 +553,29 @@ async def test_encode_waiting_for_a_worker_skips_a_disabled_channel(
 
     assert encodes == 2
     assert waiting.sent == []
+
+
+def test_a_loop_whose_encodes_waited_is_freed_once_closed() -> None:
+    """The shared encode limit does not keep a closed event loop alive."""
+
+    async def _wait_for_a_slot() -> None:
+        slots = _encode_slots()
+        held = 0
+        while not slots.locked():
+            await slots.acquire()
+            held += 1
+        waiter = asyncio.ensure_future(slots.acquire())
+        await asyncio.sleep(0)
+        for _ in range(held):
+            slots.release()
+        await waiter
+        slots.release()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_wait_for_a_slot())
+    loop.close()
+    freed = weakref.ref(loop)
+    del loop
+    gc.collect()
+
+    assert freed() is None
