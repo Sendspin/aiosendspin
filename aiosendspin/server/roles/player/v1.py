@@ -54,6 +54,7 @@ from aiosendspin.server.roles.player.capabilities import (
     filter_encodable_formats,
 )
 from aiosendspin.server.roles.player.events import (
+    ClientFormatChangedEvent,
     MinBufferChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,
@@ -79,7 +80,6 @@ class PlayerPersistentState:
     muted: bool = False
     buffer_tracker: BufferTracker | None = None
     buffer_capacity_scale: float = 1.0
-    max_duration_us: int = 30_000_000
     disconnect_time_us: int | None = None
     buffer_reset_handle: asyncio.TimerHandle | None = None
     output_delay_ms: int = 0
@@ -99,6 +99,8 @@ class PlayerV1Role(Role):
     - on_stream_clear(): Send stream/clear message
     - on_stream_end(): Send stream/end message
     """
+
+    requires_playback = True
 
     def __init__(
         self,
@@ -160,6 +162,11 @@ class PlayerV1Role(Role):
     @preferred_format.setter
     def preferred_format(self, value: AudioFormat | None) -> None:
         self._preferred_format = value
+
+    @property
+    def client_format(self) -> SupportedAudioFormat | None:
+        """Return the format the client asked for on this connection, or None without one."""
+        return self._client_format
 
     @property
     def preferred_codec(self) -> AudioCodec | None:
@@ -421,6 +428,26 @@ class PlayerV1Role(Role):
 
         if self._buffer_tracker is not None:
             self._buffer_tracker.reset()
+
+    def supports_timestamped_clear(self) -> bool:
+        """Player role keeps the audio buffered before a timestamped stream/clear."""
+        return True
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:  # noqa: ARG002
+        """Send stream/clear from the chunk that holds the cut and forget the audio after it."""
+        if self._sent_end_us is not None:
+            self._sent_end_us = min(self._sent_end_us, chunk_start_us)
+        if not self.has_connection():
+            return
+
+        if self._stream_started:
+            self.send_message(
+                StreamClearMessage(
+                    payload=StreamClearPayload(roles=["player"], from_timestamp=chunk_start_us)
+                )
+            )
+        if self._buffer_tracker is not None:
+            self._buffer_tracker.discard_from(chunk_start_us)
 
     def on_stream_end(self) -> None:
         """Send stream/end for an active stream and reset state."""
@@ -910,6 +937,7 @@ class PlayerV1Role(Role):
             return
         self._client_format = audio_format
         self._apply_preferred_format()
+        self.emit_client_event(ClientFormatChangedEvent(client_format=audio_format))
 
     def _apply_preferred_format(self) -> None:
         """Re-derive the stream format; restart an active stream only when it changed."""
@@ -956,7 +984,7 @@ class PlayerV1Role(Role):
 
         capacity = int(support.buffer_capacity * state.buffer_capacity_scale)
         capacity = max(1, capacity)
-        max_duration_us = state.max_duration_us
+        max_duration_us = self._client._server.player_max_buffer_duration_ms * 1000  # noqa: SLF001
 
         if state.buffer_tracker is None:
             state.buffer_tracker = BufferTracker(

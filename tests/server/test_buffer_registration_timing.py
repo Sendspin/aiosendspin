@@ -27,6 +27,7 @@ class _DummyServer:
     clock: Any
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def get_or_create_client(self, client_id: str) -> Any:  # noqa: ARG002
         raise AssertionError("unexpected get_or_create_client() in this test")
@@ -52,6 +53,9 @@ class _DummyGroup:
     prune_transformer_pool = SendspinGroup.prune_transformer_pool
 
     def _publish_if_name_changed(self, previous: str) -> None:  # noqa: ARG002
+        return
+
+    def on_client_disconnected(self, client: Any) -> None:  # noqa: ARG002
         return
 
     def on_client_connected(self, client: Any) -> None:  # noqa: ARG002

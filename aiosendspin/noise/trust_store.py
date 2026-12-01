@@ -55,7 +55,7 @@ __all__ = [
     "ServerPairingRecord",
     "ServerPairingStore",
     "StagedPairingPsk",
-    "TrustedUnpairedClient",
+    "UnpairedApproval",
 ]
 
 logger = logging.getLogger(__name__)
@@ -299,7 +299,7 @@ class StagedPairingPsk:
 
 
 @dataclass(frozen=True, slots=True)
-class TrustedUnpairedClient:
+class UnpairedApproval:
     """A ``client_id`` the operator approved for unpaired playback."""
 
     client_id: str
@@ -316,7 +316,7 @@ class TrustedUnpairedClient:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> TrustedUnpairedClient:
+    def from_dict(cls, data: Mapping[str, object]) -> UnpairedApproval:
         """Reconstruct from ``to_dict`` output."""
         return cls(
             client_id=_str(data, "client_id"),
@@ -326,7 +326,7 @@ class TrustedUnpairedClient:
 
 
 class ServerPairingStore(ABC):
-    """Long-term records, operator-staged Pairing PSKs, and trusted-unpaired clients.
+    """Long-term records, operator-staged Pairing PSKs, and unpaired approvals.
 
     Every entry is keyed by ``client_id``.
     """
@@ -364,19 +364,19 @@ class ServerPairingStore(ABC):
         """Remove the staged Pairing PSK for ``client_id`` (no-op if absent)."""
 
     @abstractmethod
-    async def trusted_unpaired(self, client_id: str) -> TrustedUnpairedClient | None:
-        """Return the trusted-unpaired approval for ``client_id``, if any."""
+    async def unpaired_approval(self, client_id: str) -> UnpairedApproval | None:
+        """Return the unpaired approval for ``client_id``, if any."""
 
     @abstractmethod
-    async def list_trusted_unpaired(self) -> Sequence[TrustedUnpairedClient]:
-        """Return all trusted-unpaired approvals."""
+    async def list_unpaired_approvals(self) -> Sequence[UnpairedApproval]:
+        """Return all unpaired approvals."""
 
     @abstractmethod
-    async def add_trusted_unpaired(self, client: TrustedUnpairedClient) -> None:
+    async def add_unpaired_approval(self, approval: UnpairedApproval) -> None:
         """Approve a client for unpaired playback."""
 
     @abstractmethod
-    async def remove_trusted_unpaired(self, client_id: str) -> None:
+    async def remove_unpaired_approval(self, client_id: str) -> None:
         """Revoke client's unpaired-playback approval (no-op if absent)."""
 
     async def records_by_owner(self, owner: str) -> Sequence[ServerPairingRecord]:
@@ -551,10 +551,10 @@ class _ServerPairingStoreBase(ServerPairingStore):
     """Shared query/mutation logic for server pairing stores; subclasses add persistence."""
 
     def __init__(self) -> None:
-        """Start with empty record, staged-Pairing-PSK, and trusted-unpaired tables."""
+        """Start with empty record, staged-Pairing-PSK, and unpaired-approval tables."""
         self._records: dict[str, ServerPairingRecord] = {}
         self._staged: dict[str, StagedPairingPsk] = {}
-        self._trusted: dict[str, TrustedUnpairedClient] = {}
+        self._approvals: dict[str, UnpairedApproval] = {}
 
     async def _save(self) -> None:
         """Flush mutated state to durable storage; a no-op for non-persistent stores."""
@@ -596,22 +596,22 @@ class _ServerPairingStoreBase(ServerPairingStore):
         if self._staged.pop(client_id, None) is not None:
             await self._save()
 
-    async def trusted_unpaired(self, client_id: str) -> TrustedUnpairedClient | None:
-        """Return the trusted-unpaired approval for ``client_id``, if any."""
-        return self._trusted.get(client_id)
+    async def unpaired_approval(self, client_id: str) -> UnpairedApproval | None:
+        """Return the unpaired approval for ``client_id``, if any."""
+        return self._approvals.get(client_id)
 
-    async def list_trusted_unpaired(self) -> Sequence[TrustedUnpairedClient]:
-        """Return all trusted-unpaired approvals."""
-        return list(self._trusted.values())
+    async def list_unpaired_approvals(self) -> Sequence[UnpairedApproval]:
+        """Return all unpaired approvals."""
+        return list(self._approvals.values())
 
-    async def add_trusted_unpaired(self, client: TrustedUnpairedClient) -> None:
-        """Approve ``client`` for unpaired playback keyed by its ``client_id``."""
-        self._trusted[client.client_id] = client
+    async def add_unpaired_approval(self, approval: UnpairedApproval) -> None:
+        """Store ``approval`` keyed by its ``client_id``."""
+        self._approvals[approval.client_id] = approval
         await self._save()
 
-    async def remove_trusted_unpaired(self, client_id: str) -> None:
+    async def remove_unpaired_approval(self, client_id: str) -> None:
         """Revoke ``client_id``'s unpaired-playback approval (no-op if absent)."""
-        if self._trusted.pop(client_id, None) is not None:
+        if self._approvals.pop(client_id, None) is not None:
             await self._save()
 
 
@@ -650,8 +650,8 @@ class FileServerPairingStore(_ServerPairingStoreBase):
             cid: StagedPairingPsk.from_dict(v)
             for cid, v in _section(data, "staged_pairing_psks").items()
         }
-        self._trusted = {
-            cid: TrustedUnpairedClient.from_dict(v)
+        self._approvals = {
+            cid: UnpairedApproval.from_dict(v)
             for cid, v in _section(data, "trusted_unpaired_clients").items()
         }
 
@@ -663,7 +663,7 @@ class FileServerPairingStore(_ServerPairingStoreBase):
                 "staged_pairing_psks": {
                     c: p.to_dict() for c, p in self._staged.items() if not _is_expired(p)
                 },
-                "trusted_unpaired_clients": {c: t.to_dict() for c, t in self._trusted.items()},
+                "trusted_unpaired_clients": {c: t.to_dict() for c, t in self._approvals.items()},
             }
             await asyncio.to_thread(_atomic_write_json, self._path, payload)
 

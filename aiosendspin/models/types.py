@@ -128,12 +128,7 @@ class BinaryMessageType(Enum):
 
     # Visualizer role (bits 00010xxx, IDs 16-23):
     VISUALIZATION_LOUDNESS = 16
-    """Loudness frame (Visualizer role, slot 0). Also reused for the legacy
-    `visualizer@_draft_r1` `VISUALIZATION_DATA` blob — same wire byte, the
-    negotiated role's `get_binary_handling` selects the framing."""
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    VISUALIZATION_DATA = 16  # noqa: PIE796
-    """Alias of `VISUALIZATION_LOUDNESS` for the legacy draft_r1 wire."""
+    """Loudness frame (Visualizer role, slot 0)."""
     VISUALIZATION_BEAT = 17
     """Musical beat event (Visualizer role, slot 1)."""
     VISUALIZATION_F_PEAK = 18
@@ -164,7 +159,7 @@ class RepeatMode(Enum):
 
 
 class SignalState(Enum):
-    """Line-sensing/signal presence reported by a source that supports it."""
+    """Whether a source has input audio to offer."""
 
     PRESENT = "present"
     ABSENT = "absent"
@@ -174,7 +169,6 @@ class PlaybackStateType(Enum):
     """Enum for Playback States."""
 
     PLAYING = "playing"
-    PAUSED = "paused"
     STOPPED = "stopped"
 
 
@@ -238,20 +232,6 @@ class ArtworkSource(Enum):
     """No artwork - channel disabled."""
 
 
-class ConnectionReason(Enum):
-    """Reason for server connection (multi-server support)."""
-
-    DISCOVERY = "discovery"
-    """Server is connecting for general availability (e.g., initial discovery, reconnection)."""
-    PAIRING = "pairing"
-    """Server is performing a pairing handshake."""
-    PLAYBACK = "playback"
-    """Server needs client for active or upcoming playback."""
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    MANAGEMENT = "management"
-    """Server is opening a dedicated management session (deprecated)."""
-
-
 class Activity(Enum):
     """A currently-active purpose on a connection, declared in server/activate."""
 
@@ -259,9 +239,6 @@ class Activity(Enum):
     """Active or upcoming playback."""
     PAIRING = "pairing"
     """A pairing exchange."""
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    MANAGEMENT = "management"
-    """A dedicated management session (deprecated)."""
 
 
 class GoodbyeReason(Enum):
@@ -327,18 +304,6 @@ class ServerErrorReason(Enum):
 
 # The sender closes the connection after these abort reasons; every other reason keeps it open.
 CLOSING_ABORT_REASONS: frozenset[PairAbortReason] = frozenset({PairAbortReason.CONCURRENT_ATTEMPT})
-
-
-# DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-class ManagementResult(Enum):
-    """Result code carried by management/result."""
-
-    OK = "ok"
-    PERMISSION_DENIED = "permission_denied"
-    ALREADY_EXISTS = "already_exists"
-    INVALID = "invalid"
-    NOT_FOUND = "not_found"
-    STORAGE_EXHAUSTED = "storage_exhausted"
 
 
 # Role ID helpers for spec-compliant role negotiation

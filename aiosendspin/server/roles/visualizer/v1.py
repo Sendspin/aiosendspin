@@ -7,8 +7,8 @@ Each binary message carries exactly one frame of one type. The role emits:
 - `spectrum` (msg 19) — per audio chunk
 - `peak` (msg 20) — per audio chunk when the onset detector fires
 - `pitch` (msg 21) — per audio chunk when a confident pitch is detected, only
-  on connections whose hello carried the pre-#195 stream configuration
-  (deprecated: the spec reserves type 21)
+  when it is the only streamed type, on connections whose hello carried the
+  pre-#195 stream configuration (deprecated: the spec reserves type 21)
 
 `beat` is *deferred* from `stream/start.types` until the first non-empty
 schedule actually lands. While beats are still being computed upstream
@@ -133,6 +133,8 @@ _WARMUP_LEAD_US = 3_000_000
 class VisualizerV1Role(Role):
     """Role implementation for `visualizer@v1` streaming."""
 
+    requires_playback = True
+
     def __init__(self, client: SendspinClient | None = None) -> None:
         """Initialize VisualizerV1Role."""
         if client is None:
@@ -158,6 +160,8 @@ class VisualizerV1Role(Role):
         # interleave with audio-chunk-driven periodic frames to satisfy
         # it. None means the cursor has not been primed yet.
         self._last_wire_emit_ts_us: int | None = None
+        # Cut of the last timestamped clear. Frames before it were sent before the clear.
+        self._clear_from_us: int | None = None
         # Beat availability for the current source. UNAVAILABLE drops
         # `beat` from the negotiated set and discards pending beats.
         self._beat_availability: BeatAvailability = BeatAvailability.PENDING
@@ -327,6 +331,7 @@ class VisualizerV1Role(Role):
         self._pending_beats.clear()
         self._has_beats_landed = False
         self._last_wire_emit_ts_us = None
+        self._clear_from_us = None
         self._beat_availability = BeatAvailability.PENDING
         self._cancel_release_timer()
         self._pending_frames.clear()
@@ -410,6 +415,8 @@ class VisualizerV1Role(Role):
             return
         end_time_us = chunk.timestamp_us + chunk.duration_us
         for frame in self._extractor.process_chunk(chunk.data, chunk.timestamp_us):
+            if self._clear_from_us is not None and frame.timestamp_us < self._clear_from_us:
+                continue
             self._drain_beats_up_to(frame.timestamp_us)
             self._emit_frame(frame, end_time_us=end_time_us, duration_us=chunk.duration_us)
 
@@ -721,6 +728,7 @@ class VisualizerV1Role(Role):
         self._pending_frames.clear()
         self._rearm_warmup_holdback()
         self._last_wire_emit_ts_us = None
+        self._clear_from_us = None
         if self._stream_started:
             self.send_message(StreamClearMessage(payload=StreamClearPayload(roles=["visualizer"])))
         self.reset_binary_timing()
@@ -730,6 +738,35 @@ class VisualizerV1Role(Role):
             # `beat` is no longer in the negotiated types until a fresh
             # schedule arrives; tell the client.
             self._reissue_stream_start()
+
+    def supports_timestamped_clear(self) -> bool:
+        """Visualizer role keeps the data buffered before a timestamped stream/clear."""
+        return True
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:  # noqa: ARG002
+        """Send stream/clear from the cut and drop the frames and beats queued after it.
+
+        Frames and beats before the cut that are still held back are sent after
+        the clear, so it starts right after the last timestamp sent when that is earlier.
+        """
+        if self._extractor is not None:
+            self._extractor.reset()
+        self._pending_beats = deque(b for b in self._pending_beats if b.timestamp_us < cut_us)
+        self._pending_frames = deque(f for f in self._pending_frames if f[0] < cut_us)
+        self._clear_from_us = cut_us
+        from_us = cut_us
+        if self._last_wire_emit_ts_us is not None:
+            # The client discards everything from the cut on, so the cursor may move back to it.
+            self._last_wire_emit_ts_us = min(self._last_wire_emit_ts_us, cut_us - 1)
+            from_us = self._last_wire_emit_ts_us + 1
+        if self._stream_started:
+            self.send_message(
+                StreamClearMessage(
+                    payload=StreamClearPayload(roles=["visualizer"], from_timestamp=from_us)
+                )
+            )
+        if self._buffer_tracker is not None:
+            self._buffer_tracker.discard_from(from_us)
 
     def on_stream_end(self) -> None:
         """End the visualizer stream and reset state.
@@ -742,6 +779,7 @@ class VisualizerV1Role(Role):
         self._pending_beats.clear()
         self._has_beats_landed = False
         self._last_wire_emit_ts_us = None
+        self._clear_from_us = None
         self._cancel_release_timer()
         self._pending_frames.clear()
         self._holdback_active = False
@@ -967,16 +1005,13 @@ class VisualizerV1Role(Role):
         else:
             exposed_types = [t for t in client_types if t != "beat"]
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        # Server-wide pitch shed: drop the (heavy) pitch feature unless it is
-        # the only exposed type, so a pitch-only client still gets its data.
+        # Drop the (heavy) pitch feature unless it is the only exposed type,
+        # so a pitch-only client still gets its data.
         # Only a legacy connection on a lenient server gets here with pitch
         # (`_filter_request`).
-        if not self._client._server.visualizer_pitch_enabled:  # noqa: SLF001
-            without_pitch: list[SupportedVisualizerType] = [
-                t for t in exposed_types if t != "pitch"
-            ]
-            if without_pitch:
-                exposed_types = without_pitch
+        without_pitch: list[SupportedVisualizerType] = [t for t in exposed_types if t != "pitch"]
+        if without_pitch:
+            exposed_types = without_pitch
         return StreamStartVisualizer.from_request(
             replace(
                 self._request,
@@ -985,26 +1020,6 @@ class VisualizerV1Role(Role):
             ),
             tracks_downbeats=self._tracks_downbeats,
         )
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def refresh_pitch_setting(self) -> None:
-        """Re-apply the server-wide pitch toggle to the live stream config.
-
-        Called by the server when `set_visualizer_pitch_enabled` flips. Rebuilds
-        the config and, if the exposed types changed, rebuilds the extractor and
-        re-emits `stream/start` so the client sees the new set.
-        """
-        if self._request is None or self._stream_config is None:
-            return
-        new_config = self._build_stream_config()
-        if new_config.types == self._stream_config.types:
-            return
-        self._stream_config = new_config
-        # Types changed (pitch added/removed). The wire-ts cursor is kept so an
-        # in-stream `stream/start` never lets timestamps decrease.
-        self._rebuild_extractor()
-        if self._stream_started:
-            self._send_stream_start()
 
     def _send_stream_start(self) -> None:
         """Send `stream/start` with the negotiated visualizer configuration."""

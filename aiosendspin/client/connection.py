@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import struct
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
@@ -23,9 +24,9 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ARTWORK_PREFIX_SIZE,
     ARTWORK_RESERVED_FLAGS,
-    ClientStateArtwork,
-    StreamArtworkChannelConfig,
+    ArtworkStatePayload,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     unpack_artwork_announce,
 )
 from aiosendspin.models.controller import ControllerCommandPayload
@@ -44,8 +45,8 @@ from aiosendspin.models.core import (
     ClientTimeMessage,
     ClientTimePayload,
     DynamicPairMethodDescriptor,
-    GroupUpdateServerMessage,
-    GroupUpdateServerPayload,
+    GroupUpdateMessage,
+    GroupUpdatePayload,
     PairMethodDescriptor,
     ServerActivateMessage,
     ServerActivatePayload,
@@ -57,13 +58,13 @@ from aiosendspin.models.core import (
     ServerStatePayload,
     ServerTimeMessage,
     ServerTimePayload,
+    ServerUnpairMessage,
     StreamClearMessage,
     StreamEndMessage,
     StreamStartMessage,
     SupportedPairMethods,
     UnpairedAccess,
 )
-from aiosendspin.models.management import ServerUnpairMessage
 from aiosendspin.models.player import (
     PLAYER_AUDIO_HEADER_SIZE,
     PlayerStatePayload,
@@ -123,7 +124,12 @@ from aiosendspin.noise.pairing import (
 from aiosendspin.noise.pairing_code import format_pairing_code
 from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk
 from aiosendspin.noise.wire import EncryptedWebSocket, QueuedEncryptedWebSocket
-from aiosendspin.util import WARN_INTERVAL_S, _peek_message_type
+from aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
+    WARN_INTERVAL_S,
+    _peek_message_type,
+    truncate_utf8,
+)
 
 from .models import AudioFormat, PCMFormat, ServerInfo
 from .time_sync import SendspinTimeFilter
@@ -169,7 +175,7 @@ _ARTWORK_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
         BinaryMessageType.ARTWORK_CHANNEL_3,
     }
 )
-_ARTWORK_CHANNEL_NONE = StreamArtworkChannelConfig(source=ArtworkSource.NONE)
+_ARTWORK_CHANNEL_NONE = StreamStartArtworkChannel(source=ArtworkSource.NONE)
 
 _VISUALIZATION_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
     {
@@ -183,6 +189,11 @@ _VISUALIZATION_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
 
 # Binary message IDs the spec leaves to application-specific roles.
 _APPLICATION_BINARY_TYPES = range(192, 256)
+
+_GROUP_ID_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+# DEPRECATED(spec-pr-340): remove in aiosendspin <version>
+# Servers on aiosendspin 10.x send `str(uuid.uuid4())` as the group id.
+_LEGACY_GROUP_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 @dataclass(slots=True)
@@ -230,7 +241,7 @@ def _malformed_artwork_message(payload: bytes) -> str | None:
 
 def _artwork_channel_config(
     artwork: StreamStartArtwork | None, channel: int
-) -> StreamArtworkChannelConfig:
+) -> StreamStartArtworkChannel:
     """Return the stream/start configuration of `channel`, uncovered ones as `none`."""
     if artwork is None or channel >= len(artwork.channels):
         return _ARTWORK_CHANNEL_NONE
@@ -322,7 +333,7 @@ class SendspinConnection:
     _protocol_error_task: asyncio.Task[None] | None = None
     """Task closing the connection after a protocol error."""
 
-    _group_state: GroupUpdateServerPayload | None = None
+    _group_state: GroupUpdatePayload | None = None
     """Latest group state received from server."""
     _server_state: ServerStatePayload | None = None
     """Current state of each role object received from server."""
@@ -339,7 +350,7 @@ class SendspinConnection:
         self._reported_volume = client.initial_volume
         self._reported_muted = client.initial_muted
         self._reported_supported_commands: frozenset[PlayerCommand] = frozenset()
-        self._reported_source_signal: SignalState | None = None
+        self._reported_source_signal = SignalState.ABSENT
         self._selected_pairing: ActivatePairing | None = None
         self._pairing_index = 0
         self._pairing_attempt_in_progress = False
@@ -450,7 +461,7 @@ class SendspinConnection:
 
         Raises RuntimeError after closing with ``client/goodbye`` ``concurrent_attempt``.
         """
-        if self._client.has_connection_slot(self):
+        if self._client._has_connection_slot(self):  # noqa: SLF001
             return
         await self.goodbye_and_disconnect(GoodbyeReason.CONCURRENT_ATTEMPT)
         raise RuntimeError("open connection limit reached")
@@ -582,10 +593,10 @@ class SendspinConnection:
     async def _apply_activation(self, payload: ServerActivatePayload) -> GoodbyeReason | None:
         """Apply a ``server/activate``'s state, or return the goodbye reason that rejects it."""
         assert self._noise_psk is not None
-        if payload.ignored_activities:
+        if payload.unrecognized_activities:
             logger.warning(
                 "Rejecting server/activate with unrecognized activities: %s",
-                ", ".join(payload.ignored_activities),
+                ", ".join(payload.unrecognized_activities),
             )
             return GoodbyeReason.UNAUTHORIZED
         category = self._noise_psk.category
@@ -618,10 +629,10 @@ class SendspinConnection:
             ):
                 return GoodbyeReason.PAIRING_REQUIRED
             return GoodbyeReason.UNAUTHORIZED
-        self._activities = payload.activities
         source_dropped = (
             Roles.SOURCE.value in self._active_roles and Roles.SOURCE.value not in effective_roles
-        )
+        ) or (Activity.PLAYBACK in self._activities and Activity.PLAYBACK not in activities)
+        self._activities = payload.activities
         self._discard_removed_role_state(effective_roles)
         self._end_removed_role_streams(effective_roles)
         self._active_roles = effective_roles
@@ -630,10 +641,10 @@ class SendspinConnection:
         self._end_rehandshake_quiet_period()
         if source_dropped:
             self._source_start_authorized = False
-            if self._source_stream_active and self.connected:
+            if self.connected:
                 await self.send_client_stream_end()
         self._selected_pairing = payload.pairing
-        await self._client.note_playback_activity(self)
+        await self._client._note_playback_activity(self)  # noqa: SLF001
         return None
 
     async def start(self) -> None:
@@ -704,7 +715,7 @@ class SendspinConnection:
                 await self.disconnect()
                 return
             logger.info("Pairing attempt with %s ended: %s", self._server_id, err.reason.value)
-            self._client.notify_pairing_abort_callback(err.reason)
+            self._client._notify_pairing_abort_callback(err.reason)  # noqa: SLF001
         except Exception:
             logger.exception("Pairing attempt with %s failed", self._server_id)
             await self.disconnect()
@@ -731,7 +742,7 @@ class SendspinConnection:
                     server_id=self._server_id,
                     store=store,
                     on_finalize=self._end_cancellability,
-                    protected_psk_ids=self._client.protected_psk_ids,
+                    protected_psk_ids=self._client._protected_psk_ids,  # noqa: SLF001
                 )
             return
         assert self._handshake_hash is not None
@@ -750,14 +761,14 @@ class SendspinConnection:
                         server_id=self._server_id,
                         store=store,
                         on_finalize=self._end_cancellability,
-                        protected_psk_ids=self._client.protected_psk_ids,
+                        protected_psk_ids=self._client._protected_psk_ids,  # noqa: SLF001
                     )
             except LocalPairingAbortError as err:
                 # The client aborts with pairing_code_mismatch only when server_kc fails.
                 if err.reason is PairAbortReason.PAIRING_CODE_MISMATCH:
-                    self._client.record_pairing_window_attempt(self, paired=False)
+                    self._client._record_pairing_window_attempt(self, paired=False)  # noqa: SLF001
                 raise
-            self._client.record_pairing_window_attempt(self, paired=True)
+            self._client._record_pairing_window_attempt(self, paired=True)  # noqa: SLF001
             return
         pairing_format = PairingCodeFormat(pairing.format)
         try:
@@ -767,20 +778,29 @@ class SendspinConnection:
                 await store.reset_pairing_rounds()
                 # The operator action is spent on lifting the hold-back.
                 self._client.close_pairing_window()
-            with self._attempt_in_progress():
-                await run_dynamic_pairing_code_client(
-                    ws,
-                    handshake_hash=self._handshake_hash,
-                    pairing_index=pairing_index,
-                    pairing_format=pairing_format,
-                    pairing_code_emitter=partial(
-                        self._emit_pairing_code, pairing_format=pairing_format
-                    ),
-                    server_id=self._server_id,
-                    store=store,
-                    on_finalize=self._end_cancellability,
-                    protected_psk_ids=self._client.protected_psk_ids,
-                )
+            try:
+                with self._attempt_in_progress():
+                    await run_dynamic_pairing_code_client(
+                        ws,
+                        handshake_hash=self._handshake_hash,
+                        pairing_index=pairing_index,
+                        pairing_format=pairing_format,
+                        pairing_code_emitter=partial(
+                            self._emit_pairing_code, pairing_format=pairing_format
+                        ),
+                        server_id=self._server_id,
+                        store=store,
+                        on_finalize=self._end_cancellability,
+                        protected_psk_ids=self._client._protected_psk_ids,  # noqa: SLF001
+                    )
+            finally:
+                # A window opened before or during an attempt that ends at the round limit does
+                # not lift the hold-back.
+                if (
+                    self._client._pairing_window_admits(self)  # noqa: SLF001
+                    and await store.is_pairing_round_limit_reached()
+                ):
+                    self._client.close_pairing_window()
         finally:
             self._end_cancellability()
             await self._emit_pairing_code(None, pairing_format=pairing_format)
@@ -804,9 +824,9 @@ class SendspinConnection:
         With no window open, signals ``client/pair-pending`` first and waits, raising if the
         server aborts meanwhile.
         """
-        if self._client.pairing_window_admits(self):
+        if self._client._pairing_window_admits(self):  # noqa: SLF001
             # Claims the window without signalling pair-pending, since none is awaited.
-            await self._client.await_pairing_window(self)
+            await self._client._await_pairing_window(self)  # noqa: SLF001
             return
         await ws.send_str(
             ClientPairPendingMessage(
@@ -815,7 +835,7 @@ class SendspinConnection:
                 ),
             ).to_json(),
         )
-        window = asyncio.ensure_future(self._client.await_pairing_window(self))
+        window = asyncio.ensure_future(self._client._await_pairing_window(self))  # noqa: SLF001
         receive = asyncio.create_task(receive_pairing_abort(ws))
         try:
             done, _ = await asyncio.wait((window, receive), return_when=asyncio.FIRST_COMPLETED)
@@ -1078,7 +1098,7 @@ class SendspinConnection:
         self._active_roles = []
 
         self._closed.set()
-        self._client.on_connection_closed(self)
+        self._client._on_connection_closed(self)  # noqa: SLF001
 
     async def send_full_player_state(self) -> None:
         """Resend the last reported player state when the player role is active."""
@@ -1169,7 +1189,7 @@ class SendspinConnection:
             return None
         return SourceStatePayload(signal=self._reported_source_signal)
 
-    def _active_artwork_state(self) -> ClientStateArtwork | None:
+    def _active_artwork_state(self) -> ArtworkStatePayload | None:
         """Return the artwork object every client/state carries while the role is active."""
         return self._client.artwork_state if self._is_role_active("artwork") else None
 
@@ -1293,14 +1313,7 @@ class SendspinConnection:
             await self._send_bytes_locked(header + frame)
 
     async def send_source_signal(self, signal: SignalState) -> None:
-        """
-        Report source signal presence.
-
-        Raises RuntimeError unless the client advertised the ``line_sense`` feature.
-        """
-        support = self._client.source_support
-        if support is None or support.features is None or not support.features.line_sense:
-            raise RuntimeError("Source signal requires the line_sense feature")
+        """Report whether the source has input audio to offer."""
         self._ensure_source_authorized()
         self._reported_source_signal = signal
         if not self.is_time_synchronized():
@@ -1329,13 +1342,22 @@ class SendspinConnection:
             # DEPRECATED(spec-pr-177): remove in aiosendspin <version>
             # Player commands are declared in client/state, never in the hello.
             player_support = replace(player_support, supported_commands=None)
+        device_info = self._client.device_info
+        if device_info is not None:
+            device_info = replace(
+                device_info,
+                **{
+                    f.name: truncate_utf8(value, FRIENDLY_NAME_MAX_BYTES)
+                    for f in fields(device_info)
+                    if (value := getattr(device_info, f.name)) is not None
+                },
+            )
         payload = ClientHelloPayload(
-            name=self._client.client_name,
+            name=truncate_utf8(self._client.client_name, FRIENDLY_NAME_MAX_BYTES),
             supported_roles=[r.value for r in self._client.roles],
-            device_info=self._client.device_info,
+            device_info=device_info,
             player_support=player_support,
             visualizer_support=self._client.visualizer_support,
-            source_support=self._client.source_support,
             supported_pair_methods=await self._build_supported_pair_methods(),
             unpaired_access=UnpairedAccess(enabled=await self._unpaired_access_enabled()),
         )
@@ -1487,7 +1509,7 @@ class SendspinConnection:
                 self._handle_stream_clear(message)
             case StreamEndMessage():
                 self._handle_stream_end(message)
-            case GroupUpdateServerMessage(payload=payload):
+            case GroupUpdateMessage(payload=payload):
                 self._handle_group_update(payload)
             case ServerStateMessage(payload=payload):
                 self._handle_server_state(payload)
@@ -1516,7 +1538,7 @@ class SendspinConnection:
 
         raw_type = payload[0]
         if raw_type in _APPLICATION_BINARY_TYPES:
-            self._client.notify_application_binary(raw_type, payload[1:])
+            self._client._notify_application_binary(raw_type, payload[1:])  # noqa: SLF001
             return
         try:
             message_type = BinaryMessageType(raw_type)
@@ -1524,12 +1546,13 @@ class SendspinConnection:
             self._warn_dropped_binary("Unknown binary message type: %s", raw_type)
             return
 
+        playback = Activity.PLAYBACK in self._activities
         if message_type is BinaryMessageType.AUDIO_CHUNK:
-            role_active = self._stream_active
+            role_active = playback and self._stream_active
         elif message_type in _ARTWORK_BINARY_TYPES:
             role_active = self._artwork_stream_active
         elif message_type in _VISUALIZATION_BINARY_TYPES:
-            role_active = self._visualizer_stream_active
+            role_active = playback and self._visualizer_stream_active
         else:
             role_active = False
 
@@ -1648,6 +1671,12 @@ class SendspinConnection:
             await self._send_full_client_state()
 
     async def _handle_stream_start(self, message: StreamStartMessage) -> None:
+        if Activity.PLAYBACK not in self._activities and (
+            message.payload.player is not None or message.payload.visualizer is not None
+        ):
+            message = replace(
+                message, payload=replace(message.payload, player=None, visualizer=None)
+            )
         if message.payload.visualizer is not None:
             self._current_visualizer_config = message.payload.visualizer
             self._visualizer_stream_active = True
@@ -1668,7 +1697,7 @@ class SendspinConnection:
                 or message.payload.artwork is not None
                 or message.payload.application_objects
             ):
-                self._client.notify_stream_start(message)
+                self._client._notify_stream_start(message)  # noqa: SLF001
             else:
                 logger.debug("Stream start message without player payload")
             return
@@ -1711,20 +1740,20 @@ class SendspinConnection:
         )
 
         if not is_format_update:
-            self._client.notify_stream_start(message)
+            self._client._notify_stream_start(message)  # noqa: SLF001
             await self._send_time_message()
 
     def _handle_stream_clear(self, message: StreamClearMessage) -> None:
         roles = message.payload.roles
         logger.debug("Stream clear received for roles: %s", roles or "all")
-        self._client.notify_stream_clear(roles)
+        self._client._notify_stream_clear(roles)  # noqa: SLF001
 
     def _handle_stream_end(self, message: StreamEndMessage) -> None:
         roles = message.payload.roles
         logger.debug("Stream ended for roles: %s", roles or "all")
 
         self._end_streams(roles)
-        self._client.notify_stream_end(roles)
+        self._client._notify_stream_end(roles)  # noqa: SLF001
 
     def _end_streams(self, roles: list[str] | None) -> None:
         """Mark the streams of `roles` (all when `None`) inactive and drop their state."""
@@ -1741,7 +1770,7 @@ class SendspinConnection:
             self._artwork_stream_active = False
             self._reset_artwork()
             for channel in sorted(self._artwork_shown):
-                self._client.notify_artwork(channel, b"")
+                self._client._notify_artwork(channel, b"")  # noqa: SLF001
             self._artwork_shown.clear()
 
     def _end_removed_role_streams(self, active_roles: list[str]) -> None:
@@ -1760,11 +1789,19 @@ class SendspinConnection:
         if not ended:
             return
         self._end_streams(ended)
-        self._client.notify_stream_end(ended)
+        self._client._notify_stream_end(ended)  # noqa: SLF001
 
-    def _handle_group_update(self, payload: GroupUpdateServerPayload) -> None:
+    def _handle_group_update(self, payload: GroupUpdatePayload) -> None:
+        group_id = payload.group_id
+        if (
+            group_id is not None
+            and not _GROUP_ID_RE.fullmatch(group_id)
+            and not _LEGACY_GROUP_ID_RE.fullmatch(group_id)
+        ):
+            self._close_on_protocol_error("group/update group_id is not 43 base64url characters")
+            return
         self._group_state = payload
-        self._client.notify_group_callback(payload)
+        self._client._notify_group_callback(payload)  # noqa: SLF001
 
     def _discard_removed_role_state(self, active_roles: list[str]) -> None:
         """Discard current and scheduled server/state of every role missing from `active_roles`."""
@@ -1773,9 +1810,9 @@ class SendspinConnection:
         if state is None or not removed:
             return
         notifiers = {
-            "metadata": self._client.notify_metadata_callback,
-            "controller": self._client.notify_controller_callback,
-            "color": self._client.notify_color_callback,
+            "metadata": self._client._notify_metadata_callback,  # noqa: SLF001
+            "controller": self._client._notify_controller_callback,  # noqa: SLF001
+            "color": self._client._notify_color_callback,  # noqa: SLF001
         }
         scheduled = [family for family in removed if family in self._pending_state]
         for family in scheduled:
@@ -1815,9 +1852,9 @@ class SendspinConnection:
             undefined: dict[str, Any] = {name: undefined_field()}
             current = replace(current, **undefined)
             if name == "metadata":
-                self._client.notify_scheduled_metadata(payload)
+                self._client._notify_scheduled_metadata(payload)  # noqa: SLF001
             else:
-                self._client.notify_scheduled_color(payload)
+                self._client._notify_scheduled_color(payload)  # noqa: SLF001
         self._apply_server_state(current, payload)
 
     def _apply_server_state(self, current: ServerStatePayload, payload: ServerStatePayload) -> None:
@@ -1826,11 +1863,11 @@ class SendspinConnection:
             current if self._server_state is None else self._server_state.merge(current)
         )
         if not isinstance(current.controller, UndefinedField):
-            self._client.notify_controller_callback(payload)
+            self._client._notify_controller_callback(payload)  # noqa: SLF001
         if not isinstance(current.metadata, UndefinedField):
-            self._client.notify_metadata_callback(payload)
+            self._client._notify_metadata_callback(payload)  # noqa: SLF001
         if not isinstance(current.color, UndefinedField):
-            self._client.notify_color_callback(payload)
+            self._client._notify_color_callback(payload)  # noqa: SLF001
 
     def _apply_pending_state(self, name: str) -> None:
         """Make the scheduled update of role object `name` current."""
@@ -1882,7 +1919,7 @@ class SendspinConnection:
                 and player_cmd.output_delay_ms is not None
             ):
                 self._client.set_output_delay_ms(float(player_cmd.output_delay_ms))
-        self._client.notify_server_command_callback(payload)
+        self._client._notify_server_command_callback(payload)  # noqa: SLF001
 
     async def _apply_source_command(self, command: Literal["start", "stop"]) -> bool:
         """Apply a server source command and return whether it had an effect."""
@@ -1892,6 +1929,7 @@ class SendspinConnection:
                 or self._source_stream_active
                 or not self._wire_available()
                 or not self._is_role_active("source")
+                or Activity.PLAYBACK not in self._activities
             ):
                 return False
             self._source_start_authorized = True
@@ -1924,7 +1962,7 @@ class SendspinConnection:
             return
         # Pass server timestamp directly to callback - it handles time conversion
         # to allow for dynamic time base updates
-        self._client.notify_audio_chunk(
+        self._client._notify_audio_chunk(  # noqa: SLF001
             timestamp_us, payload, self._current_audio_format, send_ahead
         )
 
@@ -1993,7 +2031,7 @@ class SendspinConnection:
             self._artwork_shown.add(channel)
         else:
             self._artwork_shown.discard(channel)
-        self._client.notify_artwork(channel, image)
+        self._client._notify_artwork(channel, image)  # noqa: SLF001
 
     def _discard_pending_artwork(self, channel: int) -> None:
         """Discard the channel's pending image, ending its transfer if in flight."""
@@ -2028,7 +2066,7 @@ class SendspinConnection:
             logger.exception("Failed to parse visualization frame")
             return
         if frame is not None and not self._is_visualization_late(frame.timestamp_us):
-            self._client.notify_visualizer_callbacks([frame])
+            self._client._notify_visualizer_callbacks([frame])  # noqa: SLF001
 
     @staticmethod
     def _parse_visualization_frame(
@@ -2076,7 +2114,7 @@ class SendspinConnection:
         if self._is_visualization_late(ts):
             return
         is_downbeat = bool(payload[8] & 0b0000_0001)
-        self._client.notify_visualizer_callbacks(
+        self._client._notify_visualizer_callbacks(  # noqa: SLF001
             [VisualizerFrame(timestamp_us=ts, is_downbeat=is_downbeat)]
         )
 

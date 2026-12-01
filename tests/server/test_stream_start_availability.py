@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from aiosendspin.models.artwork import ClientStateArtwork
+from aiosendspin.models.artwork import ArtworkStatePayload
 from aiosendspin.models.core import ClientStatePayload, StreamStartMessage
 from aiosendspin.models.source import SourceStatePayload
 from aiosendspin.models.types import PlaybackStateType, Roles
@@ -33,7 +33,7 @@ from tests.server.test_role_activation import (
     _client,
     _connect,
     _hello,
-    _set_trusted,
+    _set_approved,
 )
 
 _FORMAT = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
@@ -116,6 +116,7 @@ async def _joiner_in_playing_group(
 ) -> tuple[SendspinConnection, PushStream]:
     """Return a connection awaiting its initial client/state, grouped with a playing owner."""
     conn, _fake = await _connect(_hello(roles or [Roles.PLAYER.value]), send_state=False)
+    conn._subscribe_activity_events()  # noqa: SLF001
     server = conn._server  # noqa: SLF001
     monkeypatch.setattr(
         server, "request_client_playback_connection", lambda _client_id: False, raising=False
@@ -373,7 +374,7 @@ async def test_initial_unavailable_state_leaves_a_solo_group_playing(
     )
 
     assert not _client(conn).available
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
     stream.stop()
 
 
@@ -389,7 +390,7 @@ async def test_first_state_after_roles_activate_leaves_a_solo_group_playing(
         lambda _client_id: False,
         raising=False,
     )
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=True)
     group = _client(conn).group
     stream = group.start_stream()
 
@@ -398,7 +399,7 @@ async def test_first_state_after_roles_activate_leaves_a_solo_group_playing(
     )
 
     assert not _client(conn).available
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
     stream.stop()
 
 
@@ -452,7 +453,7 @@ async def test_artwork_starts_with_the_current_image_once_available() -> None:
     group_role = _client(conn).group.group_role("artwork")
     assert isinstance(group_role, ArtworkGroupRole)
     await group_role.set_album_artwork(Image.new("RGB", (10, 10)))
-    artwork = ClientStateArtwork(channels=[_ARTWORK_CHANNEL])
+    artwork = ArtworkStatePayload(channels=[_ARTWORK_CHANNEL])
 
     await conn._handle_client_state(  # noqa: SLF001
         ClientStatePayload(available=False, artwork=artwork)
@@ -477,12 +478,14 @@ async def test_artwork_starts_with_the_channels_of_the_state_that_makes_it_avail
     """A client/state reporting available: true with new channels starts only those channels."""
     conn, _fake = await _connect(_hello([Roles.ARTWORK.value]), send_state=False)
     await conn._handle_client_state(  # noqa: SLF001
-        ClientStatePayload(available=False, artwork=ClientStateArtwork(channels=[_ARTWORK_CHANNEL]))
+        ClientStatePayload(
+            available=False, artwork=ArtworkStatePayload(channels=[_ARTWORK_CHANNEL])
+        )
     )
     channel = dataclasses.replace(_ARTWORK_CHANNEL, width=600)
 
     await conn._handle_client_state(  # noqa: SLF001
-        ClientStatePayload(available=True, artwork=ClientStateArtwork(channels=[channel]))
+        ClientStatePayload(available=True, artwork=ArtworkStatePayload(channels=[channel]))
     )
 
     starts = [
@@ -500,12 +503,6 @@ async def test_visualizer_stream_starts_once_the_reconnected_client_is_available
     """A visualizer in a playing group gets stream/start only once the client is available."""
     conn, stream = await _joiner_in_playing_group(
         monkeypatch, audio_s=2, roles=[Roles.PLAYER.value, Roles.VISUALIZER.value]
-    )
-    monkeypatch.setattr(
-        conn._server,  # noqa: SLF001
-        "visualizer_pitch_enabled",
-        False,
-        raising=False,
     )
     visualizer = VisualizerStatePayload(types=["loudness"], rate_max=30)
 
@@ -537,6 +534,7 @@ async def test_legacy_external_source_player_gets_stream_start(
 ) -> None:
     """A client in the legacy `external_source` state gets stream/start to leave it."""
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]))
+    conn._subscribe_activity_events()  # noqa: SLF001
     monkeypatch.setattr(
         conn._server,  # noqa: SLF001
         "request_client_playback_connection",

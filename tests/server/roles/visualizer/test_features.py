@@ -10,8 +10,8 @@ import numpy as np
 
 from aiosendspin.models.types import BinaryMessageType
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     StreamStartVisualizer,
+    VisualizerSpectrum,
 )
 from aiosendspin.server.roles.visualizer.features import VisualizerFeatureExtractor
 from aiosendspin.server.roles.visualizer.packing import pack_visualizer_frame
@@ -42,7 +42,7 @@ def _spectrum_config(rate_max: int = 60, n_bins: int = 12) -> StreamStartVisuali
     return StreamStartVisualizer(
         types=("loudness", "f_peak", "spectrum"),
         rate_max=rate_max,
-        spectrum=ClientHelloVisualizerSpectrum(
+        spectrum=VisualizerSpectrum(
             n_disp_bins=n_bins,
             scale="lin",
             f_min=20,

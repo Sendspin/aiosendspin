@@ -29,6 +29,7 @@ class DummyServer:
     clock: ManualClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def _signal_client_connected(self, client_id: str) -> None:
         pass
@@ -52,6 +53,7 @@ class CaptureConnection:
     """Capture JSON + binary messages in order."""
 
     receives_group_updates = True
+    _declares_playback = True
 
     def __init__(self) -> None:
         """Initialize an empty event capture buffer."""

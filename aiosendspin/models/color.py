@@ -26,7 +26,7 @@ def _validate_rgb(name: str, value: _RGB) -> None:
 
 # Server -> Client: server/state color object
 @dataclass
-class SessionUpdateColor(SendspinModel):
+class ColorStatePayload(SendspinModel):
     """Color object in server/state message."""
 
     _RGB_FIELDS: ClassVar[tuple[str, ...]] = (

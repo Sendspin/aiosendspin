@@ -30,7 +30,7 @@ from aiosendspin.noise.trust_store import (
     ServerPairingRecord,
     ServerPairingStore,
     StagedPairingPsk,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from tests.pairing_stores import seed_used_client_records
 
@@ -256,34 +256,34 @@ async def test_server_store_remove_record(server_store: ServerPairingStore) -> N
     await server_store.remove_record("client-A")  # no-op
 
 
-def test_trusted_unpaired_client_round_trip() -> None:
-    """TrustedUnpairedClient.to_dict/from_dict preserves every field."""
-    client = TrustedUnpairedClient(client_id="client-A", approved_roles=frozenset({"source"}))
-    restored = TrustedUnpairedClient.from_dict(client.to_dict())
+def test_unpaired_approval_round_trip() -> None:
+    """UnpairedApproval.to_dict/from_dict preserves every field."""
+    client = UnpairedApproval(client_id="client-A", approved_roles=frozenset({"source"}))
+    restored = UnpairedApproval.from_dict(client.to_dict())
     assert restored == client
 
 
-def test_trusted_unpaired_client_without_approved_roles_loads() -> None:
+def test_unpaired_approval_without_approved_roles_loads() -> None:
     """A record saved before role approval existed loads with no approved roles."""
-    restored = TrustedUnpairedClient.from_dict(
+    restored = UnpairedApproval.from_dict(
         {"client_id": "client-A", "created_at": "2026-05-01T12:00:00+00:00"}
     )
     assert restored.approved_roles == frozenset()
 
 
-async def test_server_store_trusted_unpaired_lifecycle(server_store: ServerPairingStore) -> None:
-    """Trusted-unpaired approvals: add, look up, list, remove (no-op when absent)."""
-    assert await server_store.trusted_unpaired("client-A") is None
-    assert list(await server_store.list_trusted_unpaired()) == []
+async def test_server_store_unpaired_approval_lifecycle(server_store: ServerPairingStore) -> None:
+    """Unpaired approvals: add, look up, list, remove (no-op when absent)."""
+    assert await server_store.unpaired_approval("client-A") is None
+    assert list(await server_store.list_unpaired_approvals()) == []
 
-    client = TrustedUnpairedClient(client_id="client-A")
-    await server_store.add_trusted_unpaired(client)
-    assert await server_store.trusted_unpaired("client-A") == client
-    assert list(await server_store.list_trusted_unpaired()) == [client]
+    client = UnpairedApproval(client_id="client-A")
+    await server_store.add_unpaired_approval(client)
+    assert await server_store.unpaired_approval("client-A") == client
+    assert list(await server_store.list_unpaired_approvals()) == [client]
 
-    await server_store.remove_trusted_unpaired("client-A")
-    assert await server_store.trusted_unpaired("client-A") is None
-    await server_store.remove_trusted_unpaired("client-A")  # no-op
+    await server_store.remove_unpaired_approval("client-A")
+    assert await server_store.unpaired_approval("client-A") is None
+    await server_store.remove_unpaired_approval("client-A")  # no-op
 
 
 async def test_server_store_list_staged_pairing_psks(server_store: ServerPairingStore) -> None:
@@ -301,26 +301,26 @@ async def test_file_server_store_absent_file_is_empty(tmp_path: Path) -> None:
     store = await FileServerPairingStore.open(tmp_path / "pairings.json")
     assert await store.record_by_client_id("client-A") is None
     assert list(await store.list_records()) == []
-    assert await store.trusted_unpaired("client-A") is None
+    assert await store.unpaired_approval("client-A") is None
 
 
 async def test_file_server_store_persists_all_categories(tmp_path: Path) -> None:
-    """Records, staged Pairing PSKs, and trusted-unpaired clients survive a reload."""
+    """Records, staged Pairing PSKs, and unpaired approvals survive a reload."""
     path = tmp_path / "sub" / "pairings.json"  # parent dir created on write
     store = await FileServerPairingStore.open(path)
     record = _server_record(client_id="client-A")
     staged = _staged_psk()
-    trusted = TrustedUnpairedClient(client_id="client-T")
+    trusted = UnpairedApproval(client_id="client-T")
     await store.store_record(record)
     await store.stage_pairing_psk("client-S", staged)
-    await store.add_trusted_unpaired(trusted)
+    await store.add_unpaired_approval(trusted)
 
     reloaded = await FileServerPairingStore.open(path)
     assert await reloaded.record_by_client_id("client-A") == record
     assert list(await reloaded.list_records()) == [record]
     assert await reloaded.staged_pairing_psk("client-S") == staged
     assert list(await reloaded.list_staged_pairing_psks()) == [staged]
-    assert await reloaded.trusted_unpaired("client-T") == trusted
+    assert await reloaded.unpaired_approval("client-T") == trusted
 
 
 # DEPRECATED(spec-pr-179): remove in aiosendspin <version>
@@ -422,13 +422,13 @@ async def test_file_server_store_save_drops_expired_staged_pairing_psk(tmp_path:
 
 
 async def test_file_server_store_removal_persists(tmp_path: Path) -> None:
-    """Removing a trusted-unpaired approval is reflected after a reload."""
+    """Removing a unpaired approval is reflected after a reload."""
     path = tmp_path / "pairings.json"
     store = await FileServerPairingStore.open(path)
-    await store.add_trusted_unpaired(TrustedUnpairedClient(client_id="client-T"))
-    await store.remove_trusted_unpaired("client-T")
+    await store.add_unpaired_approval(UnpairedApproval(client_id="client-T"))
+    await store.remove_unpaired_approval("client-T")
     reloaded = await FileServerPairingStore.open(path)
-    assert await reloaded.trusted_unpaired("client-T") is None
+    assert await reloaded.unpaired_approval("client-T") is None
 
 
 async def test_file_server_store_tolerates_absent_sections(tmp_path: Path) -> None:
@@ -439,7 +439,7 @@ async def test_file_server_store_tolerates_absent_sections(tmp_path: Path) -> No
     store = await FileServerPairingStore.open(path)
     assert await store.record_by_client_id("client-A") == record
     assert list(await store.list_staged_pairing_psks()) == []
-    assert list(await store.list_trusted_unpaired()) == []
+    assert list(await store.list_unpaired_approvals()) == []
 
 
 # DEPRECATED(spec-pr-179): remove in aiosendspin <version>
@@ -471,7 +471,7 @@ async def test_file_server_store_loads_legacy_pair_method_names(tmp_path: Path) 
     assert record_b is not None
     assert record_b.pair_methods == [PairMethod.PAIRING_PSK, PairMethod.STATIC_PAIRING_CODE]
     assert await store.staged_pairing_psk("client-S") == staged
-    assert await store.trusted_unpaired("client-T") is not None
+    assert await store.unpaired_approval("client-T") is not None
 
 
 async def test_file_server_store_skips_record_with_unknown_pair_method(
@@ -504,7 +504,7 @@ async def test_file_server_store_skips_record_with_unknown_pair_method(
     assert list(await store.list_records()) == [ServerPairingRecord.from_dict(known)]
     assert await store.record_by_client_id("client-X") is None
     assert await store.staged_pairing_psk("client-S") == staged
-    assert await store.trusted_unpaired("client-T") is not None
+    assert await store.unpaired_approval("client-T") is not None
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
     assert "client-X" in caplog.records[0].getMessage()
     assert "carrier_pigeon" in caplog.records[0].getMessage()

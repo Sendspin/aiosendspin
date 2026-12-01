@@ -23,6 +23,7 @@ class _DummyServer:
     clock: Any
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
         return False
@@ -44,6 +45,9 @@ class _DummyGroup:
     prune_transformer_pool = SendspinGroup.prune_transformer_pool
 
     def _publish_if_name_changed(self, previous: str) -> None:  # noqa: ARG002
+        return
+
+    def on_client_disconnected(self, client: SendspinClient) -> None:  # noqa: ARG002
         return
 
     def on_client_connected(self, client: SendspinClient) -> None:  # noqa: ARG002

@@ -10,12 +10,12 @@ import pytest
 
 from aiosendspin.client.connection import SendspinConnection
 from aiosendspin.clock import ManualClock
-from aiosendspin.models.types import BinaryMessageType, Roles
+from aiosendspin.models.types import Activity, BinaryMessageType, Roles
 from aiosendspin.models.visualizer import (
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     StreamStartVisualizer,
     VisualizerFrame,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
 
@@ -27,11 +27,9 @@ def _basic_config(
     types: tuple[str, ...] = ("loudness",),
     n_disp_bins: int = 8,
 ) -> StreamStartVisualizer:
-    spectrum: ClientHelloVisualizerSpectrum | None = None
+    spectrum: VisualizerSpectrum | None = None
     if "spectrum" in types:
-        spectrum = ClientHelloVisualizerSpectrum(
-            n_disp_bins=n_disp_bins, scale="lin", f_min=20, f_max=16_000
-        )
+        spectrum = VisualizerSpectrum(n_disp_bins=n_disp_bins, scale="lin", f_min=20, f_max=16_000)
     # The parser only consults `types` + spectrum metadata to validate frame
     # widths, so the rest of the config can stay at defaults.
     return StreamStartVisualizer(types=types, rate_max=30, spectrum=spectrum)  # type: ignore[arg-type]
@@ -230,6 +228,7 @@ async def test_handle_beat_rejects_empty_payload() -> None:
 async def test_reserved_type_21_is_ignored() -> None:
     """A type-21 binary reaches no visualizer callback and raises nothing."""
     connection, received = _connection_with_visualizer_callback()
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     connection._visualizer_stream_active = True  # noqa: SLF001
 
     body = struct.pack(">q", _NOW_US) + struct.pack(">H", 0x4500) + bytes([200])

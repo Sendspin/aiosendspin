@@ -15,12 +15,12 @@ from aiohttp import WSMessage, WSMsgType
 
 from aiosendspin.models import pack_binary_header_raw
 from aiosendspin.models.artwork import pack_artwork_cancel, pack_artwork_parts
-from aiosendspin.models.color import SessionUpdateColor
+from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.core import (
     ClientTimeMessage,
     ClientTimePayload,
-    GroupUpdateServerMessage,
-    GroupUpdateServerPayload,
+    GroupUpdateMessage,
+    GroupUpdatePayload,
     ServerCommandMessage,
     ServerCommandPayload,
     ServerStateMessage,
@@ -34,7 +34,7 @@ from aiosendspin.models.core import (
     StreamStartMessage,
     StreamStartPayload,
 )
-from aiosendspin.models.metadata import SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.models.player import (
     PLAYER_AUDIO_HEADER_SIZE,
     SEND_AHEAD_MAX,
@@ -794,7 +794,7 @@ async def test_in_place_stream_start_follows_queued_binary() -> None:
         ),
         pytest.param(
             lambda conn: conn.send_role_message(
-                "metadata", _state(metadata=SessionUpdateMetadata(timestamp=1, title="Song"))
+                "metadata", _state(metadata=MetadataStatePayload(timestamp=1, title="Song"))
             ),
             id="metadata_state",
         ),
@@ -1009,7 +1009,7 @@ async def test_stream_end_for_an_unsent_stream_start_sends_neither() -> None:
     [
         (
             "metadata",
-            SessionUpdateMetadata(timestamp=1, title="Song"),
+            MetadataStatePayload(timestamp=1, title="Song"),
             {
                 "timestamp": 1,
                 "title": "Song",
@@ -1024,7 +1024,7 @@ async def test_stream_end_for_an_unsent_stream_start_sends_neither() -> None:
         ),
         (
             "color",
-            SessionUpdateColor(timestamp=1, primary=(1, 2, 3)),
+            ColorStatePayload(timestamp=1, primary=(1, 2, 3)),
             {
                 "timestamp": 1,
                 "background_dark": None,
@@ -1040,7 +1040,7 @@ async def test_stream_end_for_an_unsent_stream_start_sends_neither() -> None:
 @pytest.mark.asyncio
 async def test_legacy_connection_gets_unset_state_fields_as_null(
     key: str,
-    role_object: SessionUpdateColor | SessionUpdateMetadata,
+    role_object: ColorStatePayload | MetadataStatePayload,
     expected: dict[str, object],
 ) -> None:
     """A legacy connection, which merges role objects, gets every unset field as null."""
@@ -1059,7 +1059,7 @@ async def test_current_connection_gets_unset_state_fields_omitted() -> None:
     conn._noise_psk = MagicMock()  # noqa: SLF001
 
     await conn._send_message(  # noqa: SLF001
-        wsock, _state(metadata=SessionUpdateMetadata(timestamp=1, title="Song"))
+        wsock, _state(metadata=MetadataStatePayload(timestamp=1, title="Song"))
     )
 
     assert json.loads(sent[0])["payload"] == {"metadata": {"timestamp": 1, "title": "Song"}}
@@ -1598,9 +1598,7 @@ async def test_pause_writer_stops_between_messages_not_fragments() -> None:
     conn = SendspinConnection(server, wsock_client=MagicMock())
     conn._transport = EncryptedWebSocket(raw, server_session)  # noqa: SLF001
     for name in ("x" * (2 * MAX_TRANSPORT_PLAINTEXT), "next"):
-        conn.send_message(
-            GroupUpdateServerMessage(payload=GroupUpdateServerPayload(group_name=name))
-        )
+        conn.send_message(GroupUpdateMessage(payload=GroupUpdatePayload(group_name=name)))
     conn._writer_task = asyncio.create_task(conn._writer())  # noqa: SLF001
     async with asyncio.timeout(1):
         while not raw.sent:  # noqa: ASYNC110
@@ -1760,33 +1758,33 @@ async def test_paced_artwork_parts_interleave_with_queued_audio() -> None:
 _STATE_NOW_US = 1_000_000
 
 
-def _state(**roles: SessionUpdateColor | SessionUpdateMetadata) -> ServerStateMessage:
+def _state(**roles: ColorStatePayload | MetadataStatePayload) -> ServerStateMessage:
     return ServerStateMessage(ServerStatePayload(**roles))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
     ("existing", "incoming", "merges"),
     [
-        (SessionUpdateColor(timestamp=_STATE_NOW_US), SessionUpdateColor(timestamp=2), True),
+        (ColorStatePayload(timestamp=_STATE_NOW_US), ColorStatePayload(timestamp=2), True),
         (
-            SessionUpdateColor(timestamp=_STATE_NOW_US + 1),
-            SessionUpdateColor(timestamp=_STATE_NOW_US + 2),
+            ColorStatePayload(timestamp=_STATE_NOW_US + 1),
+            ColorStatePayload(timestamp=_STATE_NOW_US + 2),
             True,
         ),
         (
-            SessionUpdateColor(timestamp=_STATE_NOW_US + 1),
-            SessionUpdateColor(timestamp=_STATE_NOW_US),
+            ColorStatePayload(timestamp=_STATE_NOW_US + 1),
+            ColorStatePayload(timestamp=_STATE_NOW_US),
             True,
         ),
         (
-            SessionUpdateColor(timestamp=_STATE_NOW_US),
-            SessionUpdateColor(timestamp=_STATE_NOW_US + 1),
+            ColorStatePayload(timestamp=_STATE_NOW_US),
+            ColorStatePayload(timestamp=_STATE_NOW_US + 1),
             False,
         ),
     ],
 )
 def test_state_merge_keeps_current_state_ahead_of_scheduled(
-    existing: SessionUpdateColor, incoming: SessionUpdateColor, *, merges: bool
+    existing: ColorStatePayload, incoming: ColorStatePayload, *, merges: bool
 ) -> None:
     """Queued state is merged unless a scheduled object would replace a current one.
 
@@ -1810,8 +1808,8 @@ def test_state_merge_checks_each_scheduled_role_object() -> None:
     conn._server.clock = ManualClock(now_us_value=_STATE_NOW_US)  # noqa: SLF001
 
     merged = conn._merge_state_messages(  # noqa: SLF001
-        _state(metadata=SessionUpdateMetadata(timestamp=1), color=SessionUpdateColor(timestamp=1)),
-        _state(metadata=SessionUpdateMetadata(timestamp=_STATE_NOW_US + 1)),
+        _state(metadata=MetadataStatePayload(timestamp=1), color=ColorStatePayload(timestamp=1)),
+        _state(metadata=MetadataStatePayload(timestamp=_STATE_NOW_US + 1)),
     )
 
     assert merged is None

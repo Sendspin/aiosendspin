@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import struct
 import sys
 import threading
 from collections import deque
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 from uuid import UUID
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+import numpy as np
 import pytest
 
 from aiosendspin.audio.codecs import create_decoder
@@ -46,7 +53,13 @@ from aiosendspin.server.push_stream import (
     PushStream,
 )
 from aiosendspin.server.roles import AudioChunk, AudioRequirements
-from aiosendspin.server.roles.player.audio_transformers import FlacEncoder, PcmPassthrough
+from aiosendspin.server.roles.player.audio_transformers import (
+    FlacEncoder,
+    OpusEncoder,
+    PcmPassthrough,
+)
+from aiosendspin.server.roles.visualizer.v1 import VisualizerV1Role
+from tests.server.roles.visualizer.test_v1 import _connect, _make_client_stub
 
 
 @dataclass(slots=True)
@@ -55,6 +68,7 @@ class _DummyServer:
     clock: Any
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
         return False
@@ -78,6 +92,9 @@ class _DummyGroup:
     def _publish_if_name_changed(self, previous: str) -> None:  # noqa: ARG002
         return
 
+    def on_client_disconnected(self, client: SendspinClient) -> None:  # noqa: ARG002
+        return
+
     def on_client_connected(self, client: SendspinClient) -> None:  # noqa: ARG002
         return
 
@@ -99,9 +116,12 @@ class _DummyGroup:
 
 
 class _FakeConnection:
+    _declares_playback = True
+
     def __init__(self) -> None:
         self.sent_json: list[object] = []
         self.sent_binary: list[bytes] = []
+        self.wire: list[object] = []
         self.buffer_tracker = None
         self.dropped_pending_binary: list[list[str] | None] = []
 
@@ -116,6 +136,7 @@ class _FakeConnection:
 
     def send_role_message(self, role: str, message: object) -> None:  # noqa: ARG002
         self.sent_json.append(message)
+        self.wire.append(message)
 
     def send_binary(
         self,
@@ -133,6 +154,7 @@ class _FakeConnection:
         if player_audio_header:
             data = pack_player_audio_header(timestamp_us, 0) + data
         self.sent_binary.append(data)
+        self.wire.append(data)
         if (
             self.buffer_tracker is not None
             and buffer_end_time_us is not None
@@ -153,8 +175,11 @@ class _DummyRole:
         replay_from_pcm_cache: bool = False,
         required_lead_time_us: int = DEFAULT_INITIAL_DELAY_US,
         min_buffer_us: int = 0,
+        supports_timestamped_clear: bool = True,
     ) -> None:
         self._requirements = requirements
+        self._supports_timestamped_clear = supports_timestamped_clear
+        self.clears: list[int] = []
         self._output_delay_us = output_delay_us
         self._replay_from_pcm_cache = replay_from_pcm_cache
         self._required_lead_time_us = required_lead_time_us
@@ -192,15 +217,28 @@ class _DummyRole:
     def on_stream_clear(self) -> None:
         return
 
+    def supports_timestamped_clear(self) -> bool:
+        return self._supports_timestamped_clear
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:  # noqa: ARG002
+        self.clears.append(chunk_start_us)
+        self.received = [chunk for chunk in self.received if chunk.timestamp_us < chunk_start_us]
+
 
 class _DummyClient:
     def __init__(self, roles: list[_DummyRole]) -> None:
+        self.client_id = "dummy"
         self.is_connected = True
         self.has_warm_reattached_roles = False
+        self.has_warm_disconnected_roles = False
+        self.available = True
         self.active_roles = roles
         self.connection = _FakeConnection()
 
     def awaits_role_state(self, role_family: str) -> bool:  # noqa: ARG002
+        return False
+
+    def awaits_playback(self, role: _DummyRole) -> bool:  # noqa: ARG002
         return False
 
 
@@ -744,6 +782,10 @@ async def test_stop_resets_transformers_without_delivering_tail_frames(mock_loop
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1117,6 +1159,10 @@ async def test_pcm_cache_catchup_for_uncached_codec() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1206,6 +1252,10 @@ async def test_non_main_pcm_catchup_does_not_anchor_to_far_channel_tail() -> Non
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1291,6 +1341,10 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1394,6 +1448,10 @@ async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1558,6 +1616,10 @@ async def test_late_joiner_shares_group_timeline() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1640,6 +1702,95 @@ async def test_late_joiner_shares_group_timeline() -> None:
     assert set(role2_ts) <= role1_ts, (
         f"joiner desynced from group: role2={role2_ts} not a subset of role1={sorted(role1_ts)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_second_joiner_during_catchup_gets_the_catchup_audio() -> None:
+    """A role that joins while another role with the same format catches up gets the same audio."""
+
+    class TransformerA:
+        pending_timestamp_us: int | None = None
+        frame_bytes = 4800
+        held_frames = 0
+
+        def __init__(self) -> None:
+            self._buffer = b""
+
+        @property
+        def frame_duration_us(self) -> int:
+            return self.frame_bytes * 1_000_000 // (48000 * 4)
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
+        def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
+            self._buffer += pcm
+            frames = []
+            while len(self._buffer) >= (1 + self.held_frames) * self.frame_bytes:
+                frames.append((self._buffer[: self.frame_bytes], self.frame_duration_us))
+                self._buffer = self._buffer[self.frame_bytes :]
+            return frames
+
+        def flush(self) -> list[tuple[bytes, int]]:
+            return []
+
+        def get_header(self) -> bytes | None:
+            return None
+
+        def reset(self) -> None:
+            self._buffer = b""
+
+    class TransformerB(TransformerA):
+        frame_bytes = 1920
+        held_frames = 1
+
+    def make_role(transformer: TransformerA) -> _DummyRole:
+        return _DummyRole(
+            AudioRequirements(
+                sample_rate=48000,
+                bit_depth=16,
+                channels=2,
+                transformer=transformer,
+                channel_id=MAIN_CHANNEL,
+                frame_duration_us=transformer.frame_duration_us,
+            ),
+            replay_from_pcm_cache=True,
+        )
+
+    group = _DummyGroup(clients=[])
+    role1 = make_role(TransformerA())
+    group.clients.append(_DummyClient([role1]))
+    clock = ManualClock()
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)
+
+    async def commit_one() -> None:
+        stream.prepare_audio(bytes(7200), AudioFormat(sample_rate=48000, bit_depth=24, channels=2))
+        await stream.commit_audio()
+
+    for _ in range(4):
+        await commit_one()
+
+    transformer_b = TransformerB()
+    role2 = make_role(transformer_b)
+    role3 = make_role(transformer_b)
+    # The join target lies past the one frame the encoder emits for the last cached
+    # chunk, so the catch-up caches that frame and waits for more audio.
+    tail_us = role1.received[-1].timestamp_us + role1.received[-1].duration_us
+    target_us = stream.get_late_join_target_timestamp_us(role=role2, channel_id=MAIN_CHANNEL)
+    clock.advance_us(tail_us - 12_000 - target_us)
+    group.clients.append(_DummyClient([role2]))
+    stream.on_role_join(role2)
+    group.clients.append(_DummyClient([role3]))
+    stream.on_role_join(role3)
+
+    for _ in range(2):
+        await commit_one()
+    await _drain_catchup_tasks(stream)
+    await commit_one()
+
+    assert role2.received
+    assert [c.timestamp_us for c in role3.received] == [c.timestamp_us for c in role2.received]
 
 
 @pytest.mark.asyncio
@@ -1730,6 +1881,10 @@ async def test_main_join_with_established_resampler_backfills_near_now() -> None
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1825,6 +1980,10 @@ async def test_non_main_join_without_cache_rebases_far_ahead_tail() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1939,6 +2098,10 @@ async def test_transform_dedup_uses_transform_key_not_instance(mock_loop: Any) -
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
             return [(pcm, self._frame_duration_us)]
@@ -2001,6 +2164,10 @@ async def test_transform_key_separates_frame_duration(mock_loop: Any) -> None:
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
             return [(pcm, self._frame_duration_us)]
@@ -2062,6 +2229,10 @@ async def test_long_gap_reset_is_handled_in_push_stream() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -2117,6 +2288,10 @@ async def test_medium_gap_does_not_reset_transformer() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -2168,6 +2343,10 @@ async def test_late_join_uses_cached_chunks_across_role_recreation(mock_loop: An
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -2270,6 +2449,10 @@ async def test_transform_key_separates_channels(mock_loop: Any) -> None:
         @property
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
@@ -2386,6 +2569,9 @@ def _format_state(sample_rate: int) -> ClientStatePayload:
 
 class _JoiningGroup(_DummyGroup):
     """Dummy group that joins a connected client's roles to the active stream."""
+
+    def on_client_disconnected(self, client: SendspinClient) -> None:  # noqa: ARG002
+        return
 
     def on_client_connected(self, client: SendspinClient) -> None:
         if self._push_stream is not None and not self._push_stream.is_stopped:
@@ -3505,6 +3691,10 @@ async def test_catchup_quantizer_does_not_share_live_cache(
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -3593,6 +3783,10 @@ async def test_replay_from_pcm_cache_overrides_established_resampler_skip() -> N
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -3920,6 +4114,203 @@ def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
     ]
 
 
+_HOLD_BACK_FRAMES = 480
+
+
+class _HoldBackGraph:
+    """Resample graph that always holds back the last `_HOLD_BACK_FRAMES` frames until EOF."""
+
+    def __init__(self, graph: Any) -> None:
+        self._graph = graph
+        self._held = bytearray()
+        self._frame_stride = 0
+        self._template: tuple[str, str, int] | None = None
+        self._eof = False
+
+    def push(self, frame: Any | None) -> None:
+        self._graph.push(frame)
+        self._eof = frame is None
+        for out in push_stream_module._drain_audio_graph(self._graph):  # noqa: SLF001
+            self._frame_stride = out.format.bytes * len(out.layout.channels)
+            self._template = (out.format.name, out.layout.name, out.sample_rate)
+            self._held.extend(bytes(out.planes[0])[: out.samples * self._frame_stride])
+
+    def pull(self) -> Any:
+        if self._template is None:
+            raise EOFError
+        held_frames = len(self._held) // self._frame_stride
+        release = held_frames if self._eof else held_frames - _HOLD_BACK_FRAMES
+        if release <= 0:
+            raise EOFError
+        fmt, layout, rate = self._template
+        frame = push_stream_module._get_av().AudioFrame(  # noqa: SLF001
+            format=fmt, layout=layout, samples=release
+        )
+        frame.sample_rate = rate
+        frame.planes[0].update(bytes(self._held[: release * self._frame_stride]))
+        del self._held[: release * self._frame_stride]
+        return frame
+
+
+@pytest.fixture
+def hold_back_resampler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every resample graph hold back its last `_HOLD_BACK_FRAMES` frames until EOF."""
+    build = push_stream_module._build_resample_graph  # noqa: SLF001
+    monkeypatch.setattr(
+        push_stream_module,
+        "_build_resample_graph",
+        lambda **kwargs: _HoldBackGraph(build(**kwargs)),
+    )
+
+
+_RAMP_FRAMES = 1_200
+
+
+def _ramp_pcm(index: int, bit_depth: int) -> bytes:
+    """Return 25 ms of 48 kHz stereo PCM whose 16-bit value counts up across slices."""
+    shift = bit_depth - 16
+    width = bit_depth // 8
+    return b"".join(
+        ((value << shift) & ((1 << bit_depth) - 1)).to_bytes(width, "little") * 2
+        for value in range(index * _RAMP_FRAMES, (index + 1) * _RAMP_FRAMES)
+    )
+
+
+def _ramp_values(payloads: list[bytes]) -> list[int]:
+    """Return the left-channel samples of 16-bit stereo payloads."""
+    data = b"".join(payloads)
+    return [int.from_bytes(data[i : i + 2], "little") for i in range(0, len(data), 4)]
+
+
+def test_trimmed_resampler_tail_ends_before_end_us() -> None:
+    """A tail longer than the time left before `end_us` is cut, never rounded past it."""
+    drained = push_stream_module._ResampledPCM(  # noqa: SLF001
+        pcm_data=bytes(17 * 4),
+        output_start_ts=349_604,
+        sample_count=17,
+        needs_s32_to_s24_conversion=False,
+        sample_type="int",
+    )
+
+    # 350 us before end_us holds 16.8 frames at 48 kHz.
+    tail = push_stream_module._trim_tail(drained, 4, 48_000, 349_954)  # noqa: SLF001
+
+    assert tail is not None
+    assert tail.output_start_ts + int(tail.sample_count * 1_000_000 / 48_000) <= 349_954
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("hold_back_resampler")
+async def test_source_format_change_keeps_old_resampler_tail() -> None:
+    """Audio still held by the old source format's resampler plays before the new format."""
+    role = _DummyRole(
+        AudioRequirements(
+            sample_rate=48_000,
+            bit_depth=16,
+            channels=2,
+            transformer=None,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=25_000,
+        )
+    )
+    group = _DummyGroup(clients=[])
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+
+    bit_depths = (32, 32, 24, 24)
+    for index, bit_depth in enumerate(bit_depths):
+        stream.prepare_audio(
+            _ramp_pcm(index, bit_depth),
+            AudioFormat(sample_rate=48_000, bit_depth=bit_depth, channels=2),
+        )
+        await stream.commit_audio()
+
+    for prev, nxt in pairwise(role.received):
+        assert nxt.timestamp_us == prev.timestamp_us + prev.duration_us
+    assert _ramp_values([chunk.data for chunk in role.received]) == list(
+        range(len(bit_depths) * _RAMP_FRAMES - _HOLD_BACK_FRAMES)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("hold_back_resampler")
+async def test_format_change_during_source_change_does_not_recache_old_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player format change while new audio resamples keeps the old key's cache evicted."""
+    old_req = AudioRequirements(
+        sample_rate=48_000,
+        bit_depth=16,
+        channels=2,
+        transformer=None,
+        channel_id=MAIN_CHANNEL,
+        frame_duration_us=25_000,
+    )
+    role = _DummyRole(old_req)
+    group = _DummyGroup(clients=[])
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+
+    stream.prepare_audio(
+        _ramp_pcm(0, 32), AudioFormat(sample_rate=48_000, bit_depth=32, channels=2)
+    )
+    await stream.commit_audio()
+    old_tkey = stream._build_transform_key(old_req, MAIN_CHANNEL, role)  # noqa: SLF001
+
+    original_resample = stream._resample_for_roles  # noqa: SLF001
+
+    async def resample_with_format_change(*args: Any, **kwargs: Any) -> Any:
+        role._requirements = replace(old_req, sample_rate=44_100)  # noqa: SLF001
+        stream.on_role_format_changed(role)
+        return await original_resample(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_resample_for_roles", resample_with_format_change)
+    stream.prepare_audio(
+        _ramp_pcm(1, 24), AudioFormat(sample_rate=48_000, bit_depth=24, channels=2)
+    )
+    await stream.commit_audio()
+
+    assert not stream._role_chunk_cache.get(old_tkey)  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("hold_back_resampler")
+async def test_catchup_source_format_change_between_batches_keeps_old_resampler_tail() -> None:
+    """A source format change between catch-up batches still encodes the old resampler's tail."""
+    stream = PushStream(loop=MagicMock(), clock=ManualClock(), group=_DummyGroup(clients=[]))
+    req = AudioRequirements(
+        sample_rate=48_000,
+        bit_depth=16,
+        channels=2,
+        transformer=None,
+        channel_id=MAIN_CHANNEL,
+        frame_duration_us=25_000,
+    )
+    resamplers: dict[Any, Any] = {}
+    quantizers: dict[Any, Any] = {}
+
+    bit_depths = (32, 24)
+    encoded: list[CachedChunk] = []
+    for index, bit_depth in enumerate(bit_depths):
+        chunk = CachedPCMChunk(
+            timestamp_us=1_000_000 + index * 25_000,
+            duration_us=25_000,
+            pcm_data=_ramp_pcm(index, bit_depth),
+            sample_rate=48_000,
+            bit_depth=bit_depth,
+            channels=2,
+        )
+        encoded += await stream._encode_pcm_sequence(  # noqa: SLF001
+            [chunk], None, req, MAIN_CHANNEL, resamplers=resamplers, quantizers=quantizers
+        )
+
+    for prev, nxt in pairwise(encoded):
+        assert nxt.timestamp_us == prev.timestamp_us + prev.duration_us
+    assert _ramp_values([chunk.payload for chunk in encoded]) == list(
+        range(len(bit_depths) * _RAMP_FRAMES - _HOLD_BACK_FRAMES)
+    )
+
+
 def test_soxr_fallback_caches_failure_per_format(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4026,6 +4417,119 @@ async def test_commit_audio_bootstrap_includes_output_delay() -> None:
     play_start = await stream.commit_audio()
 
     assert play_start >= clock.now_us() + DEFAULT_INITIAL_DELAY_US + _OUTPUT_DELAY_US
+
+
+@pytest.mark.asyncio
+async def test_stream_start_waits_for_no_state_while_a_member_plays() -> None:
+    """A member still awaiting its first client/state does not hold a group that can play."""
+    group = _DummyGroup(clients=[])
+    playing = _make_role()
+    awaiting = _DummyClient([_make_role()])
+    awaiting.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    group.clients.extend([_DummyClient([playing]), awaiting])
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+    async with asyncio.timeout(1):
+        await stream.commit_audio()
+
+    assert playing.received
+
+
+def _disconnected_member() -> _DummyClient:
+    member = _DummyClient([_make_role()])
+    member.is_connected = False
+    member.connection = None  # type: ignore[assignment]
+    member.has_warm_disconnected_roles = True
+    return member
+
+
+def _unavailable_member() -> _DummyClient:
+    member = _DummyClient([_make_role()])
+    member.available = False
+    return member
+
+
+def _visualizer_member() -> _DummyClient:
+    role = _make_role()
+    role.role_family = "visualizer"
+    return _DummyClient([role])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_member", [_disconnected_member, _unavailable_member, _visualizer_member]
+)
+async def test_stream_start_waits_while_no_available_player_streams(
+    make_member: Callable[[], _DummyClient],
+) -> None:
+    """A member that plays no audio now does not start the stream without the syncing player."""
+    group = _DummyGroup(clients=[])
+    member = make_member()
+    syncing_role = _make_role(min_buffer_us=2_000_000)
+    syncing = _DummyClient([syncing_role])
+    syncing.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    group.clients.extend([member, syncing])
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    commit = asyncio.create_task(stream.commit_audio())
+    await asyncio.sleep(0.05)
+
+    syncing.awaits_role_state = lambda _family: False  # type: ignore[method-assign]
+    stream.on_role_join(syncing_role)  # type: ignore[arg-type]
+    start_us = await commit
+
+    assert syncing_role.received[0].timestamp_us == start_us
+
+
+@pytest.mark.asyncio
+async def test_stream_start_stops_waiting_for_a_state_that_never_comes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The start goes ahead after the wait limit and keeps the silent role held."""
+    monkeypatch.setattr(push_stream_module, "_FIRST_CLIENT_STATE_WAIT_S", 0.01)
+    group = _DummyGroup(clients=[])
+    silent_role = _make_role()
+    silent = _DummyClient([silent_role])
+    silent.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    group.clients.append(silent)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+    async with asyncio.timeout(1):
+        await stream.commit_audio()
+
+    assert silent_role.received == []
+
+
+@pytest.mark.asyncio
+async def test_live_stream_start_does_not_wait_for_client_state() -> None:
+    """A live source starts at once, since a wait would stay as latency."""
+    group = _DummyGroup(clients=[])
+    syncing = _DummyClient([_make_role()])
+    syncing.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    group.clients.append(syncing)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)  # type: ignore[arg-type]
+    stream.set_live_source(True)
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+    async with asyncio.timeout(1):
+        await stream.commit_audio()
+
+
+@pytest.mark.asyncio
+async def test_stream_start_with_a_fixed_historical_start_does_not_wait() -> None:
+    """Historical audio given a start time keeps it instead of waiting for client/state."""
+    group = _DummyGroup(clients=[])
+    syncing = _DummyClient([_make_role()])
+    syncing.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    group.clients.append(syncing)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)  # type: ignore[arg-type]
+    audio_format = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    stream.prepare_historical_audio(bytes(4800), audio_format, start_time_us=500_000)
+
+    async with asyncio.timeout(1):
+        await stream.commit_audio()
 
 
 @pytest.mark.asyncio
@@ -4229,6 +4733,10 @@ async def test_catchup_trims_overlapping_cached_chunk() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, dur)]
@@ -4699,6 +5207,10 @@ async def test_catchup_drain_advances_encoder_pending_to_live_tip() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, ts: int, _dur: int) -> list[tuple[bytes, int]]:
             if self.pending_timestamp_us is None:
                 self.pending_timestamp_us = ts
@@ -4798,6 +5310,10 @@ async def test_catchup_mid_pass_format_change_keeps_chunks_ordered() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -4875,19 +5391,22 @@ async def test_catchup_mid_pass_format_change_keeps_chunks_ordered() -> None:
 
 
 def _pcm_passthrough_role(
-    group: _DummyGroup, bit_depth: int = 16, frame_duration_us: int = 25_000
+    group: _DummyGroup,
+    bit_depth: int = 16,
+    frame_duration_us: int = 25_000,
+    sample_rate: int = 48000,
 ) -> _DummyRole:
     transformer = group.transformer_pool.get_or_create(
         PcmPassthrough,
         channel_id=MAIN_CHANNEL.int,
-        sample_rate=48000,
+        sample_rate=sample_rate,
         bit_depth=bit_depth,
         channels=2,
         frame_duration_us=frame_duration_us,
     )
     role = _DummyRole(
         AudioRequirements(
-            sample_rate=48000,
+            sample_rate=sample_rate,
             bit_depth=bit_depth,
             channels=2,
             transformer=transformer,
@@ -5084,6 +5603,184 @@ async def test_flush_audio_delivers_flac_tail_on_every_channel(mock_loop: Any) -
             assert nxt.timestamp_us == prev.timestamp_us + prev.duration_us
 
 
+def _signal_end_us(first_timestamp_us: int, pcm: bytes, sample_rate: int) -> float:
+    """Return when the last loud sample of 16-bit stereo `pcm` ends."""
+    left = struct.unpack(f"<{len(pcm) // 2}h", pcm)[::2]
+    last = max(i for i, sample in enumerate(left) if abs(sample) > 1000)
+    return first_timestamp_us + (last + 1) * 1_000_000 / sample_rate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sample_rate", "tail_samples"),
+    [(48000, 0), (48000, 700), (16000, 210)],
+    ids=["frame_boundary", "short_padding", "low_rate"],
+)
+async def test_flush_audio_delivers_opus_lookahead(
+    mock_loop: Any, sample_rate: int, tail_samples: int
+) -> None:
+    """Opus players play to the end of the input, like PCM players, after flush_audio()."""
+    group = _DummyGroup(clients=[])
+    pcm_role = _pcm_passthrough_role(group, sample_rate=sample_rate)
+    transformer = group.transformer_pool.get_or_create(
+        OpusEncoder,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=sample_rate,
+        bit_depth=16,
+        channels=2,
+        frame_duration_us=20_000,
+    )
+    opus_role = _DummyRole(
+        AudioRequirements(
+            sample_rate=sample_rate,
+            bit_depth=16,
+            channels=2,
+            transformer=transformer,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=20_000,
+        )
+    )
+    group.clients.append(_DummyClient([opus_role]))
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)
+
+    frame_count = 50 * transformer.frame_samples + tail_samples
+    tone = [
+        round(8000 * math.sin(2 * math.pi * 1000 * i / sample_rate)) for i in range(frame_count)
+    ]
+    pcm = b"".join(struct.pack("<hh", sample, sample) for sample in tone)
+    stream.prepare_audio(pcm, AudioFormat(sample_rate=sample_rate, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    await stream.flush_audio()
+
+    pcm_end_us = _signal_end_us(
+        pcm_role.received[0].timestamp_us,
+        b"".join(chunk.data for chunk in pcm_role.received),
+        sample_rate,
+    )
+    decoder = create_decoder(
+        "opus", sample_rate=sample_rate, bit_depth=16, channels=2, codec_header=None
+    )
+    decoded = b"".join(decoder.decode(chunk.data) for chunk in opus_role.received)
+    opus_end_us = _signal_end_us(opus_role.received[0].timestamp_us, decoded, sample_rate)
+    assert abs(opus_end_us - pcm_end_us) <= 2 * 1_000_000 / sample_rate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("encoder_cls", "codec"), [(FlacEncoder, "flac"), (OpusEncoder, "opus")])
+async def test_flush_audio_delivers_stream_shorter_than_one_encoder_frame(
+    mock_loop: Any, encoder_cls: type[FlacEncoder | OpusEncoder], codec: str
+) -> None:
+    """flush_audio() delivers a stream shorter than one encoder frame, on the PCM timeline."""
+    group = _DummyGroup(clients=[])
+    pcm_role = _pcm_passthrough_role(group)
+    transformer = group.transformer_pool.get_or_create(
+        encoder_cls,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=48000,
+        bit_depth=16,
+        channels=2,
+        frame_duration_us=25_000,
+    )
+    role = _DummyRole(
+        AudioRequirements(
+            sample_rate=48000,
+            bit_depth=16,
+            channels=2,
+            transformer=transformer,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=25_000,
+        )
+    )
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)
+
+    frame_count = 500
+    tone = (8000 * np.sin(2 * np.pi * 1000 * np.arange(frame_count) / 48000)).astype(np.int16)
+    pcm = np.repeat(tone, 2).tobytes()
+    stream.prepare_audio(pcm, AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    await stream.flush_audio()
+
+    assert role.received[0].timestamp_us == (
+        pcm_role.received[0].timestamp_us - transformer.lookahead_us
+    )
+
+    decoder = create_decoder(
+        codec, sample_rate=48000, bit_depth=16, channels=2, codec_header=transformer.get_header()
+    )
+    encoded = b"".join(decoder.decode(chunk.data) for chunk in role.received)
+    decoded = np.frombuffer(encoded + decoder.flush(), dtype=np.int16)
+    start = transformer.lookahead_us * 48000 // 1_000_000 * 2
+    signal = decoded[start : start + len(pcm) // 2]
+    if codec == "flac":
+        assert signal.tobytes() == pcm
+        assert not decoded[start + len(pcm) // 2 :].any()
+    else:
+        expected = np.repeat(tone, 2).astype(np.float64)
+        error = signal.astype(np.float64) - expected
+        assert np.sqrt(np.mean(error**2)) < 0.2 * np.sqrt(np.mean(expected**2))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_rate", "resume_before_end_us", "buffer_at_send_ahead", "reuse_reset_encoder"),
+    [
+        pytest.param(48_000, 0, False, False, id="at_cache_end"),
+        pytest.param(48_000, 10_000, False, False, id="in_cache"),
+        pytest.param(44_100, 10_000, False, False, id="in_cache_resampled"),
+        pytest.param(44_100, 0, True, False, id="steady_state_resampled"),
+        pytest.param(48_000, 0, False, True, id="reset_pooled_encoder"),
+    ],
+)
+async def test_switch_into_opus_starts_at_resume_point(
+    mock_loop: Any,
+    resume_before_end_us: int,
+    source_rate: int,
+    buffer_at_send_ahead: bool,  # noqa: FBT001
+    reuse_reset_encoder: bool,  # noqa: FBT001
+) -> None:
+    """The first Opus frame after a format change starts where the previous format ended."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)
+    pcm_format = AudioFormat(sample_rate=source_rate, bit_depth=16, channels=2)
+    pcm = bytes(source_rate * 25 // 1000 * 4)
+    for _ in range(4):
+        stream.prepare_audio(pcm, pcm_format)
+        await stream.commit_audio()
+    resume_at_us = (
+        role.received[-1].timestamp_us + role.received[-1].duration_us - resume_before_end_us
+    )
+    role.received.clear()
+    if buffer_at_send_ahead:
+        tail_us = stream._channel_timing[MAIN_CHANNEL]  # noqa: SLF001
+        mock_loop.time.return_value = (tail_us - stream._role_send_ahead_us(role)) / 1_000_000  # noqa: SLF001
+
+    transformer = group.transformer_pool.get_or_create(
+        OpusEncoder,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=48_000,
+        bit_depth=16,
+        channels=2,
+        frame_duration_us=20_000,
+    )
+    if reuse_reset_encoder:
+        transformer.reset()
+    role._requirements = replace(  # noqa: SLF001
+        role._requirements,  # noqa: SLF001
+        transformer=transformer,
+        frame_duration_us=20_000,
+    )
+    stream.on_role_format_changed(role, resume_at_us=resume_at_us)
+    for _ in range(4):
+        stream.prepare_audio(pcm, pcm_format)
+        await stream.commit_audio()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    assert 0 <= role.received[0].timestamp_us - resume_at_us < 1_000_000 // source_rate
+
+
 @pytest.mark.asyncio
 async def test_flush_audio_defers_joins_until_tail_is_cached(mock_loop: Any) -> None:
     """A player joining while the tail is being flushed still receives the tail."""
@@ -5269,3 +5966,472 @@ async def test_inflight_switch_away_and_back_keeps_audio_aligned(
         elapsed_us = unpack_player_audio_header(frame).timestamp_us - first_us
         first_value = struct.unpack_from("<h", frame, PLAYER_AUDIO_HEADER_SIZE)[0]
         assert first_value == (elapsed_us * 48 // 1000) & 0x7FFF
+
+
+def _client_buffer(conn: _FakeConnection) -> list[tuple[int, bytes]]:
+    """Apply the sent messages like a player and return its buffered chunks in time order."""
+    buffered: dict[int, bytes] = {}
+    for item in conn.wire:
+        if isinstance(item, StreamClearMessage):
+            cut_us = item.payload.from_timestamp
+            buffered = {
+                ts: data for ts, data in buffered.items() if cut_us is not None and ts < cut_us
+            }
+        elif isinstance(item, bytes):
+            timestamp_us = unpack_player_audio_header(item).timestamp_us
+            assert timestamp_us not in buffered
+            buffered[timestamp_us] = item[PLAYER_AUDIO_HEADER_SIZE:]
+    return sorted(buffered.items())
+
+
+def _group_stream(mock_loop: Any, group: _DummyGroup) -> PushStream:
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)
+    group._push_stream = stream  # noqa: SLF001
+    return stream
+
+
+def _tone(value: int, frames: int = 1200) -> bytes:
+    return np.full(frames * 2, value, dtype="<i2").tobytes()
+
+
+_FORMAT_48K = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset_us", [10_000, 0])
+async def test_clear_from_replaces_audio_from_the_cut(mock_loop: Any, offset_us: int) -> None:
+    """A cut inside or at the start of a chunk keeps the audio before it without a gap."""
+    group = _DummyGroup(clients=[])
+    client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+
+    starts = []
+    for index in range(80):
+        stream.prepare_audio(_tone(index + 1), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    sent_before = {unpack_player_audio_header(data).timestamp_us for data in conn.sent_binary}
+    cut_us = starts[60] + offset_us
+
+    assert await stream.clear_from(cut_us) is True
+    for _ in range(4):
+        stream.prepare_audio(_tone(30_000), _FORMAT_48K)
+        assert await stream.commit_audio() >= cut_us
+    await stream.flush_audio()
+
+    clears = [msg for msg in conn.wire if isinstance(msg, StreamClearMessage)]
+    assert [msg.payload.from_timestamp for msg in clears] == [starts[60]]
+    assert starts[60] in sent_before
+    assert sum(isinstance(msg, StreamStartMessage) for msg in conn.wire) == 1
+
+    buffered = _client_buffer(conn)
+    assert [ts for ts, _ in buffered] == [starts[0] + 25_000 * i for i in range(len(buffered))]
+    samples = np.frombuffer(b"".join(data for _, data in buffered), dtype="<i2")[::2]
+    expected = np.concatenate(
+        [
+            np.repeat(np.arange(1, 61), 1200),
+            np.full(offset_us * 48 // 1000, 61),
+            np.full(4800, 30_000),
+        ]
+    )
+    assert samples[: len(expected)].tolist() == expected.tolist()
+
+    tracker = client.role("player@v1").get_buffer_tracker()
+    assert tracker.buffered_bytes == sum(
+        PLAYER_AUDIO_HEADER_SIZE + len(data) for _, data in buffered
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_rate", [48_000, 44_100])
+async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
+    mock_loop: Any, source_rate: int
+) -> None:
+    """PCM, FLAC and Opus players each continue gapless from a chunk they already got."""
+    group = _DummyGroup(clients=[])
+    roles = {"pcm": _pcm_passthrough_role(group)}
+    for codec, encoder_cls in (("flac", FlacEncoder), ("opus", OpusEncoder)):
+        transformer = group.transformer_pool.get_or_create(
+            encoder_cls,
+            channel_id=MAIN_CHANNEL.int,
+            sample_rate=48000,
+            bit_depth=16,
+            channels=2,
+            frame_duration_us=25_000,
+        )
+        roles[codec] = _DummyRole(
+            AudioRequirements(
+                sample_rate=48000,
+                bit_depth=16,
+                channels=2,
+                transformer=transformer,
+                channel_id=MAIN_CHANNEL,
+                frame_duration_us=25_000,
+            )
+        )
+        group.clients.append(_DummyClient([roles[codec]]))
+    stream = _group_stream(mock_loop, group)
+    pcm_format = AudioFormat(sample_rate=source_rate, bit_depth=16, channels=2)
+    chunk_frames = source_rate // 40
+
+    def tone(hz: int, chunks: int) -> np.ndarray:
+        frames = np.arange(chunks * chunk_frames)
+        return (8000 * np.sin(2 * np.pi * hz * frames / source_rate)).astype(np.int16)
+
+    async def commit(signal: np.ndarray) -> list[int]:
+        starts = []
+        for chunk in signal.reshape(-1, chunk_frames):
+            stream.prepare_audio(np.repeat(chunk, 2).tobytes(), pcm_format)
+            starts.append(await stream.commit_audio())
+        return starts
+
+    old = tone(440, 80)
+    starts = await commit(old)
+    cut_frames = 60 * chunk_frames + chunk_frames * 2 // 5
+    cut_us = starts[60] + 10_000
+    sent_before = {codec: {c.timestamp_us for c in role.received} for codec, role in roles.items()}
+
+    assert await stream.clear_from(cut_us) is True
+    new = tone(1000, 20)
+    await commit(new)
+    await stream.flush_audio()
+
+    tolerance_us = 2 * 1_000_000 / source_rate
+    for codec, role in roles.items():
+        chunk_start_us = role.clears[0]
+        assert chunk_start_us in sent_before[codec]
+        assert chunk_start_us <= cut_us
+        resent = [c for c in role.received if c.timestamp_us >= chunk_start_us - tolerance_us]
+        assert chunk_start_us <= resent[0].timestamp_us <= chunk_start_us + tolerance_us
+        for previous, chunk in pairwise(role.received):
+            gap_us = chunk.timestamp_us - previous.timestamp_us - previous.duration_us
+            assert abs(gap_us) <= tolerance_us
+
+        if source_rate != 48_000:
+            continue
+        transformer = role.get_audio_requirements().transformer
+        decoder = create_decoder(
+            codec,
+            sample_rate=48000,
+            bit_depth=16,
+            channels=2,
+            codec_header=transformer.get_header(),
+        )
+        decoded = b"".join(decoder.decode(chunk.data) for chunk in role.received)
+        signal = np.frombuffer(decoded + decoder.flush(), dtype=np.int16)[::2]
+        skip = (starts[0] - role.received[0].timestamp_us) * 48 // 1000
+        expected = np.concatenate([old[:cut_frames], new])
+        signal = signal[skip : skip + len(expected)]
+        if codec == "opus":
+            error = signal.astype(np.float64) - expected
+            assert np.sqrt(np.mean(error**2)) < 0.2 * np.sqrt(np.mean(expected.astype(float) ** 2))
+        else:
+            assert signal.tolist() == expected.tolist()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "lead_time",
+        "not_committed",
+        "unsupported_role",
+        "after_flush",
+    ],
+)
+async def test_clear_from_refuses_without_changing_anything(mock_loop: Any, case: str) -> None:
+    """A cut that cannot be made sends nothing and leaves the timeline as it was."""
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    cut_us = starts[30]
+
+    if case == "lead_time":
+        mock_loop.time.return_value = (cut_us - 100_000) / 1_000_000
+    elif case == "not_committed":
+        cut_us = starts[-1] + 25_000
+    elif case == "unsupported_role":
+        _pcm_passthrough_role(group)._supports_timestamped_clear = False  # noqa: SLF001
+    elif case == "after_flush":
+        await stream.flush_audio()
+    wire_before = list(conn.wire)
+
+    assert await stream.clear_from(cut_us) is False
+
+    assert conn.wire == wire_before
+    assert stream._channel_timing[MAIN_CHANNEL] == starts[-1] + 25_000  # noqa: SLF001
+    assert len(stream.get_cached_pcm_chunks()) == 40
+
+
+@pytest.mark.asyncio
+async def test_clear_from_waits_for_a_running_commit(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cut requested during a commit is made once that commit delivered its audio."""
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    original_resample = stream._resample_for_roles  # noqa: SLF001
+    cuts = []
+
+    async def resample_with_cut(*args: Any, **kwargs: Any) -> Any:
+        if not cuts:
+            cuts.append(asyncio.ensure_future(stream.clear_from(starts[30])))
+        return await original_resample(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_resample_for_roles", resample_with_cut)
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    await stream.commit_audio()
+    # A producer that commits again right away does not delay the cut.
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    assert await stream.commit_audio() == starts[30]
+
+    assert await cuts[0] is True
+    assert len(conn.sent_binary) == 41
+    assert [ts for ts, _ in _client_buffer(conn)] == starts[:30]
+
+
+@pytest.mark.asyncio
+async def test_commit_waits_for_a_cut_after_another_cut_is_cancelled(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cut that is still waiting holds new commits back after an overlapping cut is cancelled."""
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    original_resample = stream._resample_for_roles  # noqa: SLF001
+    cuts = []
+
+    async def resample_with_cuts(*args: Any, **kwargs: Any) -> Any:
+        if not cuts:
+            cuts.append(asyncio.ensure_future(stream.clear_from(starts[30])))
+            cuts.append(asyncio.ensure_future(stream.clear_from(starts[20])))
+            await asyncio.sleep(0)
+            cuts[0].cancel()
+            await asyncio.sleep(0)
+        return await original_resample(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_resample_for_roles", resample_with_cuts)
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    await stream.commit_audio()
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    assert await stream.commit_audio() == starts[20]
+
+    assert cuts[0].cancelled()
+    assert await cuts[1] is True
+    assert [ts for ts, _ in _client_buffer(conn)] == starts[:20]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_without_audio_roles_moves_the_timeline_to_the_cut(
+    mock_loop: Any,
+) -> None:
+    """With no role receiving audio, the next commit still continues at the cut."""
+    group = _DummyGroup(clients=[])
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+
+    assert await stream.clear_from(starts[-1] + 25_000) is False
+    assert await stream.clear_from(starts[30] + 10_000) is True
+
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    assert await stream.commit_audio() == starts[30] + 10_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offset_us", "join_before_commit"), [(10_000, False), (0, False), (10_000, True)]
+)
+async def test_late_joiner_after_clear_from_gets_the_replaced_audio(
+    mock_loop: Any,
+    offset_us: int,
+    join_before_commit: bool,  # noqa: FBT001
+) -> None:
+    """A player that joins after a cut receives the same audio as one that was cut."""
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for index in range(80):
+        stream.prepare_audio(_tone(index + 1), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    assert await stream.clear_from(starts[60] + offset_us) is True
+
+    async def commit_replacement() -> None:
+        for _ in range(4):
+            stream.prepare_audio(_tone(30_000), _FORMAT_48K)
+            await stream.commit_audio()
+
+    if not join_before_commit:
+        await commit_replacement()
+    joiner, joiner_conn = _make_connected_player(mock_loop, group, "p2")
+    stream.on_role_join(joiner.role("player@v1"))
+    if join_before_commit:
+        await commit_replacement()
+
+    joined = _client_buffer(joiner_conn)
+    assert joined[0][0] < starts[60] < joined[-1][0]
+    assert joined == [chunk for chunk in _client_buffer(conn) if chunk[0] >= joined[0][0]]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_right_after_another_cut(
+    mock_loop: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A second cut is made while the first one still waits for audio to encode again."""
+    caplog.set_level(logging.DEBUG, logger=push_stream_module.__name__)
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    assert await stream.clear_from(starts[30] + 10_000) is True
+
+    assert await stream.clear_from(starts[20] + 10_000) is True
+    assert "idle timeout" not in caplog.text
+
+    for _ in range(2):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        await stream.commit_audio()
+    assert [ts for ts, _ in _client_buffer(conn)] == [starts[0] + 25_000 * i for i in range(22)]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_cuts_the_visualizer_at_the_cut_itself(mock_loop: Any) -> None:
+    """A visualizer sharing a player's audio is cleared at the cut, not at the chunk start."""
+    group = _DummyGroup(clients=[])
+    _make_connected_player(mock_loop, group, "p1")
+    visualizer_client = _make_client_stub()
+    visualizer = VisualizerV1Role(client=visualizer_client)
+    _connect(visualizer)
+    group.clients.append(_DummyClient([visualizer]))
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(80):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    frames_before = visualizer_client.send_binary.call_count
+    cut_us = starts[60] + 10_000
+
+    assert await stream.clear_from(cut_us) is True
+    stream.prepare_audio(bytes(4800), _FORMAT_48K)
+    await stream.commit_audio()
+
+    clear = visualizer_client.send_role_message.call_args.args[1]
+    assert clear.payload.from_timestamp == cut_us
+    resent = [
+        call.kwargs["timestamp_us"]
+        for call in visualizer_client.send_binary.call_args_list[frames_before:]
+    ]
+    assert cut_us <= min(resent) < cut_us + 25_000
+
+
+@pytest.mark.asyncio
+async def test_clear_from_at_the_first_cached_chunk(mock_loop: Any) -> None:
+    """A cut at the start of the oldest cached audio replaces all of it."""
+    group = _DummyGroup(clients=[])
+    _client, conn = _make_connected_player(mock_loop, group, "p1")
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(4):
+        stream.prepare_audio(_tone(1), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+
+    assert await stream.clear_from(starts[0]) is True
+
+    stream.prepare_audio(_tone(2), _FORMAT_48K)
+    assert await stream.commit_audio() == starts[0]
+    assert _client_buffer(conn) == [(starts[0], _tone(2))]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_refuses_a_cut_below_the_send_ahead_floor(mock_loop: Any) -> None:
+    """A cut the next commit would have to move past is refused."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    role._min_buffer_us = DEFAULT_INITIAL_DELAY_US  # noqa: SLF001
+    stream = _group_stream(mock_loop, group)
+    starts = []
+    for _ in range(40):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        starts.append(await stream.commit_audio())
+    # Past the role's lead time, but inside the frame its encoder can hold back.
+    mock_loop.time.return_value = (starts[30] - DEFAULT_INITIAL_DELAY_US - 10_000) / 1_000_000
+
+    assert await stream.clear_from(starts[30]) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_rate", [44_100, 96_000])
+@pytest.mark.parametrize("offset_us", [0, 100])
+async def test_clear_from_near_a_resampled_chunk_start(
+    mock_loop: Any, new_rate: int, offset_us: int
+) -> None:
+    """A resampled player whose chunk starts at or just before the cut gets no gap."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    other = _pcm_passthrough_role(group, frame_duration_us=20_000)
+    stream = _group_stream(mock_loop, group)
+
+    async def commit(rate: int, chunks: int) -> None:
+        pcm_format = AudioFormat(sample_rate=rate, bit_depth=32, channels=2, sample_type="float")
+        for _ in range(chunks):
+            stream.prepare_audio(np.full(rate // 10 * 2, 0.1, dtype="<f4").tobytes(), pcm_format)
+            await stream.commit_audio()
+
+    await commit(44_100, 120)
+    chunk_us = role.received[401].timestamp_us
+    assert chunk_us not in {chunk.timestamp_us for chunk in other.received}
+    cut_us = chunk_us + offset_us
+
+    assert await stream.clear_from(cut_us) is True
+    await commit(new_rate, 20)
+    await stream.flush_audio()
+
+    assert role.clears == [chunk_us - 25_000]
+    for received in (role.received, other.received):
+        for previous, chunk in pairwise(received):
+            gap_us = chunk.timestamp_us - previous.timestamp_us - previous.duration_us
+            assert abs(gap_us) <= 2 * 1_000_000 / 44_100
+
+
+@pytest.mark.asyncio
+async def test_commit_is_not_delayed_by_a_saturated_default_executor() -> None:
+    """Application jobs filling the loop's default executor must not hold back encoding."""
+    loop = asyncio.get_running_loop()
+    default_executor = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(default_executor)
+    release = threading.Event()
+    blockers = [loop.run_in_executor(None, release.wait) for _ in range(4)]
+    try:
+        group = _DummyGroup(clients=[])
+        _, conn = _make_connected_player(loop, group, "p1", clock=LoopClock(loop))
+        stream = PushStream(loop=loop, clock=LoopClock(loop), group=group)
+        stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+        loop.call_later(5.0, release.set)
+
+        await stream.commit_audio()
+
+        assert not release.is_set()
+        assert conn.sent_binary
+    finally:
+        release.set()
+        await asyncio.gather(*blockers)
+        default_executor.shutdown()

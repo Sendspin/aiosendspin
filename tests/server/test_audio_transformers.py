@@ -30,6 +30,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -56,6 +60,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -79,6 +87,10 @@ class TestAudioTransformerProtocol:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
             ) -> list[tuple[bytes, int]]:
@@ -100,6 +112,10 @@ class TestAudioTransformerProtocol:
             @property
             def frame_duration_us(self) -> int:
                 return 25_000
+
+            @property
+            def lookahead_us(self) -> int:
+                return 0
 
             def process(
                 self, pcm: bytes, _timestamp_us: int, _duration_us: int
@@ -530,6 +546,10 @@ class TestTransformerPool:
             def frame_duration_us(self) -> int:
                 return 25_000
 
+            @property
+            def lookahead_us(self) -> int:
+                return 0
+
             def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
                 return [(pcm, 25_000)]
 
@@ -779,11 +799,11 @@ class TestOpusEncoderLookaheadCompensation:
         assert frames
         assert encoder._stream_start_timestamp_us == second_ts - lookahead_us  # noqa: SLF001
 
-    def test_reset_clears_lookahead(self) -> None:
-        """reset() clears _lookahead_us so a re-init cannot reuse a stale value."""
+    def test_reset_keeps_lookahead(self) -> None:
+        """reset() keeps _lookahead_us so a reset encoder still reports its pre-skip."""
         encoder = OpusEncoder(sample_rate=48000, bit_depth=16, channels=2)
-        encoder._ensure_initialized()  # noqa: SLF001
-        assert encoder._lookahead_us > 0  # noqa: SLF001
+        lookahead_us = encoder._lookahead_us  # noqa: SLF001
+        assert lookahead_us > 0
 
         encoder.reset()
-        assert encoder._lookahead_us == 0  # noqa: SLF001
+        assert encoder._lookahead_us == lookahead_us  # noqa: SLF001

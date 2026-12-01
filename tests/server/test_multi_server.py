@@ -1,4 +1,4 @@
-"""Tests for multi-server support (connection reasons and client reclaim)."""
+"""Tests for multi-server support (playback dials and client reclaim)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
-    ConnectionReason,
     PairAbortReason,
     PairMethod,
     PlaybackStateType,
@@ -39,7 +38,7 @@ from aiosendspin.noise.constants import (
     MSG_TYPE_FRAGMENT_MORE,
     MSG_TYPE_JSON_BODY,
 )
-from aiosendspin.noise.keys import generate_psk, psk_id_for
+from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
 from aiosendspin.noise.pairing import (
     PairingAbortError,
     PairingAttempt,
@@ -50,7 +49,7 @@ from aiosendspin.noise.trust_store import (
     PskCategory,
     ResolvedPsk,
     ServerPairingStore,
-    TrustedUnpairedClient,
+    UnpairedApproval,
 )
 from aiosendspin.noise.wire import EncryptedWebSocket, QueuedEncryptedWebSocket
 from aiosendspin.server.client import SendspinClient
@@ -80,18 +79,19 @@ _PAIRING_HELLO_FIELDS = {
 
 @dataclass
 class _MockServer:
-    """Mock server for testing connection reason lookup."""
+    """Mock server for testing playback dial lookup."""
 
     loop: asyncio.AbstractEventLoop
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     languages: tuple[str, ...] | None = None
     allow_noncompliant_clients: bool = True
     pairing_store: ServerPairingStore = field(default_factory=InMemoryServerPairingStore)
     remove_client: AsyncMock = field(default_factory=AsyncMock)
 
-    _connection_reasons: dict[str, ConnectionReason] = field(default_factory=dict)
+    _playback_dials: set[str] = field(default_factory=set)
     _client_urls: dict[str, str] = field(default_factory=dict)
     _clients: dict[str, SendspinClient] = field(default_factory=dict)
     _connection_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -103,10 +103,7 @@ class _MockServer:
     def on_client_first_connect(self, client_id: str) -> None:  # noqa: ARG002
         return
 
-    def get_connection_reason(self, url: str) -> ConnectionReason:
-        return self._connection_reasons.get(url, ConnectionReason.DISCOVERY)
-
-    _consume_playback_reason = SendspinServer._consume_playback_reason  # noqa: SLF001
+    _pop_playback_dial = SendspinServer._pop_playback_dial  # noqa: SLF001
 
     def register_client_url(self, client_id: str, url: str) -> None:
         self._client_urls[client_id] = url
@@ -131,6 +128,7 @@ class _MockServer:
 
 class _DummyConnection:
     receives_group_updates = True
+    _declares_playback = True
 
     def __init__(self) -> None:
         self.sent_messages: list[ServerMessage] = []
@@ -232,24 +230,9 @@ async def _exchange_hellos_encrypted(
 
 @pytest.fixture
 async def mock_server() -> _MockServer:
-    """Create a mock server with connection reason tracking."""
+    """Create a mock server with playback dial tracking."""
     loop = asyncio.get_running_loop()
     return _MockServer(loop=loop, clock=LoopClock(loop))
-
-
-class TestConnectionReasonLookup:
-    """Tests for connection reason lookup from server."""
-
-    def test_get_connection_reason_defaults_to_discovery(self, mock_server: _MockServer) -> None:
-        """Connection reason defaults to DISCOVERY for unknown URLs."""
-        assert mock_server.get_connection_reason("ws://unknown:1234") == ConnectionReason.DISCOVERY
-
-    def test_get_connection_reason_returns_stored_reason(self, mock_server: _MockServer) -> None:
-        """Connection reason returns the stored value for known URLs."""
-        url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
-
-        assert mock_server.get_connection_reason(url) == ConnectionReason.PLAYBACK
 
 
 class TestClientUrlTracking:
@@ -540,42 +523,47 @@ class TestEncryptedActivities:
         assert "client-1" not in strict_server._clients  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_strict_server_excludes_draft_visualizer_without_rejecting(self) -> None:
-        """Strict mode does not activate the legacy draft wire, but admits the client."""
+    @pytest.mark.parametrize("allow_noncompliant", [True, False])
+    async def test_server_admits_draft_visualizer_hello_without_visualizer(
+        self, *, allow_noncompliant: bool
+    ) -> None:
+        """A hello still listing visualizer@_draft_r1 is admitted and negotiates its other roles."""
         loop = asyncio.get_running_loop()
-        strict_server = _MockServer(
-            loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=False
+        server = _MockServer(
+            loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=allow_noncompliant
         )
-        raw = orjson.dumps(
+        hello = orjson.dumps(
             {
                 "type": "client/hello",
                 "payload": {
-                    "client_id": "client-1",
                     "name": "client-1",
-                    "version": 1,
-                    "supported_roles": ["visualizer@_draft_r1"],
+                    "supported_roles": ["visualizer@_draft_r1", "player@v1"],
                     "visualizer@_draft_r1_support": {
-                        "buffer_capacity": 1024,
-                        "types": ["loudness"],
+                        "buffer_capacity": 65_536,
+                        "types": ["loudness", "spectrum"],
                         "batch_max": 8,
+                        "spectrum": {
+                            "n_disp_bins": 48,
+                            "scale": "mel",
+                            "f_min": 20,
+                            "f_max": 20_000,
+                            "rate_max": 30,
+                        },
+                    },
+                    "player@v1_support": {
+                        "supported_formats": [
+                            {"codec": "pcm", "channels": 2, "sample_rate": 48000, "bit_depth": 16}
+                        ],
+                        "buffer_capacity": 100_000,
                     },
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
         ).decode()
-        conn = SendspinConnection(strict_server, wsock_client=AsyncMock())
-        psk = generate_psk()
-        conn._client_id = "client-1"  # noqa: SLF001
-        conn._noise_psk = ResolvedPsk(  # noqa: SLF001
-            psk_id=psk_id_for(psk),
-            psk=psk,
-            category=PskCategory.LONG_TERM,
-            counterparty_id="client-1",
-        )
-        conn._transport = _FakeTransport([WSMessage(WSMsgType.TEXT, raw, "")])  # type: ignore[assignment]  # noqa: SLF001
+        conn = self._long_term_connection(server, hello)
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
-        assert "visualizer@_draft_r1" not in conn._negotiated_roles  # noqa: SLF001
+        assert conn._negotiated_roles == ["player@v1"]  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_strict_server_rejects_noncompliant_hello(self) -> None:
@@ -895,11 +883,21 @@ class TestEncryptedActivities:
         assert conn._client_info.client_id is None  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_dialed_for_playback_declares_playback(self, mock_server: _MockServer) -> None:
+    async def test_dialed_for_playback_declares_playback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A connection dialed for playback declares the playback activity up front."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
-        conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
+        server = SendspinServer(
+            loop=asyncio.get_running_loop(),
+            identity=Identity.generate(),
+            server_name="server",
+            client_session=MagicMock(closed=True),
+            pairing_store=InMemoryServerPairingStore(),
+        )
+        monkeypatch.setattr(server, "_handle_client_connection", AsyncMock())
+        server.connect_to_client(url, for_playback=True)
+        conn = SendspinConnection(server, wsock_client=AsyncMock(), url=url)
         fake = await _exchange_hellos_encrypted(conn, category=PskCategory.LONG_TERM)
 
         activate = fake.sent_payloads()[1]["payload"]
@@ -912,7 +910,7 @@ class TestEncryptedActivities:
     ) -> None:
         """A playback dial seeds only its own connection, not later reconnects of the URL."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         first = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
         await _exchange_hellos_encrypted(first, category=PskCategory.LONG_TERM)
 
@@ -942,7 +940,7 @@ class TestEncryptedActivities:
         assert activates[-1].payload.activities == []
 
     @pytest.mark.asyncio
-    async def test_sentinel_untrusted_declares_no_roles(self, mock_server: _MockServer) -> None:
+    async def test_sentinel_unapproved_declares_no_roles(self, mock_server: _MockServer) -> None:
         """A Sentinel client the server hasn't trusted activates no roles."""
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(
@@ -956,10 +954,10 @@ class TestEncryptedActivities:
         assert activate["active_roles"] == []
 
     @pytest.mark.asyncio
-    async def test_sentinel_trusted_activates_roles(self, mock_server: _MockServer) -> None:
+    async def test_sentinel_approved_activates_roles(self, mock_server: _MockServer) -> None:
         """A trusted Sentinel client that admits unpaired access gets its roles provisioned."""
-        await mock_server.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id="client-1")
+        await mock_server.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id="client-1")
         )
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(
@@ -972,12 +970,12 @@ class TestEncryptedActivities:
         assert activate["active_roles"] == [Roles.PLAYER.value]
 
     @pytest.mark.asyncio
-    async def test_sentinel_trusted_but_client_disables_unpaired(
+    async def test_sentinel_approved_but_client_disables_unpaired(
         self, mock_server: _MockServer
     ) -> None:
         """A trusted client that itself refuses unpaired access gets no roles."""
-        await mock_server.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id="client-1")
+        await mock_server.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id="client-1")
         )
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         fake = await _exchange_hellos_encrypted(
@@ -1030,6 +1028,20 @@ class TestServerHelloSourceSupport:
         assert "source@v1_support" not in fake.sent_payloads()[0]["payload"]
 
 
+class TestServerHelloName:
+    """Tests that server/hello keeps the server name within the spec's byte limit."""
+
+    @pytest.mark.asyncio
+    async def test_long_name_is_cut_at_a_character_boundary(self, mock_server: _MockServer) -> None:
+        """A name over 64 bytes in UTF-8 loses the character the cut would split."""
+        mock_server.name = "a" + "ä" * 40
+        conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
+
+        fake = await _exchange_hellos_encrypted(conn, category=PskCategory.LONG_TERM)
+
+        assert fake.sent_payloads()[0]["payload"]["name"] == "a" + "ä" * 31
+
+
 class TestLegacyServerHello:
     """Tests for the legacy (transition-mode) server/hello path."""
 
@@ -1037,7 +1049,7 @@ class TestLegacyServerHello:
     async def test_legacy_hello_carries_connection_reason(self, mock_server: _MockServer) -> None:
         """A legacy (unencrypted) hello exchange uses connection_reason, no server/activate."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
 
         fake = _FakeTransport()
@@ -1050,7 +1062,7 @@ class TestLegacyServerHello:
 
         payloads = fake.sent_payloads()
         assert [p["type"] for p in payloads] == ["server/hello"]
-        assert payloads[0]["payload"]["connection_reason"] == ConnectionReason.PLAYBACK.value
+        assert payloads[0]["payload"]["connection_reason"] == "playback"
 
     @pytest.mark.asyncio
     async def test_legacy_reconnect_after_playback_dial_sends_discovery(
@@ -1058,7 +1070,7 @@ class TestLegacyServerHello:
     ) -> None:
         """A legacy reconnect of a URL dialed for playback no longer claims playback."""
         url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.PLAYBACK  # noqa: SLF001
+        mock_server._playback_dials.add(url)  # noqa: SLF001
         reasons = []
         for _ in range(2):
             conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
@@ -1070,35 +1082,7 @@ class TestLegacyServerHello:
             await conn._exchange_hellos()  # noqa: SLF001
             reasons.append(fake.sent_payloads()[0]["payload"]["connection_reason"])
 
-        assert reasons == [ConnectionReason.PLAYBACK.value, ConnectionReason.DISCOVERY.value]
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    @pytest.mark.asyncio
-    async def test_management_dial_reason_seeds_management(self, mock_server: _MockServer) -> None:
-        """A connection dialed for management starts with the management activity enabled."""
-        url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.MANAGEMENT  # noqa: SLF001
-        conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
-
-        assert conn._management_active is True  # noqa: SLF001
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    @pytest.mark.asyncio
-    async def test_legacy_hello_clamps_post_legacy_reasons(self, mock_server: _MockServer) -> None:
-        """Reasons legacy clients cannot parse are sent as discovery."""
-        url = "ws://192.168.1.100:8927/sendspin"
-        mock_server._connection_reasons[url] = ConnectionReason.MANAGEMENT  # noqa: SLF001
-        conn = SendspinConnection(mock_server, wsock_client=AsyncMock(), url=url)
-
-        fake = _FakeTransport()
-        conn._transport = fake  # type: ignore[assignment]  # noqa: SLF001
-        conn._pending_first_text = ClientHelloMessage(  # noqa: SLF001
-            payload=_player_hello("client-1")
-        ).to_json()
-        await conn._exchange_hellos()  # noqa: SLF001
-
-        reason = fake.sent_payloads()[0]["payload"]["connection_reason"]
-        assert reason == ConnectionReason.DISCOVERY.value
+        assert reasons == ["playback", "discovery"]
 
     # DEPRECATED(spec-pr-167): remove in aiosendspin <version>
     @pytest.mark.asyncio
@@ -2114,42 +2098,6 @@ class TestCustomRoleSupportParsing:
         assert isinstance(msg, ClientHelloMessage)
         assert msg.payload.artwork_support is None
 
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def test_hello_with_draft_r1_only_parses_and_negotiates(self) -> None:
-        """Legacy `visualizer@_draft_r1` clients are still fully supported.
-
-        Wire-format round-trip: deserialize the hello, then run negotiation and
-        confirm the legacy role is the one that gets activated.
-        """
-        raw = orjson.dumps(
-            {
-                "type": "client/hello",
-                "payload": {
-                    "client_id": "c1",
-                    "name": "Client",
-                    "version": 1,
-                    "supported_roles": ["visualizer@_draft_r1"],
-                    "visualizer@_draft_r1_support": {
-                        "types": ["loudness"],
-                        "buffer_capacity": 65_536,
-                        "spectrum": {
-                            "n_disp_bins": 48,
-                            "scale": "mel",
-                            "f_min": 20,
-                            "f_max": 20000,
-                            "rate_max": 30,
-                        },
-                    },
-                },
-            }
-        ).decode()
-
-        msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
-        assert isinstance(msg, ClientHelloMessage)
-        assert msg.payload.visualizer_draft_r1_support is not None
-        assert msg.payload.visualizer_support is None
-        assert "visualizer@_draft_r1" in negotiate_roles(msg.payload.supported_roles)
-
     def test_hello_with_v2_and_v1_mixed_falls_back_to_v1(self) -> None:
         """When client offers `[v2, v1]` and server knows only v1, v1 is activated.
 
@@ -2202,7 +2150,6 @@ class TestCustomRoleSupportParsing:
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
         assert msg.payload.visualizer_support is None
-        assert msg.payload.visualizer_draft_r1_support is None
         assert negotiate_roles(msg.payload.supported_roles) == []
 
     @pytest.mark.parametrize(
@@ -2315,6 +2262,7 @@ class _MockServerWithReclaim:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     _reclaim_calls: list[str] = field(default_factory=list)
 

@@ -7,7 +7,7 @@ import pytest
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     ClientGoodbyePayload,
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerActivatePayload,
 )
 from aiosendspin.models.player import PlayerStatePayload
@@ -40,11 +40,14 @@ def test_goodbye_without_reason_is_still_rejected() -> None:
 def test_activate_drops_unrecognized_activities() -> None:
     """Unknown activities are dropped and recorded; known ones remain."""
     payload = ServerActivatePayload.from_dict(
-        {"activities": ["teleport", "pairing"], "ignored_activities": ["spoofed"]}
+        {"activities": ["teleport", "pairing"], "unrecognized_activities": ["spoofed"]}
     )
     assert payload.activities == [Activity.PAIRING]
-    assert payload.ignored_activities == ["teleport"]
-    assert "ignored_activities" not in ServerActivatePayload.from_dict({"activities": []}).to_dict()
+    assert payload.unrecognized_activities == ["teleport"]
+    assert (
+        "unrecognized_activities"
+        not in ServerActivatePayload.from_dict({"activities": []}).to_dict()
+    )
 
 
 def test_activate_non_string_activity_is_still_rejected() -> None:
@@ -55,15 +58,15 @@ def test_activate_non_string_activity_is_still_rejected() -> None:
 
 def test_group_update_drops_unrecognized_playback_state() -> None:
     """An unknown playback state is ignored and the other group fields apply."""
-    payload = GroupUpdateServerPayload.from_dict(
+    payload = GroupUpdatePayload.from_dict(
         {"playback_state": "rewinding", "group_id": "g1", "group_name": "Kitchen"}
     )
     assert payload.playback_state is None
     assert payload.group_id == "g1"
     assert payload.group_name == "Kitchen"
     assert (
-        GroupUpdateServerPayload.from_dict({"playback_state": "paused"}).playback_state
-        is PlaybackStateType.PAUSED
+        GroupUpdatePayload.from_dict({"playback_state": "playing"}).playback_state
+        is PlaybackStateType.PLAYING
     )
 
 

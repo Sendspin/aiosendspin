@@ -10,11 +10,14 @@ __all__ = [
     "AudioCodec",
     "AudioFormat",
     "ClientAddedEvent",
+    "ClientAvailabilityChangedEvent",
     "ClientConnectedEvent",
     "ClientCredentialMismatchEvent",
     "ClientDisconnectedEvent",
     "ClientEvent",
+    "ClientFormatChangedEvent",
     "ClientGroupChangedEvent",
+    "ClientLeftGroupEvent",
     "ClientRemovedEvent",
     "ClientRoleEvent",
     "ClientUpdatedEvent",
@@ -48,8 +51,10 @@ from aiosendspin.models.types import AudioCodec, SignalState
 from .audio import AudioFormat
 from .client import ConnectionSecurity, DisconnectBehaviour, SendspinClient
 from .events import (
+    ClientAvailabilityChangedEvent,
     ClientEvent,
     ClientGroupChangedEvent,
+    ClientLeftGroupEvent,
     ClientRoleEvent,
     GroupDeletedEvent,
     GroupEvent,
@@ -62,6 +67,7 @@ from .group import (
     SendspinGroup,
 )
 from .roles.player.events import (
+    ClientFormatChangedEvent,
     MinBufferChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,

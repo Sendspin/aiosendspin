@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 from aiosendspin.server.roles.negotiation import negotiate_roles, sort_role_ids
 from aiosendspin.server.roles.registry import ROLE_FACTORIES
 
@@ -38,32 +36,6 @@ def test_negotiate_orders_player_before_controller() -> None:
     """Player must be activated before controller regardless of client order."""
     active = negotiate_roles(["controller@v1", "player@v1"])
     assert active == ["player@v1", "controller@v1"]
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_negotiate_activates_draft_visualizer_by_default() -> None:
-    """The legacy visualizer@_draft_r1 wire is negotiated in the default (lenient) mode."""
-    assert negotiate_roles(["visualizer@_draft_r1"]) == ["visualizer@_draft_r1"]
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_strict_excludes_draft_visualizer() -> None:
-    """Under strict, the legacy draft wire is skipped and not activated."""
-    assert negotiate_roles(["visualizer@_draft_r1"], strict=True) == []
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-@pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize(
-    "roles",
-    [
-        ["visualizer@_draft_r1", "visualizer@v1"],
-        ["visualizer@v1", "visualizer@_draft_r1"],
-    ],
-)
-def test_v1_visualizer_wins_over_draft(roles: list[str], *, strict: bool) -> None:
-    """A client offering both draft and v1 gets v1, whatever its order or the mode."""
-    assert negotiate_roles(roles, strict=strict) == ["visualizer@v1"]
 
 
 def test_negotiate_orders_player_before_controller_with_metadata() -> None:

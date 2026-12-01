@@ -33,6 +33,7 @@ class _DummyServer:
     clock: ManualClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def _signal_client_connected(self, client_id: str) -> None:
         pass
@@ -53,6 +54,9 @@ class _DummyGroup:
     def _publish_if_name_changed(self, previous: str) -> None:  # noqa: ARG002
         return
 
+    def on_client_disconnected(self, client: SendspinClient) -> None:  # noqa: ARG002
+        return
+
     def on_client_connected(self, client: SendspinClient) -> None:  # noqa: ARG002
         return
 
@@ -67,6 +71,8 @@ class _DummyGroup:
 
 
 class _CaptureConnection:
+    _declares_playback = True
+
     def __init__(self) -> None:
         self.sent_json: list[object] = []
         self.sent_binary: list[bytes] = []

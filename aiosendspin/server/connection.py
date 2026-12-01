@@ -38,7 +38,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Collection
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -46,7 +46,7 @@ import orjson
 from aiohttp import ClientWebSocketResponse, WSMessage, WSMsgType, web
 from mashumaro.exceptions import SuitableVariantNotFoundError
 
-from aiosendspin.models import BINARY_HEADER_SIZE, pack_binary_header_raw, unpack_binary_header
+from aiosendspin.models import BINARY_HEADER_SIZE, pack_binary_header_raw
 from aiosendspin.models.base import parse_noting_wire_deviations
 from aiosendspin.models.core import (
     STREAM_END_ROLE_FAMILIES,
@@ -74,29 +74,12 @@ from aiosendspin.models.core import (
     ServerStatePayload,
     ServerTimeMessage,
     ServerTimePayload,
+    ServerUnpairMessage,
     StreamClearMessage,
     StreamEndMessage,
     StreamRequestFormatMessage,
     StreamRequestFormatPayload,
     StreamStartMessage,
-)
-from aiosendspin.models.management import (
-    MANAGEMENT_DEPRECATION,
-    ManagementAddRecordMessage,
-    ManagementAddRecordPayload,
-    ManagementGetPairingConfigMessage,
-    ManagementListRecordsMessage,
-    ManagementOpenPairingWindowMessage,
-    ManagementRemoveRecordMessage,
-    ManagementRemoveRecordPayload,
-    ManagementResultData,
-    ManagementResultMessage,
-    ManagementResultPayload,
-    ManagementSetPairingConfigMessage,
-    ManagementSetPairingConfigPayload,
-    RecordSummary,
-    ServerUnpairMessage,
-    StorageAccounting,
 )
 from aiosendspin.models.player import (
     compute_send_ahead,
@@ -112,12 +95,9 @@ from aiosendspin.models.source import (
 from aiosendspin.models.types import (
     CLOSING_ABORT_REASONS,
     Activity,
-    AudioCodec,
     BinaryMessageType,
     ClientMessage,
-    ConnectionReason,
     GoodbyeReason,
-    ManagementResult,
     PairAbortReason,
     PairingCodeFormat,
     PairMethod,
@@ -144,7 +124,7 @@ from aiosendspin.noise.driver import (
     run_handshake_server,
     run_rehandshake_server,
 )
-from aiosendspin.noise.keys import b64url_encode, psk_id_for
+from aiosendspin.noise.keys import psk_id_for
 from aiosendspin.noise.models import (
     ClientPairInitMessage,
     ClientPairPendingMessage,
@@ -168,12 +148,13 @@ from aiosendspin.noise.pairing import (
 from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk, ServerPairingRecord
 from aiosendspin.noise.wire import EncryptedWebSocket, QueuedEncryptedWebSocket
 from aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
     WARN_INTERVAL_S,
     PrefixLoggerAdapter,
     _peek_message_type,
     create_task,
     finish_despite_cancel,
-    warn_deprecated,
+    truncate_utf8,
 )
 
 from .client import SendspinClient
@@ -215,6 +196,8 @@ _CLIENT_STATE_TIMEOUT_S = 5.0
 
 # How long a paired client may take to send client/goodbye after server/unpair.
 _UNPAIR_GOODBYE_TIMEOUT_S = 5.0
+
+_AUTO_RECONNECT_GOODBYE_REASONS = frozenset({GoodbyeReason.RESTART, GoodbyeReason.SHUTDOWN})
 
 # Distinct unknown message types warned about per connection; later ones log at debug.
 _MAX_WARNED_UNKNOWN_TYPES = 16
@@ -360,7 +343,7 @@ class SendspinConnection:
 
         Exactly one of `request` (client-initiated) or `wsock_client` (server-initiated)
         must be provided. For server-initiated connections, `url` should be provided
-        for connection reason lookup and client URL registration, and
+        for playback dial lookup and client URL registration, and
         ``expected_client_id`` names the client the dial's playback intent is for.
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial.
         """
@@ -437,7 +420,7 @@ class SendspinConnection:
         self._hello_description = ""
         self._negotiated_roles: list[str] = []
         self._client: SendspinClient | None = None
-        self._trusted_unpaired = False
+        self._unpaired_approved = False
         self._approved_role_families: frozenset[str] = frozenset()
         self._credential_mismatch = False
         self._moved_off_record = False
@@ -459,7 +442,8 @@ class SendspinConnection:
         self._declared_activities: list[Activity] | None = None
         # Activities of the pairing server/activate, until the next activation replaces it.
         self._pairing_activities: list[Activity] | None = None
-        # Source start commands sent that no client-stream/start has opened a stream for yet.
+        # Source start commands sent that no client-stream/start has opened a stream for
+        # and no client-stream/end has declined yet.
         # Each is counted: a start crossing a stop or role removal can still open a stream.
         self._source_starts_pending = 0
         # Whether the client's input stream is open; stop, unavailability and role
@@ -467,12 +451,6 @@ class SendspinConnection:
         self._source_input_open = False
         self._client_event_unsub: Callable[[], None] | None = None
         self._group_event_unsub: Callable[[], None] | None = None
-
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        self._management_active = (
-            url is not None and server.get_connection_reason(url) is ConnectionReason.MANAGEMENT
-        )
-        self._management_waiter: asyncio.Future[ManagementResultPayload] | None = None
 
         self._closing = False
         self._disconnecting = False
@@ -488,7 +466,7 @@ class SendspinConnection:
         # The spec forbids sending binary before it; flushed once the state arrives.
         # Each entry carries the role's epoch at buffer time so a stream boundary
         # in the meantime (which bumps the epoch) discards it instead of replaying.
-        self._pending_binary: list[tuple[str, int, bool, Callable[[], None]]] = []
+        self._pending_binary: list[tuple[str, int, bool, int, Callable[[], None]]] = []
         # Role families being removed by the activation in progress; their teardown
         # goes out ahead of that server/activate.
         self._retiring_roles: set[str] = set()
@@ -523,8 +501,8 @@ class SendspinConnection:
     def should_retry_server_initiated_connection(self) -> bool:
         """Whether the server should reconnect this URL after disconnect.
 
-        Per client/goodbye reason: only ``restart`` warrants it; every other reason,
-        including ``concurrent_attempt``, leaves reconnecting to discovery or the caller.
+        Per client/goodbye reason: only ``restart`` and ``shutdown`` warrant it; every other
+        reason, including ``concurrent_attempt``, leaves reconnecting to discovery or the caller.
         With no goodbye, assume a ``restart`` when the connection was idle or carried
         playback, else treat the drop as a session end.
         """
@@ -534,7 +512,7 @@ class SendspinConnection:
         if reason is None:
             activities = self._pairing_activities or self._declared_activities or []
             return not activities or Activity.PLAYBACK in activities
-        return reason is GoodbyeReason.RESTART
+        return reason in _AUTO_RECONNECT_GOODBYE_REASONS
 
     @property
     def goodbye_reason(self) -> GoodbyeReason | None:
@@ -620,7 +598,7 @@ class SendspinConnection:
     def _flush_pending_binary(self) -> None:
         """Enqueue held binary whose role is no longer held, dropping stale entries."""
         pending, self._pending_binary = self._pending_binary, []
-        for role, epoch, epoch_exempt, send in pending:
+        for role, epoch, epoch_exempt, _timestamp_us, send in pending:
             # A stream boundary during the wait bumped the epoch; that data is stale.
             # A role that is still held puts its entry back.
             if epoch_exempt or epoch == self._epoch_by_role[role]:
@@ -654,6 +632,36 @@ class SendspinConnection:
                 self._block_generation[role] += 1
                 self._schedule_role_head(role)
         self._wake_writer()
+
+    def _drop_pending_binary_from(self, roles: list[str] | None, timestamp_us: int) -> None:
+        """Drop queued binary payloads of the specified roles that start at or after a timestamp."""
+        for role in list(self._role_queues) if roles is None else roles:
+            role_queue = self._role_queues.pop(role, [])
+            kept = [
+                item
+                for item in role_queue
+                if item[2].binary is None
+                or item[2].binary.epoch_exempt
+                or item[2].timestamp_us < timestamp_us
+            ]
+            self._queue_size -= len(role_queue) - len(kept)
+            if kept:
+                heapq.heapify(kept)
+                self._role_queues[role] = kept
+            # Messages queued from here on sort after the kept ones, not after the dropped ones.
+            self._last_enqueued_ts_by_role[role] = max((item[0] for item in kept), default=0)
+            if role in self._blocked_until_us:
+                # The backpressure deadline may belong to a dropped message.
+                self._blocked_until_us.pop(role, None)
+                self._block_generation[role] += 1
+                self._schedule_role_head(role)
+        self._pending_binary = [
+            pending
+            for pending in self._pending_binary
+            if (roles is not None and pending[0] not in roles)
+            or pending[2]
+            or pending[3] < timestamp_us
+        ]
 
     async def wait_role_drained(self, role: str) -> None:
         """Return once every message queued for `role` has been sent or discarded."""
@@ -703,6 +711,7 @@ class SendspinConnection:
                     role,
                     self._epoch_by_role[role],
                     epoch_exempt,
+                    timestamp_us,
                     partial(
                         self.send_binary,
                         data,
@@ -845,7 +854,21 @@ class SendspinConnection:
         role's unsent StreamStart and StreamClear, and is skipped when the client has
         no active stream for the role or one is already queued.
         """
-        if isinstance(message, StreamClearMessage | StreamEndMessage):
+        if isinstance(message, StreamClearMessage) and message.payload.from_timestamp is not None:
+            self._drop_pending_binary_from(message.payload.roles, message.payload.from_timestamp)
+            if any(pending[0] == role for pending in self._pending_binary):
+                # Keep the clear behind the earlier binary that is held for the client's state.
+                self._pending_binary.append(
+                    (
+                        role,
+                        self._epoch_by_role[role],
+                        False,
+                        message.payload.from_timestamp,
+                        partial(self.send_role_message, role, message),
+                    )
+                )
+                return
+        elif isinstance(message, StreamClearMessage | StreamEndMessage):
             self.drop_pending_binary(message.payload.roles)
 
         if isinstance(message, StreamEndMessage) and not self._supersede_queued_stream(role):
@@ -886,23 +909,36 @@ class SendspinConnection:
 
     def _supersede_queued_stream(self, role: str) -> bool:
         """Drop queued stream/start and stream/clear, and return whether a stream/end is owed."""
-        if role_queue := self._role_queues.get(role):
-            kept = [
-                item
-                for item in role_queue
-                if not isinstance(item[2].json_message, StreamStartMessage | StreamClearMessage)
-            ]
-            self._queue_size = max(self._queue_size - (len(role_queue) - len(kept)), 0)
-            if kept:
-                heapq.heapify(kept)
-                self._role_queues[role] = kept
-            else:
-                del self._role_queues[role]
-                if drained := self._role_drained.pop(role, None):
-                    drained.set()
-            if any(isinstance(item[2].json_message, StreamEndMessage) for item in kept):
-                return False
+        self._take_queued_messages(role, (StreamStartMessage, StreamClearMessage))
+        if any(
+            isinstance(item[2].json_message, StreamEndMessage)
+            for item in self._role_queues.get(role, ())
+        ):
+            return False
         return role in self._streaming_roles
+
+    def _take_queued_messages(
+        self, role: str, message_types: tuple[type[ServerMessage], ...]
+    ) -> list[ServerMessage]:
+        """Remove a role's queued JSON messages of ``message_types`` and return them in order."""
+        role_queue = self._role_queues.get(role)
+        if not role_queue:
+            return []
+        taken = [item for item in role_queue if isinstance(item[2].json_message, message_types)]
+        if not taken:
+            return []
+        kept = [item for item in role_queue if not isinstance(item[2].json_message, message_types)]
+        self._queue_size = max(self._queue_size - len(taken), 0)
+        if kept:
+            heapq.heapify(kept)
+            self._role_queues[role] = kept
+        else:
+            del self._role_queues[role]
+            if drained := self._role_drained.pop(role, None):
+                drained.set()
+        return [
+            message for _, _, entry in sorted(taken) if (message := entry.json_message) is not None
+        ]
 
     def send_message(self, message: ServerMessage) -> None:
         """Enqueue a non-role JSON message (sent in FIFO order, not tied to any role)."""
@@ -954,9 +990,6 @@ class SendspinConnection:
         if self._disconnecting:
             return
         self._disconnecting = True
-
-        if self._management_waiter is not None and not self._management_waiter.done():
-            self._management_waiter.set_exception(RuntimeError("connection closed"))
 
         self._unsubscribe_activity_events()
 
@@ -1075,13 +1108,6 @@ class SendspinConnection:
                 continue
 
             custom_support_key = f"{selected_role}_support"
-            # If the role's support key has a mashumaro-aliased field on
-            # ClientHelloPayload (e.g. legacy `visualizer@_draft_r1` running
-            # alongside the primary `visualizer@v1`), let mashumaro parse it
-            # via the alias and skip the custom-role path so the schema is
-            # picked correctly for the role version.
-            if custom_support_key in ClientHelloPayload._SUPPORT_KEY_ALIASES.values():  # noqa: SLF001
-                continue
             custom_support = payload.get(custom_support_key)
             primary_support_key = (
                 f"{primary_role_id}_support" if primary_role_id is not None else None
@@ -1195,6 +1221,11 @@ class SendspinConnection:
         return self._noise_psk.category is PskCategory.PAIRING
 
     @property
+    def _attempt_running(self) -> bool:
+        """Whether a pairing attempt runs, through its final re-handshake."""
+        return self._pairing_attempt is not None or self._pairing_message_queue is not None
+
+    @property
     def _pairing_in_progress(self) -> bool:
         """Whether the connection is in pairing, including on connect."""
         return self._in_pairing or self._pairing_message_queue is not None
@@ -1204,8 +1235,8 @@ class SendspinConnection:
     ) -> Transport:
         """Dispatch on the first frame: accept a legacy client or run the Noise handshake.
 
-        Outside a pairing dial, in transition mode, a ``client/hello`` first frame
-        is accepted unencrypted (the raw socket is the transport,
+        Outside a pairing dial, in transition mode on a lenient server, a ``client/hello``
+        first frame is accepted unencrypted (the raw socket is the transport,
         and the frame is held for the message loop). Every other TEXT first frame runs
         the Noise initiator handshake and yields an encrypted transport; one that is not
         a valid ``client/init`` is answered with ``server/error``, as is a BINARY first frame.
@@ -1214,7 +1245,7 @@ class SendspinConnection:
         """
         first_text = await receive_client_init_frame(raw)
         if _peek_message_type(first_text) == "client/hello" and self._pairing_attempt is None:
-            if self._server.allow_unencrypted:
+            if self._server.allow_unencrypted and self._server.allow_noncompliant_clients:
                 self._pending_first_text = first_text
                 return raw
             peer = self._request.remote if self._request is not None else self._url
@@ -1287,28 +1318,17 @@ class SendspinConnection:
             self._pending_first_text = None
             if not await self._ingest_client_hello(client_hello_text):
                 return False
-            connection_reason = (
-                self._server.get_connection_reason(self._url)
-                if self._url is not None
-                else ConnectionReason.DISCOVERY
+            dialed_playback = (
+                self._url is not None and self._server._pop_playback_dial(self._url)  # noqa: SLF001
             )
-            if self._url is not None:
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
-            if connection_reason not in (ConnectionReason.DISCOVERY, ConnectionReason.PLAYBACK):
-                # Legacy clients parse the enum strictly and predate the other reasons.
-                self._logger.debug(
-                    "Clamping connection_reason %s to discovery for a legacy client",
-                    connection_reason.value,
-                )
-                connection_reason = ConnectionReason.DISCOVERY
             await transport.send_str(
                 LegacyServerHelloMessage(
                     payload=LegacyServerHelloPayload(
                         server_id=self._server.id,
-                        name=self._server.name,
+                        name=truncate_utf8(self._server.name, FRIENDLY_NAME_MAX_BYTES),
                         version=1,
                         active_roles=self._negotiated_roles,
-                        connection_reason=connection_reason,
+                        connection_reason="playback" if dialed_playback else "discovery",
                     )
                 ).to_json()
             )
@@ -1416,7 +1436,7 @@ class SendspinConnection:
             )
         languages = self._server.languages
         return ServerHelloPayload(
-            name=self._server.name,
+            name=truncate_utf8(self._server.name, FRIENDLY_NAME_MAX_BYTES),
             languages=list(languages) if languages is not None else None,
             source_support=source_support,
         )
@@ -1512,9 +1532,7 @@ class SendspinConnection:
 
         self._client_info = client_info
         self._client_id = client_id
-        self._negotiated_roles = negotiate_roles(
-            client_info.activatable_roles, strict=not self._server.allow_noncompliant_clients
-        )
+        self._negotiated_roles = negotiate_roles(client_info.activatable_roles)
         self._logger = PrefixLoggerAdapter(logger, client_id)
         self._logger.debug("Received client/hello: %s", client_info)
         self._note_client_hello_wire(client_info)
@@ -1525,7 +1543,7 @@ class SendspinConnection:
                 clean_peer_text(", ".join(unimplemented), _MAX_LOGGED_PEER_TEXT),
             )
 
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
 
         if self._client is None:
             if self._url is not None and self._expected_client_id not in (None, client_id):
@@ -1533,7 +1551,7 @@ class SendspinConnection:
                     "Client at %s changed identity from %s", self._url, self._expected_client_id
                 )
                 # A playback or pairing dial targeted the previous client, not this one.
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
+                self._server._pop_playback_dial(self._url)  # noqa: SLF001
                 if self._dial_pairing_attempt is not None:
                     self._settle_dial_pairing(
                         PairingError("a different client answered at this address")
@@ -1616,11 +1634,6 @@ class SendspinConnection:
                 "client/hello sent a mac_address not in lowercase colon-separated form"
             )
         player_support = client_info.player_support
-        if player_support is not None and not any(
-            fmt.codec in (AudioCodec.FLAC, AudioCodec.PCM)
-            for fmt in player_support.supported_formats
-        ):
-            self._flag_noncompliance("client/hello player@v1_support listed neither flac nor pcm")
         if client_info.legacy_support_keys_used:
             self._flag_noncompliance(
                 "client/hello used unversioned support keys: "
@@ -1649,6 +1662,9 @@ class SendspinConnection:
             self._flag_legacy_artwork_wire(client_info.artwork_support)
             # DEPRECATED(spec-pr-287): remove in aiosendspin <version>
             self._expects_rehandshake_hellos = True
+        # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
+        if client_info.source_support is not None:
+            self._flag_noncompliance("client/hello sent the removed source@v1_support")
         # DEPRECATED(spec-pr-195): remove in aiosendspin <version>
         visualizer_support = client_info.visualizer_support
         if visualizer_support is not None and visualizer_support.has_stream_config:
@@ -1730,14 +1746,14 @@ class SendspinConnection:
 
     async def _admit_legacy_client_id(self, client_id: str) -> bool:
         """Whether an unauthenticated (legacy) hello may claim ``client_id``."""
-        # A paired, pairing-staged, or trusted-unpaired client has proven it can
+        # A paired, pairing-staged, or approved unpaired client has proven it can
         # connect encrypted (its static key authenticated the Noise handshake);
         # never admit it unencrypted (downgrade protection).
         store = self._server.pairing_store
         if (
             await store.record_by_client_id(client_id) is not None
             or await store.staged_pairing_psk(client_id) is not None
-            or await store.trusted_unpaired(client_id) is not None
+            or await store.unpaired_approval(client_id) is not None
         ):
             self._logger.error(
                 "Rejecting unencrypted connection claiming known client %s", client_id
@@ -1763,23 +1779,42 @@ class SendspinConnection:
         # Legacy-generation clients admit only ['pairing'] on the pairing PSK.
         if self._noise_psk.category is PskCategory.PAIRING and self._legacy_hello:
             return False
-        return self._client_info.unpaired_access.enabled and self._trusted_unpaired
+        return self._client_info.unpaired_access.enabled and self._unpaired_approved
 
-    @property
-    def _management_capable(self) -> bool:
-        """Whether this connection may carry management: paired and on the pre-spec-#177 wire."""
-        return (
-            self._noise_psk is not None
-            and self._noise_psk.category is PskCategory.LONG_TERM
-            and self._legacy_hello
-        )
+    def _roles_awaiting_playback(self) -> list[Role]:
+        if self._client is None:
+            return []
+        return [role for role in self._client.active_roles if self._client.awaits_playback(role)]
+
+    def _join_roles(self, roles: list[Role]) -> None:
+        if self._client is None:
+            return
+        for role in roles:
+            self._client.join_active_stream(role)
 
     @property
     def _client_in_playback(self) -> bool:
         """Whether the client's group is in active/upcoming (non-stopped) playback."""
         return (
-            self._client is not None and self._client.group.state is not PlaybackStateType.STOPPED
+            self._client is not None
+            and self._client.group.playback_state is not PlaybackStateType.STOPPED
         )
+
+    @property
+    def _source_wants_playback(self) -> bool:
+        """Whether the client's source role has a start to send or still wants its stream."""
+        return self._client is not None and any(
+            isinstance(role, SourceV1Role)
+            and role.role_id in self._roles_to_activate
+            and role._wants_playback  # noqa: SLF001
+            for role in self._client.roles_by_family("source")
+        )
+
+    @property
+    def _declares_playback(self) -> bool:
+        """Whether the activities in effect include 'playback'."""
+        activities = self._pairing_activities or self._declared_activities or []
+        return Activity.PLAYBACK in activities
 
     @property
     def _is_long_term_paired(self) -> bool:
@@ -1805,28 +1840,17 @@ class SendspinConnection:
 
     @property
     def _desired_activities(self) -> list[Activity]:
-        """Activities the live group state warrants, plus management when enabled."""
+        """Activities the live group state and source use warrant."""
         activities: list[Activity] = []
-        if self._playback_capable and self._client_in_playback:
+        if self._playback_capable and (self._client_in_playback or self._source_wants_playback):
             activities.append(Activity.PLAYBACK)
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if self._management_active and self._management_capable:
-            activities.append(Activity.MANAGEMENT)
         return activities
 
-    @property
-    def _initial_activities(self) -> list[Activity]:
+    def _initial_activities(self, *, dialed_playback: bool) -> list[Activity]:
         """Activities for the first server/activate, seeded by the dial intent."""
         activities: list[Activity] = []
-        dialed_playback = (
-            self._url is not None
-            and self._server.get_connection_reason(self._url) is ConnectionReason.PLAYBACK
-        )
         if self._playback_capable and (dialed_playback or self._client_in_playback):
             activities.append(Activity.PLAYBACK)
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if self._management_active and self._management_capable:
-            activities.append(Activity.MANAGEMENT)
         return activities
 
     def _refresh_activities(self) -> None:
@@ -1838,10 +1862,24 @@ class SendspinConnection:
         desired = self._desired_activities
         if desired == self._declared_activities:
             return
+        self._end_playback_streams_first(self._declared_activities, desired)
         self._declared_activities = desired
         self.send_priority_message(
             ServerActivateMessage(payload=ServerActivatePayload(activities=desired))
         )
+
+    def _end_playback_streams_first(
+        self, previous: list[Activity], activities: list[Activity]
+    ) -> None:
+        """Send queued stream/end of roles that need playback ahead of an activation dropping it."""
+        if self._client is None:
+            return
+        if Activity.PLAYBACK not in previous or Activity.PLAYBACK in activities:
+            return
+        for role in self._client.active_roles:
+            if role.requires_playback:
+                for message in self._take_queued_messages(role.role_family, (StreamEndMessage,)):
+                    self.send_priority_message(message)
 
     def _subscribe_activity_events(self) -> None:
         """Watch the client's group/playback transitions to keep activities current."""
@@ -1885,7 +1923,7 @@ class SendspinConnection:
         Any other failure propagates for the caller to disconnect.
         Leaving pairing closes a connection that fails to return to its pairing record.
         """
-        if self._pairing_attempt is not None:
+        if self._attempt_running:
             raise PairingError("connection is already in a pairing attempt")
         if attempt.method is PairMethod.PAIRING_PSK and attempt.client_id != self._client_id:
             raise InvalidPairingCodeError("pairing token is for another client")
@@ -1893,18 +1931,17 @@ class SendspinConnection:
         if not isinstance(transport, EncryptedWebSocket):
             raise PairingError("cannot pair over an unencrypted connection")
         self._refuse_unadvertised_pairing(attempt)
+        # Claimed before leaving playback, so an attempt started meanwhile is refused.
+        self._pairing_attempt = attempt
         if not self._in_pairing:
-            if self._pairing_quiesces:
-                await self._quiesce_for_pairing()
-            # DEPRECATED(spec-pr-272): remove in aiosendspin <version>
-            # Legacy-generation clients read only pairing messages during an attempt.
-            if self._legacy_hello:
-                await self._pause_writer()
-            self._in_pairing = True
+            try:
+                await self._enter_pairing()
+            except BaseException:
+                self._pairing_attempt = None
+                raise
         # Pairing messages arriving outside an attempt are discarded rather than queued.
         queue: asyncio.Queue[WSMessage] = asyncio.Queue()
         self._pairing_message_queue = queue
-        self._pairing_attempt = attempt
         dispatched = QueuedEncryptedWebSocket(transport, queue)
         # Awaited below, so skip create_task's unhandled-exception logging.
         task = asyncio.Task(self._pair(dispatched), loop=self._server.loop, eager_start=True)
@@ -1981,6 +2018,11 @@ class SendspinConnection:
     async def _resume_service(self) -> None:
         """Re-activate the connection after pairing, returning it to its record if it left it."""
         await self._activate()
+        assert self._client is not None
+        for role in self._client.roles_by_family("source"):
+            if isinstance(role, SourceV1Role):
+                # A start requested during pairing waited for this activation's 'playback'.
+                role._send_queued_start()  # noqa: SLF001
         # End the attempt before re-keying, since some clients reject a re-handshake mid-exchange.
         await self._return_to_record()
 
@@ -2021,6 +2063,15 @@ class SendspinConnection:
         # DEPRECATED(spec-pr-272): remove in aiosendspin <version>
         # Legacy-generation clients admit no activity set that mixes pairing and playback.
         return self._legacy_hello or self._is_long_term_paired
+
+    async def _enter_pairing(self) -> None:
+        if self._pairing_quiesces:
+            await self._quiesce_for_pairing()
+        # DEPRECATED(spec-pr-272): remove in aiosendspin <version>
+        # Legacy-generation clients read only pairing messages during an attempt.
+        if self._legacy_hello:
+            await self._pause_writer()
+        self._in_pairing = True
 
     async def _quiesce_for_pairing(self) -> None:
         """Quiesce playback and roles for pairing, then wait for the teardown to flush."""
@@ -2080,11 +2131,13 @@ class SendspinConnection:
                 else ServerActivateMessage(activation_payload)
             )
             self._awaiting_rehandshake_activate = False
+            awaiting_playback = self._roles_awaiting_playback()
             # Count first, since the client's reply can be routed before the send returns.
             self._pairing_index += 1
             # Finish the send through a cancel so the count matches the activations sent.
             _, cancelled = await finish_despite_cancel(transport.send_str(activation.to_json()))
             self._pairing_activities = activation_payload.activities
+            self._join_roles(awaiting_playback)
             if cancelled:
                 await abort_pairing(transport, PairAbortReason.USER_CANCELLED)
             # DEPRECATED(spec-pr-272): remove in aiosendspin <version>
@@ -2252,14 +2305,8 @@ class SendspinConnection:
             return True
         if not self._server.allow_noncompliant_clients:
             return False
-        if methods is None or method is PairMethod.PAIRING_PSK:
-            # The hello was flagged for omitting supported_pair_methods or pairing_psk.
-            return True
-        if method.value in (methods.unusable_methods or ()):
-            return False
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        # Management may change the client's config after the hello.
-        return self._management_capable
+        # The hello was flagged for omitting supported_pair_methods or pairing_psk.
+        return methods is None or method is PairMethod.PAIRING_PSK
 
     async def _rehandshake_for_pairing_if_needed(self, transport: Transport) -> bool:
         """If the attempt needs a PSK other than the current one, re-handshake onto it."""
@@ -2310,7 +2357,7 @@ class SendspinConnection:
         self._noise_psk = result.psk
         self._handshake_hash = result.handshake_hash
         self._pairing_index = 0
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
         # DEPRECATED(spec-pr-287): remove in aiosendspin <version>
         if self._expects_rehandshake_hellos:
             return await self._send_server_hello_and_recv(transport)
@@ -2323,13 +2370,20 @@ class SendspinConnection:
         # Messages queued while the writer was stopped (a re-handshake) follow the activation.
         held = self._priority_messages.copy()
         self._priority_messages.clear()
+        awaiting_playback = self._roles_awaiting_playback()
         if self._declared_activities is None:
-            self._declared_activities = self._initial_activities
-            if self._url is not None:
-                self._server._consume_playback_reason(self._url)  # noqa: SLF001
+            dialed_playback = (
+                self._url is not None and self._server._pop_playback_dial(self._url)  # noqa: SLF001
+            )
+            self._declared_activities = self._initial_activities(dialed_playback=dialed_playback)
         else:
+            previous = self._pairing_activities or self._declared_activities
             self._declared_activities = self._desired_activities
+            # The first message under re-handshake keys must be server/activate.
+            if not self._awaiting_rehandshake_activate:
+                self._end_playback_streams_first(previous, self._declared_activities)
         self._send_activation(self._roles_to_activate)
+        self._join_roles(awaiting_playback)
         self._priority_messages.extend(held)
         # The writer is paused here, so put the queued activation on the wire now.
         while await self._process_priority_messages(self._transport):
@@ -2404,8 +2458,8 @@ class SendspinConnection:
         # Lenient: start the roles without their state.
         self._release_roles(held)
 
-    async def refresh_trusted_unpaired(self) -> None:
-        """Re-read the trusted-unpaired approval and re-activate roles.
+    async def refresh_unpaired_approval(self) -> None:
+        """Re-read the unpaired approval and re-activate roles.
 
         During pairing a grant takes effect when pairing ends, and a revocation ends pairing.
         On connect a revocation also waits for pairing to end.
@@ -2414,14 +2468,14 @@ class SendspinConnection:
             return
         if self._client is None:
             return
-        was_trusted = self._trusted_unpaired
+        had_approval = self._unpaired_approved
         was_approved = self._approved_role_families
-        await self._reload_trusted_unpaired()
+        await self._reload_unpaired_approval()
         if self._declared_activities is None:
             return  # The first server/activate reads the reloaded approval.
         if self._in_pairing:
             # A server/activate would cancel the attempt; the one ending pairing carries the change.
-            if (was_trusted and not self._trusted_unpaired) or (
+            if (had_approval and not self._unpaired_approved) or (
                 was_approved - self._approved_role_families
             ):
                 await self.end_pairing()
@@ -2429,81 +2483,14 @@ class SendspinConnection:
         self._declared_activities = self._desired_activities
         self._send_activation(self._roles_to_activate)
 
-    async def _reload_trusted_unpaired(self) -> None:
-        """Re-read the client's trusted-unpaired approval; a long-term PSK leaves it unchanged."""
+    async def _reload_unpaired_approval(self) -> None:
+        """Re-read the client's unpaired approval; a long-term PSK leaves it unchanged."""
         if self._noise_psk is None or self._noise_psk.category is PskCategory.LONG_TERM:
             return
         assert self._client_id is not None
-        trusted = await self._server.pairing_store.trusted_unpaired(self._client_id)
-        self._trusted_unpaired = trusted is not None
-        self._approved_role_families = trusted.approved_roles if trusted else frozenset()
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def enable_management(self) -> None:
-        """Add ``management`` to this connection's activities; needs a paired pre-spec-#177 client.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.enable_management", MANAGEMENT_DEPRECATION)
-        self._set_management(active=True)
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def disable_management(self) -> None:
-        """Drop ``management`` from this connection's activities, leaving playback intact.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.disable_management", MANAGEMENT_DEPRECATION)
-        self._set_management(active=False)
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def _set_management(self, *, active: bool) -> None:
-        """Add or drop ``management``; adding it requires a paired pre-spec-#177 client."""
-        if active and not self._management_capable:
-            msg = (
-                "management requires a paired (long-term Sendspin PSK) connection "
-                "from a client on the pre-spec-#177 wire"
-            )
-            raise RuntimeError(msg)
-        if active == self._management_active:
-            return
-        self._management_active = active
-        self._refresh_activities()
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def _resolve_management(self, payload: ManagementResultPayload) -> None:
-        """Deliver a management reply, draining the waiter slot."""
-        waiter = self._management_waiter
-        if waiter is None:
-            self._flag_noncompliance("sent an unsolicited management/result")
-            return
-        self._flag_noncompliance("sent management/result (deprecated management activity)")
-        # Clear even an abandoned waiter, so its late reply can't match the next request.
-        self._management_waiter = None
-        if not waiter.done():
-            waiter.set_result(payload)
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def _management_request[T: ManagementResultPayload](
-        self, message: ServerMessage, expected: type[T]
-    ) -> T:
-        """Send a management request and await its single reply of type ``expected``."""
-        # No timeout: replies are matched to requests by order, not id (one in flight).
-        if not (self._management_active and self._management_capable):
-            raise RuntimeError("management is not enabled on this connection")
-        if self._management_waiter is not None:
-            raise RuntimeError("a management request is already in flight")
-        if self._transport is None or self._disconnecting:
-            raise RuntimeError("connection is not active")
-        waiter: asyncio.Future[ManagementResultPayload] = asyncio.get_running_loop().create_future()
-        self._management_waiter = waiter
-        self.send_priority_message(message)
-        payload = await waiter
-        if not isinstance(payload, expected):
-            raise RuntimeError(  # noqa: TRY004 - protocol violation, not a type error
-                f"expected a {expected.__name__} reply, got {type(payload).__name__}"
-            )
-        return payload
+        approval = await self._server.pairing_store.unpaired_approval(self._client_id)
+        self._unpaired_approved = approval is not None
+        self._approved_role_families = approval.approved_roles if approval else frozenset()
 
     def unpair(self) -> None:
         """Tell the client to drop this server's pairing record (it then closes)."""
@@ -2540,94 +2527,6 @@ class SendspinConnection:
         """
         self._credential_mismatch = False
         self._moved_off_record = False
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def list_records(
-        self,
-    ) -> tuple[ManagementResult, list[RecordSummary], StorageAccounting | None]:
-        """Return the result code, the client's pairing records, and its storage accounting.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.list_records", MANAGEMENT_DEPRECATION)
-        payload = await self._management_request(
-            ManagementListRecordsMessage(), ManagementResultPayload
-        )
-        records = payload.data.records if payload.data and payload.data.records else []
-        return payload.result, records, payload.storage
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def add_record(self, *, psk: bytes, server_id: str | None) -> ManagementResult:
-        """Add a pairing record on the client.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.add_record", MANAGEMENT_DEPRECATION)
-        payload = await self._management_request(
-            ManagementAddRecordMessage(
-                payload=ManagementAddRecordPayload(psk=b64url_encode(psk), server_id=server_id)
-            ),
-            ManagementResultPayload,
-        )
-        return payload.result
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def remove_record(self, *, psk_id: str) -> ManagementResult:
-        """Remove a pairing record from the client.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.remove_record", MANAGEMENT_DEPRECATION)
-        payload = await self._management_request(
-            ManagementRemoveRecordMessage(payload=ManagementRemoveRecordPayload(psk_id=psk_id)),
-            ManagementResultPayload,
-        )
-        return payload.result
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def get_pairing_config(
-        self,
-    ) -> tuple[ManagementResult, ManagementResultData, StorageAccounting | None]:
-        """Return the result code, the client's pairing configuration (no secrets), and storage.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.get_pairing_config", MANAGEMENT_DEPRECATION)
-        payload = await self._management_request(
-            ManagementGetPairingConfigMessage(), ManagementResultPayload
-        )
-        data = payload.data if payload.data is not None else ManagementResultData()
-        return payload.result, data, payload.storage
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def set_pairing_config(
-        self, patch: ManagementSetPairingConfigPayload
-    ) -> ManagementResult:
-        """Apply a pairing-config patch on the client.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.set_pairing_config", MANAGEMENT_DEPRECATION)
-        # DEPRECATED(spec-pr-137): remove in aiosendspin <version>
-        # Key on the list form, since a client with its PIN methods disabled offers none of them.
-        if self._client_info is not None and self._client_info.legacy_pair_methods_list_used:
-            patch = replace(patch, legacy_pin_wire=True)
-        payload = await self._management_request(
-            ManagementSetPairingConfigMessage(payload=patch), ManagementResultPayload
-        )
-        return payload.result
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    async def open_pairing_window(self) -> ManagementResult:
-        """Open a pairing window on the client in place of the operator gesture.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinConnection.open_pairing_window", MANAGEMENT_DEPRECATION)
-        payload = await self._management_request(
-            ManagementOpenPairingWindowMessage(), ManagementResultPayload
-        )
-        return payload.result
 
     def _start_message_loops(self) -> None:
         """Spawn the reader/writer tasks, unless connect-time pairing already started them."""
@@ -2888,16 +2787,12 @@ class SendspinConnection:
         """Route an inbound binary chunk to the role that declares its message type."""
         if self._client is None or not data:
             return
-        if len(data) < BINARY_HEADER_SIZE:
-            if data[0] == BinaryMessageType.SOURCE_AUDIO_CHUNK.value:
-                self._flag_noncompliance("sent a source audio chunk shorter than its header")
-            else:
-                self._drop_unrouted_binary(data[0])
-            return
-        header = unpack_binary_header(data)
-        payload = data[BINARY_HEADER_SIZE:]
-        is_source_audio = header.message_type == BinaryMessageType.SOURCE_AUDIO_CHUNK.value
+        message_type = data[0]
+        is_source_audio = message_type == BinaryMessageType.SOURCE_AUDIO_CHUNK.value
         if is_source_audio:
+            if len(data) < BINARY_HEADER_SIZE:
+                self._flag_noncompliance("sent a source audio chunk shorter than its header")
+                return
             if not self._source_input_open:
                 self._flag_noncompliance("sent source audio without an open input stream")
                 return
@@ -2905,12 +2800,12 @@ class SendspinConnection:
                 self._flag_noncompliance("sent source audio while reporting available: false")
                 return
         for role in self._client.active_roles:
-            if role.handles_inbound_binary(header.message_type):
-                role.on_binary_chunk(header.message_type, header.timestamp_us, payload)
+            if role.handles_inbound_binary(message_type):
+                role.on_binary_message(message_type, data[1:])
                 return
         if is_source_audio:
             return  # In flight from before the source role was removed.
-        self._drop_unrouted_binary(header.message_type)
+        self._drop_unrouted_binary(message_type)
 
     def _drop_unrouted_binary(self, message_type: int) -> None:
         """Flag a server-to-client binary type, or log an unhandled one with a rate limit."""
@@ -3002,6 +2897,9 @@ class SendspinConnection:
             self._flag_superseded_message_type(message.type)
             if message.payload_missing:
                 self._flag_noncompliance(_NO_PAYLOAD_OBJECT)
+            if not self._source_input_open and self._source_starts_pending:
+                # A client-stream/end with no input stream open declines a start.
+                self._source_starts_pending -= 1
             self._source_input_open = False
             for role in self._client.active_roles:
                 role.on_client_stream_end()
@@ -3013,11 +2911,6 @@ class SendspinConnection:
             if message.payload_missing:
                 self._flag_noncompliance(_NO_PAYLOAD_OBJECT)
             await self._client.handle_leave()
-            return
-
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if isinstance(message, ManagementResultMessage):
-            self._resolve_management(message.payload)
             return
 
         if isinstance(message, ClientGoodbyeMessage):
@@ -3062,7 +2955,7 @@ class SendspinConnection:
                 payload.reason,
             )
         self._last_goodbye_reason = payload.reason
-        retry = payload.reason == GoodbyeReason.RESTART
+        retry = payload.reason in _AUTO_RECONNECT_GOODBYE_REASONS
         await self.disconnect(retry_connection=retry)
 
     async def _handle_client_state(self, payload: ClientStatePayload) -> None:
@@ -3290,6 +3183,9 @@ class SendspinConnection:
             and message.payload.source is not None
             and message.payload.source.command == "start"
         ):
+            if not self._declares_playback:
+                # An activation dropping 'playback' went out ahead of this queued start.
+                return
             self.record_source_start()
         if isinstance(message, StreamStartMessage):
             payload = message.payload
@@ -3816,6 +3712,8 @@ class SendspinConnection:
             if self.is_encrypted:
                 self._subscribe_activity_events()
             self._start_message_loops()
+            if self.is_encrypted and self._url is not None and self._client is not None:
+                self._server._run_queued_pairing(self._url, self._client.client_id, self)  # noqa: SLF001
             await self._connection_done.wait()
         except HandshakeAbortedError as exc:
             self._logger.debug("Noise handshake aborted: %s", exc)

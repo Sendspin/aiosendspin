@@ -12,8 +12,9 @@ from aiosendspin.clock import ManualClock
 from aiosendspin.models.artwork import (
     ARTWORK_MAX_MESSAGE_SIZE,
     ArtworkChannel,
-    StreamArtworkChannelConfig,
+    ArtworkStatePayload,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_cancel,
     pack_artwork_parts,
@@ -29,15 +30,15 @@ from aiosendspin.models.types import ArtworkSource, PictureFormat, Roles
 from .conftest import make_sdk_client
 
 _NOW_US = 10_000_000
-_ALBUM = StreamArtworkChannelConfig(
+_ALBUM = StreamStartArtworkChannel(
     source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=64, height=64
 )
-_ARTIST = StreamArtworkChannelConfig(
+_ARTIST = StreamStartArtworkChannel(
     source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=32, height=32
 )
 
 
-def _stream_start(*channels: StreamArtworkChannelConfig) -> StreamStartMessage:
+def _stream_start(*channels: StreamStartArtworkChannel) -> StreamStartMessage:
     return StreamStartMessage(
         payload=StreamStartPayload(artwork=StreamStartArtwork(channels=list(channels)))
     )
@@ -50,11 +51,13 @@ async def _artwork_connection(
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.ARTWORK],
-        artwork_channels=[
-            ArtworkChannel(
-                source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=64, height=64
-            )
-        ],
+        artwork_state=ArtworkStatePayload(
+            channels=[
+                ArtworkChannel(
+                    source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=64, height=64
+                )
+            ]
+        ),
         clock=ManualClock(now_us_value=_NOW_US),
     )
     delivered: list[tuple[int, bytes]] = []
@@ -287,7 +290,7 @@ async def test_reconfiguring_stream_start_drops_that_channels_pending_image() ->
     _receive(connection, *_transfer(1, b"artist", _NOW_US + 50_000))
 
     await connection._handle_stream_start(  # noqa: SLF001
-        _stream_start(_ALBUM, StreamArtworkChannelConfig(source=ArtworkSource.NONE))
+        _stream_start(_ALBUM, StreamStartArtworkChannel(source=ArtworkSource.NONE))
     )
     await asyncio.sleep(0.1)
 

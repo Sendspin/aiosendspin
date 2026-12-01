@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import itertools
 import logging
 import struct
@@ -21,19 +20,17 @@ from aiosendspin.models.types import BinaryMessageType
 from aiosendspin.models.visualizer import (
     BeatAvailability,
     BeatTiming,
-    ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
     StreamRequestFormatVisualizer,
     SupportedVisualizerType,
+    VisualizerSpectrum,
     VisualizerStatePayload,
 )
-from aiosendspin.noise.keys import Identity
 from aiosendspin.server.roles.base import AudioChunk
 from aiosendspin.server.roles.visualizer import v1 as visualizer_v1
 from aiosendspin.server.roles.visualizer.group import VisualizerGroupRole
 from aiosendspin.server.roles.visualizer.packing import FLAG_DOWNBEAT
 from aiosendspin.server.roles.visualizer.v1 import VisualizerV1Role
-from aiosendspin.server.server import SendspinServer
 from tests.server.roles.visualizer.conftest import sine_pcm_16bit
 
 
@@ -59,7 +56,6 @@ def _make_client_stub() -> MagicMock:
     client.send_binary = MagicMock()
     client._server = MagicMock()  # noqa: SLF001
     client._server.clock.now_us.return_value = 0  # noqa: SLF001
-    client._server.visualizer_pitch_enabled = True  # noqa: SLF001
     client.connection = MagicMock()
     return client
 
@@ -900,9 +896,7 @@ def test_request_format_replaces_spectrum() -> None:
     role.on_stream_start()
     original_extractor = role._extractor  # noqa: SLF001
 
-    new_spectrum = ClientHelloVisualizerSpectrum(
-        n_disp_bins=24, scale="mel", f_min=40, f_max=14_000
-    )
+    new_spectrum = VisualizerSpectrum(n_disp_bins=24, scale="mel", f_min=40, f_max=14_000)
     payload = StreamRequestFormatPayload(
         visualizer=StreamRequestFormatVisualizer(spectrum=new_spectrum)
     )
@@ -1605,7 +1599,7 @@ async def test_release_scheduler_sends_frames_as_playhead_advances() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Server-wide pitch shed toggle
+# Legacy pitch
 # ---------------------------------------------------------------------------
 
 
@@ -1629,9 +1623,8 @@ def _pitch_binary_count(client: MagicMock) -> int:
 def test_client_state_client_never_gets_pitch(
     types: list[SupportedVisualizerType], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A client/state client never gets `pitch`, even on a lenient server with pitch on."""
+    """A client/state client never gets `pitch`, even on a lenient server."""
     client = _make_client_stub()
-    client._server.visualizer_pitch_enabled = True  # noqa: SLF001
     client._server.allow_noncompliant_clients = True  # noqa: SLF001
     role = VisualizerV1Role(client)
     # Built directly rather than parsed, so a duplicated type reaches the role.
@@ -1648,51 +1641,11 @@ def test_client_state_client_never_gets_pitch(
 
 
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_legacy_client_gets_pitch() -> None:
-    """A legacy-hello client on a lenient server with pitch on still gets `pitch`."""
-    client = _make_pitch_client_stub()
-    client._server.visualizer_pitch_enabled = True  # noqa: SLF001
-    client._server.allow_noncompliant_clients = True  # noqa: SLF001
-    role = VisualizerV1Role(client)
-    role.on_connect()
-    role.on_stream_start()
-    role.on_audio_chunk(_pitch_tone_chunk())
-
-    assert "pitch" in _last_stream_start(client).payload.visualizer.types
-    assert _pitch_binary_count(client) > 0
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-async def test_pitch_deprecation_warning_logged_once(
-    reset_pitch_warning: None,  # noqa: ARG001
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Enabling pitch and legacy pitch requests log the deprecation warning once in total."""
-    server = SendspinServer(
-        asyncio.get_running_loop(),
-        Identity.generate(),
-        "Srv",
-        MagicMock(),
-        pairing_store=MagicMock(),
-    )
-    with caplog.at_level(logging.WARNING, logger=visualizer_v1.__name__):
-        server.set_visualizer_pitch_enabled(enabled=True)
-        server.set_visualizer_pitch_enabled(enabled=False)
-        server.set_visualizer_pitch_enabled(enabled=True)
-        for _ in range(2):
-            VisualizerV1Role(_make_pitch_client_stub()).on_connect()
-
-    warnings = [r for r in caplog.records if r.name == visualizer_v1.__name__]
-    assert len(warnings) == 1
-    assert "deprecated" in warnings[0].getMessage()
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
 def test_legacy_pitch_request_logs_deprecation_warning(
     reset_pitch_warning: None,  # noqa: ARG001
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A legacy pitch request logs the warning when nothing else has yet."""
+    """Legacy pitch requests log the deprecation warning once."""
     with caplog.at_level(logging.WARNING, logger=visualizer_v1.__name__):
         VisualizerV1Role(_make_pitch_client_stub()).on_connect()
         VisualizerV1Role(_make_pitch_client_stub()).on_connect()
@@ -1700,20 +1653,9 @@ def test_legacy_pitch_request_logs_deprecation_warning(
 
 
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_pitch_in_types_when_server_enabled() -> None:
-    """Pitch stays in the negotiated types while the server flag is on."""
+def test_pitch_dropped_alongside_other_types() -> None:
+    """Pitch is excluded from negotiated types when other types are requested."""
     client = _make_pitch_client_stub()
-    role = VisualizerV1Role(client)
-    _connect(role)
-    role.on_stream_start()
-    assert "pitch" in _last_stream_start(client).payload.visualizer.types
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_pitch_dropped_when_server_disabled() -> None:
-    """Pitch is excluded from negotiated types when the server flag is off."""
-    client = _make_pitch_client_stub()
-    client._server.visualizer_pitch_enabled = False  # noqa: SLF001
     role = VisualizerV1Role(client)
     _connect(role)
     role.on_stream_start()
@@ -1723,24 +1665,9 @@ def test_pitch_dropped_when_server_disabled() -> None:
 
 
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_pitch_dropped_when_clients_must_be_compliant() -> None:
-    """The pitch toggle is ignored (pitch shed) when non-compliant clients are disallowed."""
+def test_dropped_pitch_emits_no_pitch_binary() -> None:
+    """With pitch dropped, no PITCH binary is produced from an audio chunk."""
     client = _make_pitch_client_stub()
-    client._server.visualizer_pitch_enabled = True  # noqa: SLF001
-    client._server.allow_noncompliant_clients = False  # noqa: SLF001
-    role = VisualizerV1Role(client)
-    _connect(role)
-    role.on_stream_start()
-    types = _last_stream_start(client).payload.visualizer.types
-    assert "pitch" not in types
-    assert "loudness" in types
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_disabled_pitch_emits_no_pitch_binary() -> None:
-    """With pitch disabled, no PITCH binary is produced from an audio chunk."""
-    client = _make_pitch_client_stub()
-    client._server.visualizer_pitch_enabled = False  # noqa: SLF001
     role = VisualizerV1Role(client)
     _connect(role)
     role.on_stream_start()
@@ -1751,10 +1678,9 @@ def test_disabled_pitch_emits_no_pitch_binary() -> None:
 
 
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_pitch_kept_when_sole_type_even_if_disabled() -> None:
+def test_pitch_kept_when_sole_type() -> None:
     """A pitch-only client keeps pitch — types must not be emptied."""
     client = _make_legacy_client_stub(["pitch"])
-    client._server.visualizer_pitch_enabled = False  # noqa: SLF001
     role = VisualizerV1Role(client)
     _connect(role)
     role.on_stream_start()
@@ -1773,71 +1699,6 @@ def test_pitch_only_client_is_inert_when_clients_must_be_compliant() -> None:
     client.send_binary.reset_mock()
     role.on_audio_chunk(_audio_chunk(timestamp_us=1_000_000))
     client.send_binary.assert_not_called()
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_refresh_pitch_setting_reissues_stream_start_on_change() -> None:
-    """Flipping the server flag live re-emits stream/start without pitch."""
-    client = _make_pitch_client_stub()
-    role = VisualizerV1Role(client)
-    _connect(role)
-    role.on_stream_start()
-    before = _stream_start_count(client)
-    client._server.visualizer_pitch_enabled = False  # noqa: SLF001
-    role.refresh_pitch_setting()
-    assert _stream_start_count(client) == before + 1
-    assert "pitch" not in _last_stream_start(client).payload.visualizer.types
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-def test_refresh_pitch_setting_noop_when_unchanged() -> None:
-    """refresh_pitch_setting does not re-emit when the resolved types are unchanged."""
-    client = _make_pitch_client_stub()  # flag stays enabled
-    role = VisualizerV1Role(client)
-    _connect(role)
-    role.on_stream_start()
-    before = _stream_start_count(client)
-    role.refresh_pitch_setting()
-    assert _stream_start_count(client) == before
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-async def test_visualizer_pitch_disabled_by_default() -> None:
-    """Pitch is off by default; emitting reserved type 21 is opt-in and non-spec."""
-    server = SendspinServer(
-        asyncio.get_running_loop(),
-        Identity.generate(),
-        "Srv",
-        MagicMock(),
-        pairing_store=MagicMock(),
-    )
-    assert server.visualizer_pitch_enabled is False
-
-
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-async def test_server_set_pitch_enabled_fans_out_to_roles() -> None:
-    """SendspinServer.set_visualizer_pitch_enabled refreshes every active role once."""
-    server = SendspinServer(
-        asyncio.get_running_loop(),
-        Identity.generate(),
-        "Srv",
-        MagicMock(),
-        pairing_store=MagicMock(),
-    )
-    role = MagicMock()
-    role.refresh_pitch_setting = MagicMock()
-    other = MagicMock(spec=[])  # no refresh_pitch_setting attr → skipped
-    client = MagicMock()
-    client.active_roles = [role, other]
-    server._clients["c1"] = client  # noqa: SLF001
-
-    server.set_visualizer_pitch_enabled(enabled=True)
-    assert server.visualizer_pitch_enabled is True
-    role.refresh_pitch_setting.assert_called_once()
-
-    role.refresh_pitch_setting.reset_mock()
-    server.set_visualizer_pitch_enabled(enabled=True)  # idempotent
-    role.refresh_pitch_setting.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1975,29 +1836,6 @@ async def test_state_change_mid_stream_keeps_wire_cursor() -> None:
     role._cancel_release_timer()  # noqa: SLF001
 
 
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-async def test_pitch_toggle_mid_stream_keeps_wire_cursor() -> None:
-    """A pitch toggle mid-stream never sends below the highest timestamp already sent."""
-    client = _make_legacy_client_stub(["loudness", "pitch", "beat"])
-    role = VisualizerV1Role(client=client)
-    _connect(role)
-    role.on_stream_start()
-    role.append_beats([BeatTiming(1_000_000)])
-    role.on_audio_chunk(_audio_chunk(2_000_000))
-    sent_before = len(client.send_binary.call_args_list)
-    periodic_before = len(_periodic_calls(client))
-
-    # A re-pushed schedule starts behind the cursor.
-    role.append_beats([BeatTiming(1_500_000), BeatTiming(2_040_000)])
-    client._server.visualizer_pitch_enabled = False  # noqa: SLF001
-    role.refresh_pitch_setting()
-    role.on_audio_chunk(_audio_chunk(2_025_000))
-
-    _assert_no_regression(client, sent_before, periodic_before)
-    assert 2_040_000 in [c.kwargs["timestamp_us"] for c in _beat_calls(client)]
-    role._cancel_release_timer()  # noqa: SLF001
-
-
 def test_repeated_stream_start_keeps_wire_cursor() -> None:
     """A repeated on_stream_start within an announced stream never lowers the cursor."""
     client = _make_beat_client_stub()
@@ -2077,3 +1915,46 @@ def test_request_format_partial_preserves_unchanged_fields() -> None:
     assert list(role._stream_config.types) == original_types  # noqa: SLF001
     assert role.get_buffer_tracker().capacity_bytes == original_buffer
     assert role._stream_config.spectrum == original_spectrum  # noqa: SLF001
+
+
+def test_stream_clear_from_sends_no_frame_before_the_cut_again() -> None:
+    """After a timestamped clear, re-delivered audio only emits frames from the cut on."""
+    client = _make_client_stub()
+    role = VisualizerV1Role(client=client)
+    _connect(role)
+    role.on_stream_start()
+    for index in range(4):
+        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000))
+    client.send_binary.reset_mock()
+
+    role.on_stream_clear_from(1_060_000, 1_050_000)
+    for index in range(2, 4):
+        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000))
+
+    clear = client.send_role_message.call_args.args[1]
+    assert isinstance(clear, StreamClearMessage)
+    assert clear.payload.from_timestamp == 1_060_000
+    frame_ts = [call.kwargs["timestamp_us"] for call in client.send_binary.call_args_list]
+    assert frame_ts
+    assert min(frame_ts) >= 1_060_000
+
+
+def test_stream_clear_from_drops_pending_beats_from_the_cut_on() -> None:
+    """A timestamped clear keeps the pending beats before the cut and drops the rest."""
+    client = _make_beat_client_stub()
+    role = VisualizerV1Role(client=client)
+    _connect(role)
+    role.on_stream_start()
+    role.append_beats([BeatTiming(1_500_000), BeatTiming(2_500_000), BeatTiming(3_500_000)])
+
+    role.on_stream_clear_from(2_500_000, 2_475_000)
+    client._server.clock.now_us.return_value = 4_000_000  # noqa: SLF001
+    role.on_audio_chunk(_audio_chunk(4_000_000))
+
+    assert [call.kwargs["timestamp_us"] for call in _beat_calls(client)] == [1_500_000]
+    clear = next(
+        call.args[1]
+        for call in client.send_role_message.call_args_list
+        if isinstance(call.args[1], StreamClearMessage)
+    )
+    assert clear.payload.from_timestamp <= 1_500_000

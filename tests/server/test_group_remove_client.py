@@ -35,7 +35,7 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
-    visualizer_pitch_enabled: bool = True
+    player_max_buffer_duration_ms: int = 30_000
     allow_noncompliant_clients: bool = True
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
@@ -134,14 +134,14 @@ async def test_group_stops_when_last_player_leaves_visualizer_behind() -> None:
     group = player.group
     await group.add_client(visualizer)
     group._set_playback_state(PlaybackStateType.PLAYING)  # noqa: SLF001
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
 
     await group.remove_client(player)
 
     # The visualizer remnant has no audio source, so the group must go idle
     # rather than linger as a phantom-led, still-playing group.
     assert visualizer.group is group
-    assert group.state == PlaybackStateType.STOPPED
+    assert group.playback_state == PlaybackStateType.STOPPED
 
 
 @pytest.mark.asyncio
@@ -187,7 +187,7 @@ async def test_moving_stopped_solo_player_sends_no_stream_end() -> None:
     target = _make_client(server, "target", supported_roles=[Roles.PLAYER.value])
 
     # mover's solo group was never streamed, so there is no stale binary to drop.
-    assert mover.group.state == PlaybackStateType.STOPPED
+    assert mover.group.playback_state == PlaybackStateType.STOPPED
     connection = mover.connection
     assert connection is not None
     connection.role_messages.clear()
@@ -250,7 +250,7 @@ async def test_removing_player_from_stopped_group_sends_no_stream_end() -> None:
     owner = _make_client(server, "owner", supported_roles=[Roles.PLAYER.value])
     member = _make_client(server, "member", supported_roles=[Roles.PLAYER.value])
     await owner.group.add_client(member)
-    assert owner.group.state == PlaybackStateType.STOPPED
+    assert owner.group.playback_state == PlaybackStateType.STOPPED
     connection = member.connection
     assert connection is not None
     connection.role_messages.clear()

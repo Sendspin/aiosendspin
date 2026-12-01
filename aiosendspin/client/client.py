@@ -6,22 +6,21 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import fields, replace
 
 from aiohttp import ClientSession, web
 
 from aiosendspin.audio.codecs import opus_available
 from aiosendspin.clock import Clock, RawMonotonicClock
-from aiosendspin.models.artwork import ArtworkChannel, ClientStateArtwork
+from aiosendspin.models.artwork import ArtworkStatePayload
 from aiosendspin.models.core import (
     DeviceInfo,
-    GroupUpdateServerPayload,
+    GroupUpdatePayload,
     ServerCommandPayload,
     ServerStatePayload,
     StreamStartMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
-from aiosendspin.models.source import ClientHelloSourceSupport
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
@@ -41,7 +40,7 @@ from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.session import NoiseCipherSuite
 from aiosendspin.noise.trust_store import ClientPairingStore, ResolvedPsk
-from aiosendspin.util import create_task
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task
 
 from .connection import DECODABLE_CODECS, UNSYNCED_PLAY_LEAD_US, SendspinConnection
 from .models import (
@@ -83,7 +82,7 @@ MetadataCallback = Callable[[ServerStatePayload | None], None]
 ScheduledMetadataCallback = Callable[[ServerStatePayload], None]
 
 # Callback invoked when group state updates are received.
-GroupUpdateCallback = Callable[[GroupUpdateServerPayload], None]
+GroupUpdateCallback = Callable[[GroupUpdatePayload], None]
 
 # Callback invoked when controller state updates are received, or with None when
 # a server/activate removed the controller role and its state was discarded.
@@ -163,14 +162,12 @@ class SendspinClient:
     """List of roles this client supports."""
     _player_support: ClientHelloPlayerSupport | None
     """Player capabilities (only set if PLAYER role is supported)."""
-    _artwork_state: ClientStateArtwork | None
+    _artwork_state: ArtworkStatePayload | None
     """Artwork channels reported via client/state (only set if ARTWORK role is supported)."""
     _visualizer_support: ClientHelloVisualizerSupport | None
     """Visualizer capabilities (only set if VISUALIZER role is supported)."""
     _visualizer_state: VisualizerStatePayload | None
     """Visualizer stream configuration reported via client/state."""
-    _source_support: ClientHelloSourceSupport | None
-    """Source capabilities."""
     _session: ClientSession | None
     """Optional aiohttp ClientSession for WebSocket connection."""
 
@@ -266,10 +263,9 @@ class SendspinClient:
         pairing_store: ClientPairingStore,
         device_info: DeviceInfo | None = None,
         player_support: ClientHelloPlayerSupport | None = None,
-        artwork_channels: Sequence[ArtworkChannel] | None = None,
+        artwork_state: ArtworkStatePayload | None = None,
         visualizer_support: ClientHelloVisualizerSupport | None = None,
         visualizer_state: VisualizerStatePayload | None = None,
-        source_support: ClientHelloSourceSupport | None = None,
         session: ClientSession | None = None,
         output_delay_ms: float = 0.0,
         required_lead_time_ms: float = 250.0,
@@ -286,6 +282,18 @@ class SendspinClient:
         self._client_id = identity.peer_id
         self._client_name = client_name
         self._device_info = device_info
+        hello_strings = {"name": client_name}
+        if device_info is not None:
+            hello_strings |= {
+                f"device_info.{f.name}": getattr(device_info, f.name) for f in fields(device_info)
+            }
+        for field, value in hello_strings.items():
+            if value is not None and len(value.encode()) > FRIENDLY_NAME_MAX_BYTES:
+                logger.warning(
+                    "Client %s is over %d bytes in UTF-8, servers get it truncated",
+                    field,
+                    FRIENDLY_NAME_MAX_BYTES,
+                )
         self._roles = list(roles)
         self._pairing_store = pairing_store
         self._pairing_support = pairing_support
@@ -303,9 +311,9 @@ class SendspinClient:
 
         # Validate and store artwork channels
         if Roles.ARTWORK in self._roles:
-            if artwork_channels is None:
-                raise ValueError("artwork_channels is required when ARTWORK role is specified")
-            self._artwork_state = ClientStateArtwork(channels=list(artwork_channels))
+            if artwork_state is None:
+                raise ValueError("artwork_state is required when ARTWORK role is specified")
+            self._artwork_state = ArtworkStatePayload(channels=list(artwork_state.channels))
         else:
             self._artwork_state = None
 
@@ -326,12 +334,6 @@ class SendspinClient:
             self._visualizer_support = None
             self._visualizer_state = None
 
-        if Roles.SOURCE in self._roles:
-            if source_support is None:
-                raise ValueError("source_support is required when SOURCE role is specified")
-            self._source_support = source_support
-        else:
-            self._source_support = None
         self._session = session
         self._owns_session = session is None
         self._loop = asyncio.get_running_loop()
@@ -406,7 +408,7 @@ class SendspinClient:
         return self._player_support
 
     @property
-    def artwork_state(self) -> ClientStateArtwork | None:
+    def artwork_state(self) -> ArtworkStatePayload | None:
         """Artwork channels reported via client/state (only set if ARTWORK role is supported)."""
         return self._artwork_state
 
@@ -419,11 +421,6 @@ class SendspinClient:
     def visualizer_state(self) -> VisualizerStatePayload | None:
         """Visualizer stream configuration reported via client/state."""
         return self._visualizer_state
-
-    @property
-    def source_support(self) -> ClientHelloSourceSupport | None:
-        """Source capabilities."""
-        return self._source_support
 
     def create_source_capture(self, audio_format: SupportedAudioFormat) -> SourceCapture:
         """
@@ -452,11 +449,6 @@ class SendspinClient:
             )
             audio_format = replace(audio_format, codec=fallback)
         return SourceCapture(self, self._admitted_connection, audio_format)
-
-    @property
-    def admission_lock(self) -> asyncio.Lock:
-        """Lock serializing connection admission and pairing-config writes."""
-        return self._admission_lock
 
     @property
     def pairing_store(self) -> ClientPairingStore:
@@ -528,12 +520,12 @@ class SendspinClient:
         deadline = self._pairing_window_deadline
         return deadline is not None and self._loop.time() < deadline
 
-    def pairing_window_admits(self, connection: SendspinConnection) -> bool:
+    def _pairing_window_admits(self, connection: SendspinConnection) -> bool:
         """Whether an open pairing window admits an attempt on ``connection``."""
         owner = self._pairing_window_connection
         return self.pairing_window_open and (owner is None or owner is connection)
 
-    async def await_pairing_window(self, connection: SendspinConnection) -> None:
+    async def _await_pairing_window(self, connection: SendspinConnection) -> None:
         """Wait until a pairing window admits an attempt on ``connection``, binding it there.
 
         Prompts for a gesture meanwhile.
@@ -556,12 +548,12 @@ class SendspinClient:
 
     def _claim_pairing_window(self, connection: SendspinConnection) -> bool:
         """Bind an admitting pairing window to ``connection``, reporting whether one admits it."""
-        if not self.pairing_window_admits(connection):
+        if not self._pairing_window_admits(connection):
             return False
         self._pairing_window_connection = connection
         return True
 
-    def record_pairing_window_attempt(
+    def _record_pairing_window_attempt(
         self,
         connection: SendspinConnection,
         *,
@@ -726,7 +718,7 @@ class SendspinClient:
             return
         self._output_delay_us = delay_us
         logger.info("Set output delay to %.1f ms", self.output_delay_ms)
-        self.notify_output_delay_callback(delay_us / 1_000.0)
+        self._notify_output_delay_callback(delay_us / 1_000.0)
 
     @property
     def required_lead_time_ms(self) -> float:
@@ -751,11 +743,11 @@ class SendspinClient:
         return self._min_buffer_us / 1_000.0
 
     def set_min_buffer_ms(self, buffer_ms: float) -> None:
-        """Update the minimum ongoing buffer duration reported via client/state.
+        """Update the minimum ongoing buffer reported via client/state, clamped to 0-5000 ms.
 
         If changing frequently, the caller must debounce to only report sustained shifts.
         """
-        buffer_ms = max(0.0, min(30000.0, buffer_ms))
+        buffer_ms = max(0.0, min(5000.0, buffer_ms))
         buffer_us = round(buffer_ms * 1_000.0)
         if buffer_us == self._min_buffer_us:
             return
@@ -784,17 +776,17 @@ class SendspinClient:
         if connection is not None and connection.connected:
             await connection.send_full_player_state()
 
-    async def set_artwork_channels(self, channels: Sequence[ArtworkChannel]) -> None:
+    async def set_artwork_state(self, state: ArtworkStatePayload) -> None:
         """Set the artwork channel configuration and report it to the server.
 
-        Array index is the channel number; a channel past the end is not streamed.
+        The index in `state.channels` is the channel number, and a channel past the end is
+        not streamed.
 
-        Raises ValueError when the ARTWORK role is not specified or `channels` does not
-        have 1-4 entries.
+        Raises ValueError when the ARTWORK role is not specified.
         """
         if Roles.ARTWORK not in self._roles:
             raise ValueError("ARTWORK role is not specified")
-        self._artwork_state = ClientStateArtwork(channels=list(channels))
+        self._artwork_state = ArtworkStatePayload(channels=list(state.channels))
         connection = self._admitted_connection
         if connection is not None and connection.connected:
             await connection.send_artwork_state()
@@ -915,20 +907,20 @@ class SendspinClient:
         admitted = self._admitted_connection
         if admitted is not None:
             await admitted.send_goodbye(reason)
-            await admitted.disconnect()  # on_connection_closed fires the disconnect callback
+            await admitted.disconnect()  # _on_connection_closed fires the disconnect callback
         else:
-            self.notify_disconnect_callback()
+            self._notify_disconnect_callback()
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
 
     # --- Connection admission ---
 
-    def has_connection_slot(self, connection: SendspinConnection) -> bool:
+    def _has_connection_slot(self, connection: SendspinConnection) -> bool:
         """Whether ``connection`` holds one of the capped open-connection slots."""
         return connection in self._open_connections
 
-    def protected_psk_ids(self) -> set[str]:
+    def _protected_psk_ids(self) -> set[str]:
         """Return the ``psk_id``s of the pairing records backing open connections.
 
         Connections still being brought up count, including those over the limit.
@@ -1007,7 +999,7 @@ class SendspinClient:
             await previous.disconnect()
         return True
 
-    async def note_playback_activity(self, connection: SendspinConnection) -> None:
+    async def _note_playback_activity(self, connection: SendspinConnection) -> None:
         """Record the admitted server as last-playback when it carries the playback activity."""
         if connection is self._admitted_connection:
             await self._record_last_playback(connection)
@@ -1048,20 +1040,20 @@ class SendspinClient:
             else:
                 await connection.send_goodbye(reason)
 
-    def on_connection_closed(self, connection: SendspinConnection) -> None:
+    def _on_connection_closed(self, connection: SendspinConnection) -> None:
         """Report a disconnect only when the admitted connection (not a provisional one) closes."""
         self._provisional_connections.discard(connection)
         self._open_connections.discard(connection)
         # A record a re-pairing replaced is kept only while a connection still used it.
         create_task(
-            self._pairing_store.remove_superseded_records(protected=self.protected_psk_ids()),
+            self._pairing_store.remove_superseded_records(protected=self._protected_psk_ids()),
             loop=self._loop,
         )
         if self._pairing_window_connection is connection:
             self.close_pairing_window()
         if self._admitted_connection is connection:
             self._admitted_connection = None
-            self.notify_disconnect_callback()
+            self._notify_disconnect_callback()
 
     # --- Outbound protocol ---
 
@@ -1455,7 +1447,7 @@ class SendspinClient:
 
     # --- Listener dispatch ---
 
-    def notify_metadata_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_metadata_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch current metadata, or None on discard, to the listeners."""
         for callback in list(self._metadata_callbacks):
             try:
@@ -1463,7 +1455,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in metadata callback %s", callback)
 
-    def notify_scheduled_metadata(self, payload: ServerStatePayload) -> None:
+    def _notify_scheduled_metadata(self, payload: ServerStatePayload) -> None:
         """Dispatch a server/state with scheduled metadata to the registered listeners."""
         for callback in list(self._scheduled_metadata_callbacks):
             try:
@@ -1471,7 +1463,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in scheduled metadata callback %s", callback)
 
-    def notify_group_callback(self, payload: GroupUpdateServerPayload) -> None:
+    def _notify_group_callback(self, payload: GroupUpdatePayload) -> None:
         """Dispatch a group/update to the registered listeners."""
         for callback in list(self._group_callbacks):
             try:
@@ -1479,7 +1471,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in group callback %s", callback)
 
-    def notify_controller_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_controller_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch a server/state, or None on discard, to the controller listeners."""
         for callback in list(self._controller_callbacks):
             try:
@@ -1487,7 +1479,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in controller callback %s", callback)
 
-    def notify_color_callback(self, payload: ServerStatePayload | None) -> None:
+    def _notify_color_callback(self, payload: ServerStatePayload | None) -> None:
         """Dispatch current color, or None on discard, to the listeners."""
         for callback in list(self._color_callbacks):
             try:
@@ -1495,7 +1487,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in color callback %s", callback)
 
-    def notify_scheduled_color(self, payload: ServerStatePayload) -> None:
+    def _notify_scheduled_color(self, payload: ServerStatePayload) -> None:
         """Dispatch a server/state with scheduled color to the registered listeners."""
         for callback in list(self._scheduled_color_callbacks):
             try:
@@ -1503,7 +1495,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in scheduled color callback %s", callback)
 
-    def notify_stream_start(self, message: StreamStartMessage) -> None:
+    def _notify_stream_start(self, message: StreamStartMessage) -> None:
         """Dispatch a stream/start to the registered listeners."""
         for callback in list(self._stream_start_callbacks):
             try:
@@ -1511,7 +1503,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream start callback %s", callback)
 
-    def notify_stream_end(self, roles: list[str] | None) -> None:
+    def _notify_stream_end(self, roles: list[str] | None) -> None:
         """Dispatch a stream/end to the registered listeners."""
         for callback in list(self._stream_end_callbacks):
             try:
@@ -1519,7 +1511,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream end callback %s", callback)
 
-    def notify_stream_clear(self, roles: list[str] | None) -> None:
+    def _notify_stream_clear(self, roles: list[str] | None) -> None:
         """Dispatch a stream/clear to the registered listeners."""
         for callback in list(self._stream_clear_callbacks):
             try:
@@ -1527,7 +1519,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream clear callback %s", callback)
 
-    def notify_disconnect_callback(self) -> None:
+    def _notify_disconnect_callback(self) -> None:
         """Dispatch a disconnect to the registered listeners."""
         for callback in list(self._disconnect_callbacks):
             try:
@@ -1535,7 +1527,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in disconnect callback %s", callback)
 
-    def notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
+    def _notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
         """Dispatch a non-closing pairing abort to the registered listeners."""
         for callback in list(self._pairing_abort_callbacks):
             try:
@@ -1543,7 +1535,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in pairing abort callback %s", callback)
 
-    def notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
+    def _notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
         """Dispatch a server/command to the registered listeners."""
         for callback in list(self._server_command_callbacks):
             try:
@@ -1551,7 +1543,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in server command callback %s", callback)
 
-    def notify_output_delay_callback(self, delay_ms: float) -> None:
+    def _notify_output_delay_callback(self, delay_ms: float) -> None:
         """Dispatch an output delay change to the registered listeners."""
         for callback in list(self._output_delay_callbacks):
             try:
@@ -1559,7 +1551,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in output delay callback %s", callback)
 
-    def notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
+    def _notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
         """Dispatch visualizer frames to the registered listeners."""
         for callback in list(self._visualizer_callbacks):
             try:
@@ -1567,7 +1559,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in visualizer callback %s", callback)
 
-    def notify_audio_chunk(
+    def _notify_audio_chunk(
         self, timestamp_us: int, payload: bytes, audio_format: AudioFormat, send_ahead: int
     ) -> None:
         """Dispatch an audio chunk to the registered listeners."""
@@ -1577,7 +1569,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in audio chunk callback %s", callback)
 
-    def notify_artwork(self, channel: int, payload: bytes) -> None:
+    def _notify_artwork(self, channel: int, payload: bytes) -> None:
         """Dispatch an artwork chunk to the registered listeners."""
         for callback in list(self._artwork_callbacks):
             try:
@@ -1585,7 +1577,7 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in artwork callback %s", callback)
 
-    def notify_application_binary(self, message_id: int, payload: bytes) -> None:
+    def _notify_application_binary(self, message_id: int, payload: bytes) -> None:
         """Dispatch an application-specific binary message to the registered listeners."""
         for callback in list(self._application_binary_callbacks):
             try:

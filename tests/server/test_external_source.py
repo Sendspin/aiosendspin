@@ -18,7 +18,7 @@ from aiosendspin.models.controller import ControllerCommandPayload
 from aiosendspin.models.core import (
     ClientCommandPayload,
     ClientHelloPayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
     StreamEndMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
@@ -31,6 +31,11 @@ from aiosendspin.models.types import (
 )
 from aiosendspin.server.client import SendspinClient
 from aiosendspin.server.clock import LoopClock
+from aiosendspin.server.events import (
+    ClientAvailabilityChangedEvent,
+    ClientEvent,
+    ClientLeftGroupEvent,
+)
 from aiosendspin.server.group import SendspinGroup
 from aiosendspin.server.roles.controller.v1 import ControllerV1Role
 
@@ -41,6 +46,7 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
@@ -68,6 +74,7 @@ class _DummyServer:
 
 class _DummyConnection:
     receives_group_updates = True
+    _declares_playback = True
 
     def __init__(self) -> None:
         self.sent_messages: list[object] = []
@@ -180,13 +187,13 @@ async def test_external_source_in_solo_group_stops_playback() -> None:
     player, _ = _make_client(server, "player-solo", supported_roles=[Roles.PLAYER.value])
     group = player.group
     group.start_stream()
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
 
     await player.handle_availability_change(available=False)
 
     # Same solo group, now stopped.
     assert player.group is group
-    assert group.state == PlaybackStateType.STOPPED
+    assert group.playback_state == PlaybackStateType.STOPPED
     # No previous group recorded; we were already solo.
     assert player._previous_group_id is None  # noqa: SLF001
 
@@ -258,12 +265,12 @@ async def test_leave_moves_client_out_of_multi_group(monkeypatch: pytest.MonkeyP
 
     assert player_a.group is not shared_group
     assert player_a.group.clients == [player_a]
-    assert player_a.group.state == PlaybackStateType.STOPPED
+    assert player_a.group.playback_state == PlaybackStateType.STOPPED
     assert player_a._previous_group_id == shared_group.group_id  # noqa: SLF001
     assert player_a._leave_solo_group_id == player_a.group.group_id  # noqa: SLF001
     assert player_a.available is True
     assert hook_calls == []
-    assert any(isinstance(msg, GroupUpdateServerMessage) for msg in conn_a.sent_messages)
+    assert any(isinstance(msg, GroupUpdateMessage) for msg in conn_a.sent_messages)
     assert any(isinstance(msg, StreamEndMessage) for msg in conn_a.sent_messages)
 
 
@@ -285,7 +292,7 @@ async def test_leave_in_solo_group_stops_playback(monkeypatch: pytest.MonkeyPatc
     await player.handle_leave()
 
     assert player.group is group
-    assert group.state == PlaybackStateType.STOPPED
+    assert group.playback_state == PlaybackStateType.STOPPED
     assert player._previous_group_id is None  # noqa: SLF001
     assert player.available is True
     assert hook_calls == []
@@ -335,6 +342,67 @@ async def test_switch_after_leave_rejoins_previous_group() -> None:
     assert client.group is shared_group
     assert client._previous_group_id is None  # noqa: SLF001
     assert client._leave_solo_group_id is None  # noqa: SLF001
+
+
+def _record_events(client: SendspinClient) -> list[ClientEvent]:
+    events: list[ClientEvent] = []
+    client.add_event_listener(lambda _client, event: events.append(event))
+    return events
+
+
+@pytest.mark.asyncio
+async def test_availability_event_fires_only_on_change() -> None:
+    """Each change of the reported availability emits one event with the new value."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    client, _ = _make_client(server, "player-a", supported_roles=[Roles.PLAYER.value])
+    events = _record_events(client)
+
+    await client.handle_availability_change(available=False)
+    await client.handle_availability_change(available=False)
+    await client.handle_availability_change(available=True)
+
+    assert [e for e in events if isinstance(e, ClientAvailabilityChangedEvent)] == [
+        ClientAvailabilityChangedEvent(available=False),
+        ClientAvailabilityChangedEvent(available=True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_leave_reports_the_previous_group() -> None:
+    """Leaving a shared group emits the left group once and exposes it while still solo."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    client, _ = _make_client(server, "player-a", supported_roles=[Roles.PLAYER.value])
+    other, _ = _make_client(server, "player-b", supported_roles=[Roles.PLAYER.value])
+    shared_group = client.group
+    await shared_group.add_client(other)
+    assert client.previous_group_id is None
+    events = _record_events(client)
+
+    await client.handle_leave()
+    await client.handle_leave()
+
+    assert [e for e in events if isinstance(e, ClientLeftGroupEvent)] == [
+        ClientLeftGroupEvent(previous_group_id=shared_group.group_id)
+    ]
+    assert client.previous_group_id == shared_group.group_id
+
+
+@pytest.mark.asyncio
+async def test_previous_group_clears_when_the_app_moves_the_client() -> None:
+    """Adding the client to another group drops the group it left on its own."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    client, _ = _make_client(server, "player-a", supported_roles=[Roles.PLAYER.value])
+    other, _ = _make_client(server, "player-b", supported_roles=[Roles.PLAYER.value])
+    third, _ = _make_client(server, "player-c", supported_roles=[Roles.PLAYER.value])
+    await client.group.add_client(other)
+    await client.handle_availability_change(available=False)
+
+    await third.group.add_client(client)
+
+    assert client.previous_group_id is None
 
 
 @pytest.mark.asyncio

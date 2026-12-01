@@ -21,7 +21,7 @@ from aiosendspin.models.core import (
     StreamStartMessage,
     StreamStartPayload,
 )
-from aiosendspin.models.metadata import SessionUpdateMetadata
+from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.models.types import ClientMessage, ServerMessage
 
 PAYLOADS = pytest.mark.parametrize(
@@ -115,7 +115,7 @@ def test_server_state_merge_keeps_application_objects_per_key() -> None:
     """A merged server/state replaces present application objects and keeps the rest."""
     existing = ServerStateMessage(
         payload=ServerStatePayload(
-            metadata=SessionUpdateMetadata(timestamp=100, title="Song"),
+            metadata=MetadataStatePayload(timestamp=100, title="Song"),
             application_objects={"_a": {"v": 1}, "_b": {"v": 1}},
         )
     )
@@ -126,7 +126,7 @@ def test_server_state_merge_keeps_application_objects_per_key() -> None:
     merged = existing.merge(incoming)
 
     assert isinstance(merged, ServerStateMessage)
-    assert merged.payload.metadata == SessionUpdateMetadata(timestamp=100, title="Song")
+    assert merged.payload.metadata == MetadataStatePayload(timestamp=100, title="Song")
     assert merged.payload.application_objects == {"_a": {"v": 1}, "_b": {"v": 2}, "_c": {"v": 3}}
     assert existing.payload.application_objects == {"_a": {"v": 1}, "_b": {"v": 1}}
 
@@ -187,14 +187,10 @@ def test_hello_application_objects_cannot_be_set_from_the_wire() -> None:
 
 
 def test_hello_application_objects_leave_built_in_keys_alone() -> None:
-    """Legacy keys and the draft visualizer alias still parse beside application objects."""
+    """Legacy keys and the versioned visualizer key still parse beside application objects."""
     wire = HELLO_BASE | {
-        "supported_roles": ["visualizer@_draft_r1", "_ma_local_pairing@v1"],
-        "visualizer@_draft_r1_support": {
-            "types": ["loudness"],
-            "buffer_capacity": 1024,
-            "batch_max": 1,
-        },
+        "supported_roles": ["visualizer@v1", "_ma_local_pairing@v1"],
+        "visualizer@v1_support": {"buffer_capacity": 1024},
         "player_support": {
             "supported_formats": [
                 {"codec": "pcm", "sample_rate": 48000, "bit_depth": 16, "channels": 2}
@@ -206,6 +202,6 @@ def test_hello_application_objects_leave_built_in_keys_alone() -> None:
 
     payload = ClientHelloPayload.from_dict(wire)
 
-    assert payload.visualizer_draft_r1_support is not None
+    assert payload.visualizer_support is not None
     assert payload.legacy_support_keys_used == ["player_support"]
     assert payload.application_objects == {"_ma_local_pairing@v1_support": {"port": 1234}}

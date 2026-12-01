@@ -9,9 +9,9 @@ from aiosendspin.models.artwork import (
     ARTWORK_MAX_PART_DATA_SIZE,
     ArtworkAnnounce,
     ArtworkChannel,
-    ClientStateArtwork,
-    StreamArtworkChannelConfig,
+    ArtworkStatePayload,
     StreamStartArtwork,
+    StreamStartArtworkChannel,
     pack_artwork_announce,
     pack_artwork_cancel,
     pack_artwork_parts,
@@ -52,7 +52,7 @@ def test_client_state_artwork_channel_requires_fields_unless_none(missing: str) 
 def test_client_state_artwork_rejects_channel_count(count: int) -> None:
     """An artwork object must declare 1-4 channels."""
     with pytest.raises(ValueError, match="1-4"):
-        ClientStateArtwork.from_dict({"channels": [{"source": "none"}] * count})
+        ArtworkStatePayload.from_dict({"channels": [{"source": "none"}] * count})
 
 
 def test_client_state_rejects_invalid_artwork_object() -> None:
@@ -82,8 +82,8 @@ def test_stream_start_artwork_none_channel_serializes_bare() -> None:
     """A none channel in stream/start carries only its source."""
     artwork = StreamStartArtwork(
         channels=[
-            StreamArtworkChannelConfig(source=ArtworkSource.NONE),
-            StreamArtworkChannelConfig(
+            StreamStartArtworkChannel(source=ArtworkSource.NONE),
+            StreamStartArtworkChannel(
                 source=ArtworkSource.ALBUM, format=PictureFormat.JPEG, width=300, height=200
             ),
         ]

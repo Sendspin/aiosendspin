@@ -14,8 +14,8 @@ from typing import Annotated, Any, ClassVar, Literal
 from mashumaro.types import Alias
 
 from .artwork import (
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     StreamRequestFormatArtwork,
     StreamStartArtwork,
 )
@@ -27,9 +27,9 @@ from .base import (
     is_unknown_enum_value,
     split_enum_values,
 )
-from .color import SessionUpdateColor
+from .color import ColorStatePayload
 from .controller import ControllerCommandPayload, ControllerStatePayload
-from .metadata import SessionUpdateMetadata
+from .metadata import MetadataStatePayload
 from .player import (
     ClientHelloPlayerSupport,
     PlayerCommandPayload,
@@ -40,7 +40,7 @@ from .player import (
 from .source import (
     ClientHelloSourceSupport,
     ServerHelloSourceSupport,
-    SourceCommandServerPayload,
+    SourceCommandPayload,
     SourceStatePayload,
 )
 from .types import (
@@ -49,7 +49,6 @@ from .types import (
     SECRET_LOCATIONS,
     Activity,
     ClientMessage,
-    ConnectionReason,
     GoodbyeReason,
     MediaCommand,
     PairingCodeFormat,
@@ -66,12 +65,6 @@ from .visualizer import (
     StreamRequestFormatVisualizer,
     StreamStartVisualizer,
     VisualizerStatePayload,
-)
-from .visualizer_draft_r1 import (
-    ClientHelloVisualizerSupport as ClientHelloVisualizerSupportDraftR1,
-)
-from .visualizer_draft_r1 import (
-    StreamStartVisualizer as StreamStartVisualizerDraftR1,
 )
 
 
@@ -358,11 +351,6 @@ class ClientHelloPayload(SendspinModel):
         ClientHelloVisualizerSupport | None, Alias("visualizer@v1_support")
     ] = None
     """Visualizer support configuration - only if visualizer@v1 role is in supported_roles."""
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    visualizer_draft_r1_support: Annotated[
-        ClientHelloVisualizerSupportDraftR1 | None, Alias("visualizer@_draft_r1_support")
-    ] = None
-    """Visualizer support for clients on the legacy `visualizer@_draft_r1` wire."""
     supported_pair_methods: SupportedPairMethods | None = None
     """Pairing methods this client offers."""
     unpaired_access: UnpairedAccess = field(default_factory=UnpairedAccess)
@@ -374,8 +362,9 @@ class ClientHelloPayload(SendspinModel):
     """Roles whose support object was provided without listing the role in
     ``supported_roles`` (dropped during parse), recorded for the server to flag.
     Not part of the wire schema (omitted when None)."""
+    # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
     source_support: Annotated[ClientHelloSourceSupport | None, Alias("source@v1_support")] = None
-    """Source support configuration."""
+    """Removed source support object, still parsed from older clients."""
     missing_support_roles: list[str] | None = None
     """Listed role versions whose required support object is missing, recorded for the
     server to flag and never activate. Not part of the wire schema (omitted when None)."""
@@ -406,8 +395,6 @@ class ClientHelloPayload(SendspinModel):
         "player_support": "player@v1_support",
         "artwork_support": "artwork@v1_support",
         "visualizer_support": "visualizer@v1_support",
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        "visualizer_draft_r1_support": "visualizer@_draft_r1_support",
     }
 
     @classmethod
@@ -485,19 +472,8 @@ class ClientHelloPayload(SendspinModel):
                 unlisted.append(Roles.VISUALIZER.value)
             self.visualizer_support = None
 
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        visualizer_draft_supported = "visualizer@_draft_r1" in self.supported_roles
-        if visualizer_draft_supported and self.visualizer_draft_r1_support is None:
-            missing.append("visualizer@_draft_r1")
-        if not visualizer_draft_supported:
-            if self.visualizer_draft_r1_support is not None:
-                unlisted.append("visualizer@_draft_r1")
-            self.visualizer_draft_r1_support = None
-
-        source_role_supported = Roles.SOURCE.value in self.supported_roles
-        if source_role_supported and self.source_support is None:
-            missing.append(Roles.SOURCE.value)
-        if not source_role_supported:
+        # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
+        if Roles.SOURCE.value not in self.supported_roles:
             if self.source_support is not None:
                 unlisted.append(Roles.SOURCE.value)
             self.source_support = None
@@ -576,7 +552,7 @@ class ClientStatePayload(SendspinModel):
     to flag. Not part of the wire schema (omitted when None)."""
     source: SourceStatePayload | None = None
     """Source state."""
-    artwork: ClientStateArtwork | None = None
+    artwork: ArtworkStatePayload | None = None
     """Artwork channel configuration - only if client has artwork role."""
     visualizer: VisualizerStatePayload | None = None
     """Visualizer stream configuration - only if client has visualizer role."""
@@ -774,12 +750,13 @@ class LegacyServerHelloPayload(SendspinModel):
     """Friendly name of the server."""
     version: int
     """Version of the core message format (independent of role versions)."""
-    connection_reason: ConnectionReason
+    # DEPRECATED(spec-pr-84): remove in aiosendspin <version>
+    connection_reason: Literal["discovery", "playback"]
     """Reason for this connection (relevant for multi-server environments)."""
     active_roles: list[str]
     """Versioned role IDs active for this client (e.g., 'player@v1')."""
     selected_pair_method: PairMethod | None = None
-    """Pairing method the server picked; present when connection_reason is 'pairing'."""
+    """Pairing method the server picked."""
 
     class Config(SendspinConfig):
         """Config for parsing json messages."""
@@ -843,19 +820,19 @@ class ServerActivatePayload(SendspinModel):
     server/activate messages that omit it."""
     pairing: ActivatePairing | None = None
     """Parameters of the admitted pairing attempt. Required when 'pairing' is in activities."""
-    ignored_activities: list[str] | None = None
+    unrecognized_activities: list[str] | None = None
     """Activities this implementation does not recognize, dropped during parse and
     recorded for the client to reject. Not part of the wire schema (omitted when None)."""
 
     @classmethod
     def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
         """Drop activities this implementation does not recognize, recording them."""
-        activities, ignored = split_enum_values(d.get("activities"), Activity)
+        activities, unrecognized = split_enum_values(d.get("activities"), Activity)
         normalized = dict(d)
         if "activities" in d:
             normalized["activities"] = activities
         # Always overwrite so a server cannot spoof the record via the wire.
-        normalized["ignored_activities"] = ignored or None
+        normalized["unrecognized_activities"] = unrecognized or None
         return super().__pre_deserialize__(normalized)
 
     class Config(SendspinConfig):
@@ -895,6 +872,20 @@ class LegacyServerActivateMessage(ServerMessage):
         return {"type": "server/activate", "payload": d["payload"]}
 
 
+# Server -> Client: server/unpair
+@dataclass
+class ServerUnpairPayload(SendspinModel):
+    """Empty ``server/unpair`` payload."""
+
+
+@dataclass
+class ServerUnpairMessage(ServerMessage):
+    """Tells the client to drop this server's pairing record and close (no payload fields)."""
+
+    payload: ServerUnpairPayload = field(default_factory=ServerUnpairPayload)
+    type: Literal["server/unpair"] = "server/unpair"
+
+
 # Server -> Client: server/time
 @dataclass
 class ServerTimePayload(SendspinModel):
@@ -921,11 +912,11 @@ class ServerTimeMessage(ServerMessage):
 class ServerStatePayload(SendspinModel):
     """Server sends state updates to the client."""
 
-    metadata: SessionUpdateMetadata | UndefinedField = field(default_factory=undefined_field)
+    metadata: MetadataStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Metadata state - only sent to clients with metadata role."""
     controller: ControllerStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Controller state - only sent to clients with controller role."""
-    color: SessionUpdateColor | UndefinedField = field(default_factory=undefined_field)
+    color: ColorStatePayload | UndefinedField = field(default_factory=undefined_field)
     """Color state - only sent to clients with color role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
@@ -1007,7 +998,7 @@ class LegacyServerStateMessage(ServerMessage):
     def __post_serialize__(self, d: dict[str, Any]) -> dict[str, Any]:
         """Add every unset metadata and color field as null, and any metadata repeat and shuffle."""
         payload = d["payload"]
-        for key, model in (("metadata", SessionUpdateMetadata), ("color", SessionUpdateColor)):
+        for key, model in (("metadata", MetadataStatePayload), ("color", ColorStatePayload)):
             if isinstance(role_object := payload.get(key), dict):
                 payload[key] = {f.name: None for f in fields(model)} | role_object
         # DEPRECATED(spec-pr-81): remove in aiosendspin <version>
@@ -1036,13 +1027,13 @@ class ServerStateMessage(ServerMessage):
 
 # Server -> Client: group/update
 @dataclass
-class GroupUpdateServerPayload(SendspinModel):
+class GroupUpdatePayload(SendspinModel):
     """State update of the group this client is part of."""
 
     playback_state: PlaybackStateType | None = None
     """Playback state of the group."""
     group_id: str | None = None
-    """Group identifier."""
+    """Group identifier, 43 base64url characters."""
     group_name: str | None = None
     """Friendly name of the group."""
 
@@ -1062,19 +1053,19 @@ class GroupUpdateServerPayload(SendspinModel):
 
 
 @dataclass
-class GroupUpdateServerMessage(ServerMessage):
+class GroupUpdateMessage(ServerMessage):
     """Message sent by the server to update group state."""
 
-    payload: GroupUpdateServerPayload
+    payload: GroupUpdatePayload
     type: Literal["group/update"] = "group/update"
 
     def merge(self, other: ServerMessage) -> ServerMessage | None:
         """Merge with another group/update message, preferring defined incoming fields."""
-        if not isinstance(other, GroupUpdateServerMessage):
+        if not isinstance(other, GroupUpdateMessage):
             return None
 
         merged_payload = _merge_optional_dataclass_fields(self.payload, other.payload)
-        return GroupUpdateServerMessage(merged_payload)
+        return GroupUpdateMessage(merged_payload)
 
 
 # Server -> Client: server/command
@@ -1084,7 +1075,7 @@ class ServerCommandPayload(SendspinModel):
 
     player: PlayerCommandPayload | None = None
     """Player commands - only sent to clients with player role."""
-    source: SourceCommandServerPayload | None = None
+    source: SourceCommandPayload | None = None
     """Source command - only sent to clients with source role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
@@ -1112,44 +1103,6 @@ class ServerCommandMessage(ServerMessage):
     type: Literal["server/command"] = "server/command"
 
 
-# Shape carried by `StreamStartPayload.visualizer`. The field is typed `Any`
-# so mashumaro defers to the dispatch hooks below, but callers should annotate
-# against this alias for static checking.
-# DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-StreamStartVisualizerLike = StreamStartVisualizer | StreamStartVisualizerDraftR1 | None
-
-
-def _serialize_stream_start_visualizer(value: Any) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    if not isinstance(value, (StreamStartVisualizer, StreamStartVisualizerDraftR1)):
-        raise TypeError(
-            "StreamStartPayload.visualizer must be a StreamStartVisualizer, "
-            f"StreamStartVisualizerDraftR1, or None; got {type(value).__name__}"
-        )
-    return value.to_dict()
-
-
-def _deserialize_stream_start_visualizer(
-    value: Any,
-) -> StreamStartVisualizer | StreamStartVisualizerDraftR1 | None:
-    """Pick the visualizer wire schema by its discriminating field.
-
-    The v1 and draft schemas overlap on `types`/`spectrum` and share the
-    class name `StreamStartVisualizer`, so mashumaro's bare-union resolution
-    cannot tell them apart (it yields None / raises for a draft payload).
-    They are distinguished by the required `rate_max` (v1) vs `batch_max`
-    (draft); dispatch explicitly. The field is annotated `Any` so mashumaro
-    defers to these hooks instead of generating union codec.
-    """
-    if not isinstance(value, dict):
-        return None
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    if "batch_max" in value and "rate_max" not in value:
-        return StreamStartVisualizerDraftR1.from_dict(value)
-    return StreamStartVisualizer.from_dict(value)
-
-
 # Server -> Client: stream/start
 @dataclass
 class StreamStartPayload(SendspinModel):
@@ -1161,22 +1114,8 @@ class StreamStartPayload(SendspinModel):
     """Information about the player."""
     artwork: StreamStartArtwork | None = None
     """Artwork information (sent to clients with artwork role)."""
-    # Typed `Any` (rather than `StreamStartVisualizerLike`) so mashumaro defers
-    # to the explicit serialize/deserialize hooks; the bare union cannot
-    # disambiguate the two same-named schemas. The serialize hook rejects
-    # anything other than the alias's members at runtime.
-    visualizer: Any = field(
-        default=None,
-        metadata={
-            "serialize": _serialize_stream_start_visualizer,
-            "deserialize": _deserialize_stream_start_visualizer,
-        },
-    )
-    """Visualizer information (sent to clients with visualizer role).
-
-    Carries the v1 schema by default; legacy clients on `visualizer@_draft_r1`
-    get the draft schema. Roles emit whichever matches their negotiated wire.
-    """
+    visualizer: StreamStartVisualizer | None = None
+    """Visualizer information (sent to clients with visualizer role)."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
 
@@ -1219,6 +1158,8 @@ class StreamClearPayload(SendspinModel):
     """Timestamp the server transmitted this message in microseconds. Stamped at send."""
     roles: list[str] | None = None
     """Roles to clear: player, visualizer, or both. If omitted, clears both roles."""
+    from_timestamp: int | None = None
+    """Server clock time in microseconds from which data is cleared. If omitted, clears all."""
 
     def __post_init__(self) -> None:
         """Validate role names. Permits known families and `_`-prefixed app roles."""

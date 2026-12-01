@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import orjson
@@ -13,15 +13,15 @@ from aiohttp import WSMessage, WSMsgType
 
 from aiosendspin.models.artwork import (
     ArtworkChannel,
+    ArtworkStatePayload,
     ClientHelloArtworkSupport,
-    ClientStateArtwork,
     pack_artwork_cancel,
 )
 from aiosendspin.models.core import (
     ClientHelloMessage,
     ClientHelloPayload,
     ClientStatePayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
     PairMethodDescriptor,
     ServerCommandMessage,
     ServerCommandPayload,
@@ -34,22 +34,27 @@ from aiosendspin.models.player import (
     PlayerStatePayload,
     SupportedAudioFormat,
 )
-from aiosendspin.models.source import ClientHelloSourceSupport, SourceStatePayload
+from aiosendspin.models.source import SourceStatePayload
 from aiosendspin.models.types import (
+    Activity,
     ArtworkSource,
     AudioCodec,
     BinaryMessageType,
+    GoodbyeReason,
     PairMethod,
     PictureFormat,
     PlaybackStateType,
     PlayerCommand,
     Roles,
+    SignalState,
 )
 from aiosendspin.models.visualizer import ClientHelloVisualizerSupport, VisualizerStatePayload
 from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
 from aiosendspin.noise.pairing import PairingAttempt
-from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk, TrustedUnpairedClient
-from aiosendspin.server.clock import LoopClock
+from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk, UnpairedApproval
+from aiosendspin.server import push_stream as push_stream_module
+from aiosendspin.server.audio import AudioFormat
+from aiosendspin.server.clock import LoopClock, ManualClock
 from aiosendspin.server.compliance import ClientComplianceError
 from aiosendspin.server.connection import SendspinConnection
 from aiosendspin.server.group import SendspinGroup
@@ -98,7 +103,6 @@ def _hello(roles: list[str], *, legacy: bool = False) -> ClientHelloPayload:
             supported_commands=[] if legacy else None,
         ),
         artwork_support=ClientHelloArtworkSupport(channels=[_ARTWORK_CHANNEL]) if legacy else None,
-        source_support=ClientHelloSourceSupport(),
         visualizer_support=ClientHelloVisualizerSupport(
             buffer_capacity=10_000,
             rate_max=30 if legacy else None,
@@ -119,7 +123,7 @@ def _full_state() -> ClientStatePayload:
     return ClientStatePayload(
         available=True,
         player=_PLAYER_STATE,
-        artwork=ClientStateArtwork(channels=[_ARTWORK_CHANNEL]),
+        artwork=ArtworkStatePayload(channels=[_ARTWORK_CHANNEL]),
         visualizer=VisualizerStatePayload(types=["loudness"], rate_max=30),
     )
 
@@ -132,16 +136,17 @@ async def _connect(
     send_state: bool = True,
     category: PskCategory = PskCategory.SENTINEL,
     server: _MockServer | None = None,
+    url: str | None = None,
 ) -> tuple[SendspinConnection, _FakeTransport]:
     """Connect an unpaired client; a trusted one also delivers its initial client/state."""
     loop = asyncio.get_running_loop()
     if server is None:
         server = _MockServer(loop=loop, clock=LoopClock(loop))
     if trusted:
-        await server.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id=CLIENT_ID, approved_roles=approved_roles)
+        await server.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id=CLIENT_ID, approved_roles=approved_roles)
         )
-    conn = SendspinConnection(server, wsock_client=AsyncMock())
+    conn = SendspinConnection(server, wsock_client=AsyncMock(), url=url)
     psk = generate_psk()
     conn._client_id = CLIENT_ID  # noqa: SLF001
     conn._noise_psk = ResolvedPsk(  # noqa: SLF001
@@ -156,13 +161,13 @@ async def _connect(
     return conn, fake
 
 
-async def _set_trusted(conn: SendspinConnection, *, trusted: bool) -> None:
+async def _set_approved(conn: SendspinConnection, *, trusted: bool) -> None:
     store = conn._server.pairing_store  # noqa: SLF001
     if trusted:
-        await store.add_trusted_unpaired(TrustedUnpairedClient(client_id=CLIENT_ID))
+        await store.add_unpaired_approval(UnpairedApproval(client_id=CLIENT_ID))
     else:
-        await store.remove_trusted_unpaired(CLIENT_ID)
-    await conn.refresh_trusted_unpaired()
+        await store.remove_unpaired_approval(CLIENT_ID)
+    await conn.refresh_unpaired_approval()
 
 
 async def _drain_priority(conn: SendspinConnection, fake: _FakeTransport) -> list[str]:
@@ -179,7 +184,7 @@ def _client(conn: SendspinConnection) -> SendspinClient:
 
 @pytest.mark.asyncio
 async def test_removed_roles_are_torn_down_before_server_activate() -> None:
-    """refresh_trusted_unpaired writes stream/end, and no state role null, ahead of activate."""
+    """refresh_unpaired_approval writes stream/end, and no state role null, ahead of activate."""
     state_roles = [Roles.METADATA.value, Roles.COLOR.value, Roles.CONTROLLER.value]
     conn, fake = await _connect(_hello([Roles.PLAYER.value, *state_roles]))
     assert all(_client(conn).role(role_id) is not None for role_id in state_roles)
@@ -190,7 +195,7 @@ async def test_removed_roles_are_torn_down_before_server_activate() -> None:
     # Anything still queued for a removed role must not follow the activation.
     conn.send_role_message("player", _volume_command())
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
 
     assert await _drain_priority(conn, fake) == ["stream/end", "server/activate"]
     assert fake.sent_payloads()[1]["payload"]["active_roles"] == []
@@ -249,7 +254,7 @@ async def test_removed_roles_send_legacy_null_state_before_server_activate() -> 
     player._stream_started = True  # noqa: SLF001
     conn._streaming_roles.add("player")  # noqa: SLF001
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
 
     # Reverse attach order: metadata unwinds before the player.
     assert await _drain_priority(conn, fake) == ["server/state", "stream/end", "server/activate"]
@@ -264,7 +269,7 @@ async def test_activate_tears_down_removed_roles_first() -> None:
     assert isinstance(player, PlayerV1Role)
     player._stream_started = True  # noqa: SLF001
     conn._streaming_roles.add("player")  # noqa: SLF001
-    conn._trusted_unpaired = False  # noqa: SLF001
+    conn._unpaired_approved = False  # noqa: SLF001
 
     await conn._activate()  # noqa: SLF001
 
@@ -300,7 +305,7 @@ async def test_removed_artwork_role_cancels_its_transfer_before_stream_end() -> 
     recorder = _RecordingTransport()
     conn._transport = recorder  # type: ignore[assignment]  # noqa: SLF001
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
     await _drain_priority(conn, recorder)
 
     assert recorder.frames[0] == pack_artwork_cancel(0)
@@ -318,10 +323,12 @@ async def test_reactivated_role_waits_for_its_client_state(family: str) -> None:
         _hello([Roles.PLAYER.value, Roles.ARTWORK.value, Roles.VISUALIZER.value])
     )
     client = _client(conn)
-    await _set_trusted(conn, trusted=False)
+    conn._subscribe_activity_events()  # noqa: SLF001
+    client.group._set_playback_state(PlaybackStateType.PLAYING)  # noqa: SLF001
+    await _set_approved(conn, trusted=False)
 
     with patch.object(client.group, "on_role_activated") as activated:
-        await _set_trusted(conn, trusted=True)
+        await _set_approved(conn, trusted=True)
         role = client.roles_by_family(family)[0]
         assert client.awaits_role_state(family)
         assert not PushStream._role_in_audio_pipeline(client, role)  # noqa: SLF001
@@ -362,8 +369,8 @@ async def test_hello_configured_role_is_not_held(family: str) -> None:
     """A role configured by a pre-#195 hello streams on re-activation without a state object."""
     conn, _fake = await _connect(_hello([Roles.ARTWORK.value, Roles.VISUALIZER.value], legacy=True))
     client = _client(conn)
-    await _set_trusted(conn, trusted=False)
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=False)
+    await _set_approved(conn, trusted=True)
 
     assert not client.awaits_role_state(family)
     assert conn._activation_state_timeout_handle is None  # noqa: SLF001
@@ -374,8 +381,8 @@ async def test_hello_configured_role_is_not_held(family: str) -> None:
 
 async def _reactivated_player() -> tuple[SendspinConnection, SendspinClient]:
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]))
-    await _set_trusted(conn, trusted=False)
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=False)
+    await _set_approved(conn, trusted=True)
     client = _client(conn)
     assert client.awaits_role_state("player")
     return conn, client
@@ -458,8 +465,8 @@ async def test_reactivated_player_gets_no_command_before_its_state() -> None:
     """A re-added player receives no server/command until its client/state declares commands."""
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]))
     client = _client(conn)
-    await _set_trusted(conn, trusted=False)
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=False)
+    await _set_approved(conn, trusted=True)
     player = client.role(Roles.PLAYER.value)
     assert isinstance(player, PlayerV1Role)
 
@@ -488,7 +495,7 @@ async def test_removed_player_drops_its_queued_commands() -> None:
     player.set_volume(20)
     assert any(isinstance(m, ServerCommandMessage) for m in conn._normal_messages)  # noqa: SLF001
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
 
     assert not any(isinstance(m, ServerCommandMessage) for m in conn._normal_messages)  # noqa: SLF001
     assert await _drain_priority(conn, fake) == ["server/activate"]
@@ -502,7 +509,7 @@ async def test_role_added_after_a_stateless_connect_is_held_with_a_timeout() -> 
     assert client.active_roles == ()
     assert client.is_connected
 
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=True)
     assert client.awaits_role_state("player")
     assert conn._activation_state_timeout_handle is not None  # noqa: SLF001
 
@@ -540,7 +547,7 @@ async def test_initial_state_completes_after_its_roles_were_removed() -> None:
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]), send_state=False)
     client = _client(conn)
     assert conn._initial_state_timeout_handle is not None  # noqa: SLF001
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
     assert not client.is_connected
 
     await conn._handle_client_state(ClientStatePayload(available=True))  # noqa: SLF001
@@ -613,11 +620,23 @@ async def test_strict_server_waits_for_a_late_initial_state_without_a_deadline()
 
 
 @pytest.mark.asyncio
+async def test_strict_server_activates_source_without_a_support_object() -> None:
+    """A client/hello listing source@v1 without source@v1_support activates the role."""
+    conn, _fake = await _connect(
+        _strict_hello(["source@v1"]),
+        send_state=False,
+        category=PskCategory.LONG_TERM,
+        server=_strict_server(),
+    )
+    assert isinstance(_client(conn).role("source@v1"), SourceV1Role)
+
+
+@pytest.mark.asyncio
 async def test_strict_server_holds_a_reactivated_role_without_a_deadline() -> None:
     """A strict server keeps a re-added player held until its client/state object arrives."""
     conn, _fake = await _connect(_strict_hello([Roles.PLAYER.value]), server=_strict_server())
-    await _set_trusted(conn, trusted=False)
-    await _set_trusted(conn, trusted=True)
+    await _set_approved(conn, trusted=False)
+    await _set_approved(conn, trusted=True)
 
     assert _client(conn).awaits_role_state("player")
     assert conn._activation_state_timeout_handle is None  # noqa: SLF001
@@ -629,8 +648,8 @@ async def test_group_update_follows_the_first_activation_before_client_state() -
     conn, _fake = await _connect(_hello([Roles.PLAYER.value]), send_state=False)
     client = _client(conn)
 
-    def group_updates() -> list[GroupUpdateServerMessage]:
-        return [m for m in conn._normal_messages if isinstance(m, GroupUpdateServerMessage)]  # noqa: SLF001
+    def group_updates() -> list[GroupUpdateMessage]:
+        return [m for m in conn._normal_messages if isinstance(m, GroupUpdateMessage)]  # noqa: SLF001
 
     assert not client.is_connected
     assert len(group_updates()) == 1
@@ -648,7 +667,7 @@ async def test_initial_state_read_during_the_activation_is_not_awaited_again() -
     """A client/state read while the first server/activate goes out leaves nothing to flag."""
     loop = asyncio.get_running_loop()
     server = _MockServer(loop=loop, clock=LoopClock(loop))
-    await server.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id=CLIENT_ID))
+    await server.pairing_store.add_unpaired_approval(UnpairedApproval(client_id=CLIENT_ID))
     conn = SendspinConnection(server, wsock_client=AsyncMock())
     psk = generate_psk()
     conn._client_id = CLIENT_ID  # noqa: SLF001
@@ -678,7 +697,7 @@ async def test_strict_server_connects_stateless_roles_whose_state_came_while_pai
     """A client/state sent during pairing on connect is the initial state of later roles."""
     loop = asyncio.get_running_loop()
     server = _MockServer(loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=False)
-    await server.pairing_store.add_trusted_unpaired(TrustedUnpairedClient(client_id=CLIENT_ID))
+    await server.pairing_store.add_unpaired_approval(UnpairedApproval(client_id=CLIENT_ID))
     hello = dataclasses.replace(
         _hello([Roles.CONTROLLER.value]),
         supported_pair_methods=SupportedPairMethods(pairing_psk=PairMethodDescriptor()),
@@ -755,7 +774,9 @@ async def test_reactivated_source_start_waits_for_its_client_state() -> None:
         with patch.object(conn, "_flag_noncompliance") as flag:
             await conn._handle_client_state(  # noqa: SLF001
                 ClientStatePayload(
-                    available=True, player=_PLAYER_STATE, source=SourceStatePayload()
+                    available=True,
+                    player=_PLAYER_STATE,
+                    source=SourceStatePayload(signal=SignalState.ABSENT),
                 )
             )
         flag.assert_not_called()
@@ -890,7 +911,7 @@ async def test_unsent_stream_end_still_precedes_server_activate() -> None:
     conn._streaming_roles.add("player")  # noqa: SLF001
     player.on_stream_end()
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
 
     assert await _drain_priority(conn, fake) == ["stream/end", "server/activate"]
 
@@ -904,7 +925,7 @@ async def test_removed_role_sends_no_stream_end_for_an_unsent_stream_start() -> 
     player._send_stream_start_message()  # noqa: SLF001
     assert player.stream_started
 
-    await _set_trusted(conn, trusted=False)
+    await _set_approved(conn, trusted=False)
 
     assert await _drain_priority(conn, fake) == ["server/activate"]
 
@@ -942,10 +963,10 @@ async def test_source_activates_on_unpaired_connection_only_while_approved() -> 
     client = _client(conn)
     assert {role.role_id for role in client.active_roles} == {Roles.PLAYER.value, "source@v1"}
 
-    await conn._server.pairing_store.add_trusted_unpaired(  # noqa: SLF001
-        TrustedUnpairedClient(client_id=CLIENT_ID)
+    await conn._server.pairing_store.add_unpaired_approval(  # noqa: SLF001
+        UnpairedApproval(client_id=CLIENT_ID)
     )
-    await conn.refresh_trusted_unpaired()
+    await conn.refresh_unpaired_approval()
     assert [role.role_id for role in client.active_roles] == [Roles.PLAYER.value]
 
 
@@ -956,9 +977,221 @@ async def test_revoking_source_approval_during_pairing_ends_pairing() -> None:
         _hello([Roles.PLAYER.value, "source@v1"]), approved_roles=frozenset({"source"})
     )
     conn._in_pairing = True  # noqa: SLF001
-    await conn._server.pairing_store.add_trusted_unpaired(  # noqa: SLF001
-        TrustedUnpairedClient(client_id=CLIENT_ID)
+    await conn._server.pairing_store.add_unpaired_approval(  # noqa: SLF001
+        UnpairedApproval(client_id=CLIENT_ID)
     )
     with patch.object(conn, "end_pairing", new=AsyncMock()) as end_pairing:
-        await conn.refresh_trusted_unpaired()
+        await conn.refresh_unpaired_approval()
     end_pairing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_player_stream_before_dropping_playback() -> None:
+    """group.stop() sends stream/end ahead of the server/activate that drops playback."""
+    conn, fake = await _connect(_hello([Roles.PLAYER.value]))
+    conn._subscribe_activity_events()  # noqa: SLF001
+    client = _client(conn)
+    client.group.start_stream()
+    player = client.role(Roles.PLAYER.value)
+    assert isinstance(player, PlayerV1Role)
+    player._stream_started = True  # noqa: SLF001
+    conn._streaming_roles.add("player")  # noqa: SLF001
+    await _drain_priority(conn, fake)
+    fake.sent.clear()
+
+    await client.group.stop()
+
+    assert await _drain_priority(conn, fake) == ["stream/end", "server/activate"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_pairing_ends_player_stream_before_dropping_playback() -> None:
+    """A group stopped during pairing gets stream/end ahead of the activation leaving pairing."""
+    conn, fake = await _connect(_hello([Roles.PLAYER.value]))
+    conn._subscribe_activity_events()  # noqa: SLF001
+    client = _client(conn)
+    client.group.start_stream()
+    player = client.role(Roles.PLAYER.value)
+    assert isinstance(player, PlayerV1Role)
+    player._stream_started = True  # noqa: SLF001
+    conn._streaming_roles.add("player")  # noqa: SLF001
+    await _drain_priority(conn, fake)
+    conn._in_pairing = True  # noqa: SLF001
+    conn._pairing_activities = [Activity.PLAYBACK, Activity.PAIRING]  # noqa: SLF001
+    await client.group.stop()
+    fake.sent.clear()
+
+    conn._in_pairing = False  # noqa: SLF001
+    await conn._activate()  # noqa: SLF001
+
+    assert [payload["type"] for payload in fake.sent_payloads()] == [
+        "stream/end",
+        "server/activate",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_activation_after_rehandshake_goes_before_stream_end() -> None:
+    """server/activate stays the first message after a re-handshake that drops playback."""
+    conn, fake = await _connect(_hello([Roles.PLAYER.value]))
+    conn._subscribe_activity_events()  # noqa: SLF001
+    client = _client(conn)
+    client.group.start_stream()
+    player = client.role(Roles.PLAYER.value)
+    assert isinstance(player, PlayerV1Role)
+    player._stream_started = True  # noqa: SLF001
+    conn._streaming_roles.add("player")  # noqa: SLF001
+    await _drain_priority(conn, fake)
+    conn._in_pairing = True  # noqa: SLF001
+    conn._pairing_activities = [Activity.PLAYBACK, Activity.PAIRING]  # noqa: SLF001
+    await client.group.stop()
+    fake.sent.clear()
+
+    conn._in_pairing = False  # noqa: SLF001
+    conn._awaiting_rehandshake_activate = True  # noqa: SLF001
+    await conn._activate()  # noqa: SLF001
+
+    assert fake.sent_payloads()[0]["type"] == "server/activate"
+
+
+_SILENCE_FORMAT = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+
+
+async def _player_syncing_its_clock(
+    clock: ManualClock,
+) -> tuple[SendspinConnection, PushStream, asyncio.Task[int]]:
+    """Dial a player for playback and start a stream before its first client/state."""
+    url = "ws://player:8927/sendspin"
+    server = _MockServer(loop=asyncio.get_running_loop(), clock=clock)  # type: ignore[arg-type]
+    server._playback_dials.add(url)  # noqa: SLF001
+    server.request_client_playback_connection = lambda _client_id: True  # type: ignore[attr-defined]
+    conn, _fake = await _connect(
+        _hello([Roles.PLAYER.value]),
+        send_state=False,
+        server=server,
+        url=url,
+        category=PskCategory.LONG_TERM,
+    )
+    stream = _client(conn).group.start_stream()
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+    commit = asyncio.create_task(stream.commit_audio())
+    await asyncio.sleep(0)
+    return conn, stream, commit
+
+
+@pytest.mark.asyncio
+async def test_stream_started_before_the_first_client_state_starts_with_it() -> None:
+    """A player still syncing its clock at stream start gets the stream's first chunk."""
+    clock = ManualClock()
+    conn, stream, commit = await _player_syncing_its_clock(clock)
+    sent_timestamps_us: list[int] = []
+    send_binary = conn.send_binary
+
+    def record(data: bytes, **kwargs: Any) -> None:
+        sent_timestamps_us.append(kwargs["timestamp_us"])
+        send_binary(data, **kwargs)
+
+    conn.send_binary = record  # type: ignore[method-assign]
+    clock.advance_us(26_000)
+    state = dataclasses.replace(_PLAYER_STATE, min_buffer_ms=2000)
+    await conn._handle_client_state(ClientStatePayload(available=True, player=state))  # noqa: SLF001
+    start_us = await commit
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+    await stream.commit_audio()
+
+    assert sent_timestamps_us[0] == start_us
+
+
+@pytest.mark.asyncio
+async def test_stream_start_stops_waiting_when_the_player_disconnects() -> None:
+    """A player dropping before its first client/state no longer holds the stream's start."""
+    conn, _stream, commit = await _player_syncing_its_clock(ManualClock())
+
+    _client(conn).detach_connection(None)
+
+    async with asyncio.timeout(1):
+        await commit
+
+
+@pytest.mark.asyncio
+async def test_clear_while_the_start_waits_keeps_the_replacement_audio() -> None:
+    """A commit cleared while waiting for client/state returns and leaves later audio alone."""
+    _conn, stream, commit = await _player_syncing_its_clock(ManualClock())
+    stream.clear()
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+
+    async with asyncio.timeout(1):
+        await commit
+
+    assert stream.has_pending_audio()
+
+
+async def _dialed_player(
+    clock: ManualClock,
+) -> tuple[_MockServer, PushStream, asyncio.Task[int]]:
+    """Start a stream that dials a player which left for another server."""
+    server = _MockServer(loop=asyncio.get_running_loop(), clock=clock)  # type: ignore[arg-type]
+    server.request_client_playback_connection = lambda _client_id: True  # type: ignore[attr-defined]
+    conn, _fake = await _connect(_hello([Roles.PLAYER.value]), server=server)
+    client = _client(conn)
+    client.detach_connection(GoodbyeReason.ANOTHER_SERVER)
+    stream = client.group.start_stream()
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+    commit = asyncio.create_task(stream.commit_audio())
+    await asyncio.sleep(0)
+    return server, stream, commit
+
+
+@pytest.mark.asyncio
+async def test_stream_start_waits_for_a_player_it_dials() -> None:
+    """A player that left for another server and is dialed at stream start gets the first chunk."""
+    clock = ManualClock()
+    server, stream, commit = await _dialed_player(clock)
+
+    clock.advance_us(100_000)
+    conn, _fake = await _connect(_hello([Roles.PLAYER.value]), send_state=False, server=server)
+    sent_timestamps_us: list[int] = []
+    send_binary = conn.send_binary
+
+    def record(data: bytes, **kwargs: Any) -> None:
+        sent_timestamps_us.append(kwargs["timestamp_us"])
+        send_binary(data, **kwargs)
+
+    conn.send_binary = record  # type: ignore[method-assign]
+    clock.advance_us(26_000)
+    state = dataclasses.replace(_PLAYER_STATE, min_buffer_ms=2000)
+    await conn._handle_client_state(ClientStatePayload(available=True, player=state))  # noqa: SLF001
+    async with asyncio.timeout(1):
+        start_us = await commit
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+    await stream.commit_audio()
+
+    assert sent_timestamps_us[0] == start_us
+
+
+@pytest.mark.asyncio
+async def test_stream_start_stops_waiting_when_a_dialed_player_drops() -> None:
+    """A dialed player dropping before its first client/state no longer holds the stream's start."""
+    server, _stream, commit = await _dialed_player(ManualClock())
+    conn, _fake = await _connect(_hello([Roles.PLAYER.value]), send_state=False, server=server)
+
+    _client(conn).detach_connection(None)
+
+    async with asyncio.timeout(1):
+        await commit
+
+
+@pytest.mark.asyncio
+async def test_seek_after_a_dial_timed_out_does_not_wait_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dial that never connected holds only the stream's first start, not a later seek."""
+    monkeypatch.setattr(push_stream_module, "_FIRST_CLIENT_STATE_WAIT_S", 0.3)
+    _server, stream, commit = await _dialed_player(ManualClock())
+    await commit
+
+    stream.clear()
+    stream.prepare_audio(bytes(4800 * 4), _SILENCE_FORMAT)
+
+    async with asyncio.timeout(0.1):
+        await stream.commit_audio()

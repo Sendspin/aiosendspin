@@ -10,7 +10,7 @@ import pytest
 
 from aiosendspin.models.core import (
     ClientHelloPayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
 )
 from aiosendspin.models.types import PlaybackStateType
 from aiosendspin.server.client import SendspinClient
@@ -83,10 +83,10 @@ def _connected_member(server: _DummyServer, client_id: str, name: str) -> Sendsp
     return client
 
 
-def _group_updates(client: SendspinClient) -> list[GroupUpdateServerMessage]:
+def _group_updates(client: SendspinClient) -> list[GroupUpdateMessage]:
     connection = client.connection
     assert isinstance(connection, _RecordingConnection)
-    return [m for m in connection.messages if isinstance(m, GroupUpdateServerMessage)]
+    return [m for m in connection.messages if isinstance(m, GroupUpdateMessage)]
 
 
 @pytest.mark.asyncio
@@ -127,6 +127,19 @@ async def test_an_overridden_name_reaches_the_wire() -> None:
     assert updates
     assert updates[-1].payload.group_name == "Downstairs"
     assert '"group_name":"Downstairs"' in updates[-1].to_json()
+
+
+@pytest.mark.asyncio
+async def test_a_long_name_is_cut_on_the_wire() -> None:
+    """Members get at most 64 bytes in UTF-8, without a split character."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    client = _connected_member(server, "c1", "Kitchen Speaker")
+
+    client.group.set_group_name("a" + "ä" * 40)
+
+    assert _group_updates(client)[-1].payload.group_name == "a" + "ä" * 31
+    assert client.group.group_name == "a" + "ä" * 40
 
 
 @pytest.mark.asyncio

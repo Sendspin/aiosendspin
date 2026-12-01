@@ -11,11 +11,10 @@ from typing import Any
 import pytest
 
 from aiosendspin.client.source import SourceCapture
+from aiosendspin.clock import RawMonotonicClock
 from aiosendspin.models.core import ClientStatePayload
 from aiosendspin.models.player import SupportedAudioFormat
 from aiosendspin.models.source import (
-    ClientHelloSourceFeatures,
-    ClientHelloSourceSupport,
     ClientStreamStartPayload,
     ClientStreamStartSource,
     SourceStatePayload,
@@ -27,7 +26,14 @@ from tests.conftest import sine_pcm_16bit
 
 
 class _ServerSideConnection:
-    pass
+    _declares_playback = True
+
+    def _refresh_activities(self) -> None:
+        pass
+
+
+class _ServerSide:
+    clock = RawMonotonicClock()
 
 
 class _ServerSideClient:
@@ -35,16 +41,10 @@ class _ServerSideClient:
 
     def __init__(self) -> None:
         self.events: list[Any] = []
-
-        class _Info:
-            source_support = ClientHelloSourceSupport(
-                features=ClientHelloSourceFeatures(line_sense=True)
-            )
-
-        self.info = _Info()
         self.connection = _ServerSideConnection()
         self.available = True
         self.sent: list[Any] = []
+        self._server = _ServerSide()
 
     def _signal_event(self, event: Any) -> None:
         self.events.append(event)

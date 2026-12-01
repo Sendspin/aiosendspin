@@ -9,6 +9,7 @@ This module contains:
 
 from __future__ import annotations
 
+import struct
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 # Default startup lead time used when a role does not report its own. Matches the
 # push stream's no-roles fallback so default behavior is unchanged.
 DEFAULT_REQUIRED_LEAD_TIME_US = 250_000
+
+_TIMESTAMP = struct.Struct(">q")
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,9 @@ class Role(ABC):
     Each role can declare its streaming requirements and receive framework-injected
     resources like BufferTracker.
     """
+
+    requires_playback: bool = False
+    """Whether this role's streams need 'playback' in the connection's activities."""
 
     _client: SendspinClient
     """Reference to the owning client."""
@@ -384,11 +390,34 @@ class Role(ABC):
     def on_stream_clear(self) -> None:  # noqa: B027
         """Handle seek/clear by discarding buffered audio."""
 
+    def supports_timestamped_clear(self) -> bool:
+        """Whether on_stream_clear_from() keeps the data buffered before a timestamp."""
+        return False
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:  # noqa: B027
+        """Handle a clear of the audio from `cut_us` on, while the audio before it is kept.
+
+        The role's chunks are delivered again from `chunk_start_us`, the start of
+        the last chunk it received at or before the cut.
+        """
+
     def on_stream_end(self) -> None:  # noqa: B027
         """Handle stream stop."""
 
+    def on_binary_message(self, message_type: int, data: bytes) -> None:
+        """Handle a declared inbound binary message, given its bytes after the ID byte.
+
+        The default reads an 8-byte timestamp header, passes the rest to
+        on_binary_chunk(), and drops shorter messages. Override this for a
+        binary layout without that header.
+        """
+        if len(data) < _TIMESTAMP.size:
+            return
+        (timestamp_us,) = _TIMESTAMP.unpack_from(data)
+        self.on_binary_chunk(message_type, timestamp_us, data[_TIMESTAMP.size :])
+
     def on_binary_chunk(self, message_type: int, timestamp_us: int, data: bytes) -> None:  # noqa: B027
-        """Handle a declared inbound binary message."""
+        """Handle a declared inbound binary message that has a timestamp header."""
 
     # --- Lifecycle hooks ---
 

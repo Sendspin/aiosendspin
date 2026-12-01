@@ -62,7 +62,7 @@ async def test_credential_mismatch_activates_no_roles() -> None:
 def _put_group_in_playback(conn: SendspinConnection) -> None:
     """Give the connection a client whose group is playing, so playback is warranted."""
     client = MagicMock()
-    client.group.state = PlaybackStateType.PLAYING
+    client.group.playback_state = PlaybackStateType.PLAYING
     conn._client = client  # noqa: SLF001
 
 
@@ -84,19 +84,19 @@ async def test_credential_mismatch_declares_no_playback() -> None:
     assert Activity.PLAYBACK not in conn._desired_activities  # noqa: SLF001
 
 
-async def test_trusted_unpaired_does_not_reactivate_a_mismatched_session() -> None:
-    """Granting trusted-unpaired must not route around the constraint.
+async def test_unpaired_approval_does_not_reactivate_a_mismatched_session() -> None:
+    """Granting an unpaired approval must not route around the constraint.
 
     The mismatched session is Sentinel-keyed from the client's side, which is exactly
-    what ``refresh_trusted_unpaired`` admits, so the gate has to hold here too.
+    what ``refresh_unpaired_approval`` admits, so the gate has to hold here too.
     """
     conn = _long_term_connection(credential_mismatch=True)
-    # A mismatched session is keyed to the Sentinel, which is what trusted-unpaired admits.
+    # A mismatched session is keyed to the Sentinel, which is what an unpaired approval admits.
     psk = generate_psk()
     conn._noise_psk = ResolvedPsk(  # noqa: SLF001
         psk_id=psk_id_for(psk), psk=psk, category=PskCategory.SENTINEL
     )
-    conn._trusted_unpaired = True  # noqa: SLF001
+    conn._unpaired_approved = True  # noqa: SLF001
 
     # Without the mismatch this exact state would be playback-capable.
     assert conn._client_info is not None  # noqa: SLF001
@@ -109,14 +109,14 @@ async def test_forgetting_the_client_releases_the_constraint() -> None:
     """The gate holds only while the record does: unpairing frees the session.
 
     An operator who answers the mismatch by forgetting the client rather than re-pairing
-    leaves an ordinary unpaired client, which trusted-unpaired access may then admit.
+    leaves an ordinary unpaired client, which an unpaired approval may then admit.
     """
     conn = _long_term_connection(credential_mismatch=True)
     psk = generate_psk()
     conn._noise_psk = ResolvedPsk(  # noqa: SLF001
         psk_id=psk_id_for(psk), psk=psk, category=PskCategory.SENTINEL
     )
-    conn._trusted_unpaired = True  # noqa: SLF001
+    conn._unpaired_approved = True  # noqa: SLF001
     assert conn._playback_capable is False  # noqa: SLF001
 
     conn.forget_credential_mismatch()

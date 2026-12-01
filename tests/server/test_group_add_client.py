@@ -32,7 +32,7 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
-    visualizer_pitch_enabled: bool = True
+    player_max_buffer_duration_ms: int = 30_000
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
@@ -60,6 +60,7 @@ class _DummyServer:
 
 class _DummyConnection:
     receives_group_updates = True
+    _declares_playback = True
     leaves_external_source_on_stream_start = False
 
     def __init__(self) -> None:
@@ -122,7 +123,7 @@ async def test_readding_existing_member_preserves_playback() -> None:
 
     await group.add_client(player)
 
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
 
 
 @pytest.mark.asyncio
@@ -143,4 +144,4 @@ async def test_moving_one_player_leaves_other_players_playing() -> None:
 
     # A player (stayer) still sources audio for the old group, so it keeps playing.
     assert mover.group is other.group
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING

@@ -4,8 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
-from aiosendspin.models.types import RepeatMode
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
+from aiosendspin.util import truncate_utf8
+
+TEXT_MAX_BYTES = 255
+TEXT_FIELDS = ("title", "artist", "album_artist", "album")
+ARTWORK_URL_MAX_BYTES = 2048
+
+
+def _capped_text(text: str | None) -> str | None:
+    return None if text is None else truncate_utf8(text, TEXT_MAX_BYTES)
 
 
 @dataclass
@@ -13,25 +21,19 @@ class Metadata:
     """Metadata for media playback."""
 
     title: str | None = None
-    """Title of the current media."""
+    """Title of the current media. Clients get at most 255 bytes of it in UTF-8."""
     artist: str | None = None
-    """Artist of the current media."""
+    """Artist of the current media. Clients get at most 255 bytes of it in UTF-8."""
     album_artist: str | None = None
-    """Album artist of the current media."""
+    """Album artist of the current media. Clients get at most 255 bytes of it in UTF-8."""
     album: str | None = None
-    """Album of the current media."""
+    """Album of the current media. Clients get at most 255 bytes of it in UTF-8."""
     artwork_url: str | None = None
-    """Artwork URL of the current media."""
+    """Artwork URL of the current media. Clients don't get a URL over 2048 bytes in UTF-8."""
     year: int | None = None
     """Release year of the current media."""
     track: int | None = None
     """Track number of the current media."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    repeat: RepeatMode | None = None
-    """Ignored. Use `ControllerGroupRole.set_repeat` instead."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    shuffle: bool | None = None
-    """Ignored. Use `ControllerGroupRole.set_shuffle` instead."""
 
     # Progress fields:
     # A track_progress requires a playback_speed; progress is sent whenever both are set
@@ -125,8 +127,8 @@ class Metadata:
             progress = min(progress, self.track_duration)
         return progress
 
-    def snapshot_update(self, timestamp: int) -> SessionUpdateMetadata:
-        """Build a SessionUpdateMetadata carrying the full current state."""
+    def snapshot_update(self, timestamp: int) -> MetadataStatePayload:
+        """Build a MetadataStatePayload carrying the full current state."""
         progress = None
         if self.track_progress is not None and self.playback_speed is not None:
             progress = Progress(
@@ -134,13 +136,17 @@ class Metadata:
                 track_duration=self.track_duration or 0,
                 playback_speed=self.playback_speed,
             )
-        return SessionUpdateMetadata(
+        artwork_url = self.artwork_url
+        if artwork_url is not None and len(artwork_url.encode()) > ARTWORK_URL_MAX_BYTES:
+            # Leave out an over-long URL, since a truncated one would point nowhere.
+            artwork_url = None
+        return MetadataStatePayload(
             timestamp=timestamp,
-            title=self.title,
-            artist=self.artist,
-            album_artist=self.album_artist,
-            album=self.album,
-            artwork_url=self.artwork_url,
+            title=_capped_text(self.title),
+            artist=_capped_text(self.artist),
+            album_artist=_capped_text(self.album_artist),
+            album=_capped_text(self.album),
+            artwork_url=artwork_url,
             year=self.year,
             track=self.track,
             progress=progress,

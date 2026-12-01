@@ -25,6 +25,7 @@ class _MockServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     remove_client: AsyncMock = field(default_factory=AsyncMock)
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002

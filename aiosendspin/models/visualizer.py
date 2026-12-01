@@ -43,10 +43,9 @@ class BeatAvailability(Enum):
     UNAVAILABLE = "unavailable"
 
 
-# Client -> Server: client/hello visualizer support object
 @dataclass(frozen=True)
-class ClientHelloVisualizerSpectrum(SendspinModel):
-    """Spectrum configuration from client/hello visualizer support."""
+class VisualizerSpectrum(SendspinModel):
+    """Spectrum configuration for the visualizer stream."""
 
     n_disp_bins: int
     scale: SpectrumScale
@@ -92,7 +91,7 @@ class ClientHelloVisualizerSupport(SendspinModel):
     # Stream configuration sent in the hello by clients predating its move to client/state.
     rate_max: int | None = None
     types: list[SupportedVisualizerType] | None = None
-    spectrum: ClientHelloVisualizerSpectrum | None = None
+    spectrum: VisualizerSpectrum | None = None
 
     # DEPRECATED(spec-pr-195): remove in aiosendspin <version>
     @classmethod
@@ -137,7 +136,7 @@ class VisualizerStatePayload(SendspinModel):
     """Requested visualization data types, possibly empty."""
     rate_max: int
     """Maximum periodic frames per second per type."""
-    spectrum: ClientHelloVisualizerSpectrum | None = None
+    spectrum: VisualizerSpectrum | None = None
     """Spectrum configuration, required when `types` includes `spectrum`."""
     non_string_types_used: bool | None = None
     """Whether `types` carried non-string entries, dropped during parse and recorded for
@@ -173,7 +172,7 @@ class StreamStartVisualizer(SendspinModel):
     types: tuple[SupportedVisualizerType, ...]
     rate_max: int
     tracks_downbeats: bool | None = None
-    spectrum: ClientHelloVisualizerSpectrum | None = None
+    spectrum: VisualizerSpectrum | None = None
 
     @classmethod
     def from_request(
@@ -220,7 +219,7 @@ class StreamRequestFormatVisualizer(SendspinModel):
     types: list[VisualizerType] | None = None
     rate_max: int | None = None
     buffer_capacity: int | None = None
-    spectrum: ClientHelloVisualizerSpectrum | None = None
+    spectrum: VisualizerSpectrum | None = None
 
     class Config(SendspinConfig):
         """Config for json serialization."""
