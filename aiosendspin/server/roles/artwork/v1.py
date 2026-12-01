@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
 
 MAX_ARTWORK_CHANNELS = 4
-# Channels wider or taller than this are not streamed.
+# Channels wider or taller than this are scaled down to fit.
 MAX_ARTWORK_SIDE = 4096
 # A scheduled image is announced at most this long before its timestamp.
 MAX_ANNOUNCE_LEAD_US = 20_000_000
@@ -333,7 +333,7 @@ class ArtworkV1Role(Role):
 
     def _apply_channels(self, channels: list[ArtworkChannel]) -> None:
         """Stream `channels`, re-announcing the stream when its configuration changed."""
-        channels = self._disable_oversized(channels)
+        channels = self._cap_oversized(channels)
         if not self._client.available:
             # Kept for the stream that starts once the client is available.
             self._channels = channels
@@ -357,8 +357,8 @@ class ArtworkV1Role(Role):
         self._channels = channels
         self._start_stream()
 
-    def _disable_oversized(self, channels: list[ArtworkChannel]) -> list[ArtworkChannel]:
-        """Set the source of channels larger than `MAX_ARTWORK_SIDE` to `none`."""
+    def _cap_oversized(self, channels: list[ArtworkChannel]) -> list[ArtworkChannel]:
+        """Scale channels larger than `MAX_ARTWORK_SIDE` down, keeping their aspect ratio."""
         oversized = [
             channel_num
             for channel_num, channel in enumerate(channels)
@@ -371,17 +371,23 @@ class ArtworkV1Role(Role):
         last_log_s = self._last_oversized_log_s
         if last_log_s is None or now_s - last_log_s >= WARN_INTERVAL_S:
             self._client._logger.warning(  # noqa: SLF001
-                "Not streaming artwork channels %s, larger than %d pixels per side",
+                "Capping artwork channels %s to %d pixels per side",
                 oversized,
                 MAX_ARTWORK_SIDE,
             )
             self._last_oversized_log_s = now_s
-        return [
-            dataclasses.replace(channel, source=ArtworkSource.NONE)
-            if channel_num in oversized
-            else channel
-            for channel_num, channel in enumerate(channels)
-        ]
+        capped = list(channels)
+        for channel_num in oversized:
+            channel = channels[channel_num]
+            assert channel.width is not None
+            assert channel.height is not None
+            scale = MAX_ARTWORK_SIDE / max(channel.width, channel.height)
+            capped[channel_num] = dataclasses.replace(
+                channel,
+                width=max(1, round(channel.width * scale)),
+                height=max(1, round(channel.height * scale)),
+            )
+        return capped
 
     def _start_stream(self) -> None:
         """Send stream/start for the current channels, then their current images."""

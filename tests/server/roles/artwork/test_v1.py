@@ -303,8 +303,8 @@ def test_artwork_state_start_is_followed_by_current_images(
     assert role.get_channel_configs() == {0: _ALBUM, 2: _ARTIST}
 
 
-def test_artwork_oversized_channel_is_not_streamed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A channel above the size limit is streamed as none, without flagging the client."""
+def test_artwork_oversized_channel_is_scaled_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A channel above the size limit is streamed at the largest size that fits."""
     client = _make_client_stub()
     events = _record(client, monkeypatch)
     role = ArtworkV1Role(client=client)
@@ -312,13 +312,20 @@ def test_artwork_oversized_channel_is_not_streamed(monkeypatch: pytest.MonkeyPat
     oversized = ArtworkChannel(
         source=ArtworkSource.ARTIST,
         format=PictureFormat.PNG,
-        width=MAX_ARTWORK_SIDE + 1,
-        height=200,
+        width=MAX_ARTWORK_SIDE * 2,
+        height=MAX_ARTWORK_SIDE,
     )
+    capped_wire = {
+        "source": "artist",
+        "format": "png",
+        "width": MAX_ARTWORK_SIDE,
+        "height": MAX_ARTWORK_SIDE // 2,
+    }
 
     role.on_client_state(_state(_ALBUM, oversized))
 
-    assert events == [("start", [_ALBUM_WIRE]), ("image", 0)]
+    assert events == [("start", [_ALBUM_WIRE, capped_wire]), ("image", 0), ("image", 1)]
+    assert role.get_channel_configs()[1].width == MAX_ARTWORK_SIDE
     client.flag_noncompliance.assert_not_called()
 
 
@@ -1163,29 +1170,6 @@ def test_legacy_request_format_disabling_channel_keeps_its_format_and_size(
         ("start", [{**_ALBUM_WIRE, "source": "none"}, _ARTIST_WIRE]),
         ("image", 1),
     ]
-
-
-# DEPRECATED(spec-pr-195): remove in aiosendspin <version>
-def test_legacy_oversized_channel_keeps_its_format_and_size(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An oversized channel announced to a hello-wire client as none keeps its format and size."""
-    oversized = ArtworkChannel(
-        source=ArtworkSource.ALBUM,
-        format=PictureFormat.JPEG,
-        width=MAX_ARTWORK_SIDE + 1,
-        height=300,
-    )
-    client = _make_legacy_client_stub(oversized, _ARTIST)
-    events = _record(client, monkeypatch)
-    role = ArtworkV1Role(client=client)
-
-    role.on_connect()
-
-    assert events[0] == (
-        "start",
-        [{**_ALBUM_WIRE, "source": "none", "width": MAX_ARTWORK_SIDE + 1}, _ARTIST_WIRE],
-    )
 
 
 # DEPRECATED(spec-pr-195): remove in aiosendspin <version>
