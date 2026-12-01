@@ -110,10 +110,11 @@ class _Member:
 
     def __init__(self, *, can_cancel: bool = True) -> None:
         self.sent: list[tuple[int | None, int] | tuple[str]] = []
+        self.channels = {0: _CHANNEL}
         self._can_cancel = can_cancel
 
     def get_channel_configs(self) -> dict[int, ArtworkChannel]:
-        return {0: _CHANNEL}
+        return self.channels
 
     def send_artwork(self, _channel: int, image_data: bytes, timestamp_us: int) -> None:
         with Image.open(BytesIO(image_data)) as image:
@@ -518,3 +519,36 @@ async def test_encode_failing_after_its_replay_left_is_logged(
 
     failures = [record for record in caplog.records if record.exc_info]
     assert [record.name for record in failures] == ["aiosendspin.server.roles.artwork.group"]
+
+
+@pytest.mark.asyncio
+async def test_encode_waiting_for_a_worker_skips_a_disabled_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A channel turned off while its encode waits for a worker is never encoded."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    encodes = 0
+    encode = agr._process_and_encode_image  # noqa: SLF001
+
+    def _counted(*args: Any) -> bytes:
+        nonlocal encodes
+        encodes += 1
+        return encode(*args)
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
+    release = _gate_encoding(agr, monkeypatch)
+    for member in (_Member(), _Member()):
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    waiting = _Member()
+    agr.subscribe(waiting)  # type: ignore[arg-type]
+    await _settle()
+
+    waiting.channels = {}
+    release.set()
+    await _settle()
+
+    assert encodes == 2
+    assert waiting.sent == []

@@ -158,6 +158,8 @@ class ArtworkGroupRole(GroupRole):
             assert channel_config.format is not None
             # Copy only once a worker is free, so replaced replays leave no copies queued.
             async with _encode_slots():
+                if not _still_streamed(role, channel, channel_config):
+                    return
                 encoded = asyncio.get_running_loop().run_in_executor(
                     _ENCODE_EXECUTOR,
                     self._process_and_encode_image,
