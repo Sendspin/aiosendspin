@@ -80,7 +80,6 @@ class PlayerPersistentState:
     muted: bool = False
     buffer_tracker: BufferTracker | None = None
     buffer_capacity_scale: float = 1.0
-    max_duration_us: int = 30_000_000
     disconnect_time_us: int | None = None
     buffer_reset_handle: asyncio.TimerHandle | None = None
     output_delay_ms: int = 0
@@ -985,7 +984,7 @@ class PlayerV1Role(Role):
 
         capacity = int(support.buffer_capacity * state.buffer_capacity_scale)
         capacity = max(1, capacity)
-        max_duration_us = state.max_duration_us
+        max_duration_us = self._client._server.player_max_buffer_duration_ms * 1000  # noqa: SLF001
 
         if state.buffer_tracker is None:
             state.buffer_tracker = BufferTracker(

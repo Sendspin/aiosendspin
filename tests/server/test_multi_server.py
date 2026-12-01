@@ -85,6 +85,7 @@ class _MockServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     languages: tuple[str, ...] | None = None
     allow_noncompliant_clients: bool = True
     pairing_store: ServerPairingStore = field(default_factory=InMemoryServerPairingStore)
@@ -2261,6 +2262,7 @@ class _MockServerWithReclaim:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     _reclaim_calls: list[str] = field(default_factory=list)
 

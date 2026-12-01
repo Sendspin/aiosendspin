@@ -29,6 +29,7 @@ class DummyServer:
     clock: ManualClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def _signal_client_connected(self, client_id: str) -> None:
         pass
