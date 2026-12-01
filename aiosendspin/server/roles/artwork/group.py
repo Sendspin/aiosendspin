@@ -33,6 +33,15 @@ _ENCODE_WORKERS = 2
 _ENCODE_EXECUTOR = ThreadPoolExecutor(
     max_workers=_ENCODE_WORKERS, thread_name_prefix="aiosendspin-artwork"
 )
+# Shared by every group on a loop, so encodes wait here rather than in the executor queue.
+_ENCODE_SLOTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _encode_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if (slots := _ENCODE_SLOTS.get(loop)) is None:
+        slots = _ENCODE_SLOTS[loop] = asyncio.Semaphore(_ENCODE_WORKERS)
+    return slots
 
 
 class ArtworkGroupRole(GroupRole):
@@ -55,7 +64,6 @@ class ArtworkGroupRole(GroupRole):
             WeakKeyDictionary()
         )
         self._replay_tasks: dict[ArtworkRoleProtocol, dict[int, asyncio.Task[None]]] = {}
-        self._encode_slots = asyncio.Semaphore(_ENCODE_WORKERS)
 
     def on_member_join(self, role: Role) -> None:
         """Send current artwork to newly joined member."""
@@ -149,7 +157,7 @@ class ArtworkGroupRole(GroupRole):
             assert channel_config.height is not None
             assert channel_config.format is not None
             # Copy only once a worker is free, so replaced replays leave no copies queued.
-            async with self._encode_slots:
+            async with _encode_slots():
                 encoded = asyncio.get_running_loop().run_in_executor(
                     _ENCODE_EXECUTOR,
                     self._process_and_encode_image,

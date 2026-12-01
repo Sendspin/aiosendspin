@@ -456,6 +456,39 @@ async def test_replays_waiting_for_a_worker_copy_nothing(
 
 
 @pytest.mark.asyncio
+async def test_groups_share_the_encode_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A group whose encode waits for another group's workers copies nothing yet."""
+    image = _image(1)
+    roles = [ArtworkGroupRole(_make_scheduling_group()[0]) for _ in range(2)]
+    for agr in roles:
+        await agr.set_album_artwork(image)
+    copies = 0
+    copy = image.copy
+
+    def _counted_copy() -> Image.Image:
+        nonlocal copies
+        copies += 1
+        return copy()
+
+    monkeypatch.setattr(image, "copy", _counted_copy)
+    releases = [_gate_encoding(agr, monkeypatch) for agr in roles]
+    busy, waiting = roles
+    for member in (_Member(), _Member()):
+        busy.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    member = _Member()
+    waiting.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    copies_while_busy = copies
+    for release in releases:
+        release.set()
+    await _settle()
+
+    assert copies_while_busy == 2
+    assert member.sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
 async def test_encode_failing_after_its_replay_left_is_logged(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
