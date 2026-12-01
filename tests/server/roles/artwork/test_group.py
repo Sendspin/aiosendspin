@@ -421,35 +421,38 @@ async def test_encodes_for_many_members_run_two_at_a_time(
 
 
 @pytest.mark.asyncio
-async def test_replay_cancelled_while_queued_is_never_encoded(
+async def test_replays_waiting_for_a_worker_copy_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A member leaving while its encode waits for a worker frees that worker slot."""
+    """Replays replaced while both workers are busy never copy the image."""
     group, _clock = _make_scheduling_group()
     agr = ArtworkGroupRole(group)
-    await agr.set_album_artwork(_image(1))
+    image = _image(1)
+    await agr.set_album_artwork(image)
+    copies = 0
+    copy = image.copy
+
+    def _counted_copy() -> Image.Image:
+        nonlocal copies
+        copies += 1
+        return copy()
+
+    monkeypatch.setattr(image, "copy", _counted_copy)
     release = _gate_encoding(agr, monkeypatch)
-    gated = agr._process_and_encode_image  # noqa: SLF001
-    encodes = 0
-
-    def _counted(*args: Any) -> bytes:
-        nonlocal encodes
-        encodes += 1
-        return gated(*args)
-
-    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
-    members = [_Member() for _ in range(3)]
-    for member in members:
+    for member in (_Member(), _Member()):
         agr.subscribe(member)  # type: ignore[arg-type]
     await _settle()
+    waiting = _Member()
 
-    agr.unsubscribe(members[2])  # type: ignore[arg-type]
-    await _settle()
+    for _ in range(5):
+        agr.send_current_artwork(waiting)  # type: ignore[arg-type]
+        await _settle()
+    copies_while_busy = copies
     release.set()
     await _settle()
 
-    assert encodes == 2
-    assert members[2].sent == []
+    assert copies_while_busy == 2
+    assert waiting.sent == [(1, 1_000_000)]
 
 
 @pytest.mark.asyncio

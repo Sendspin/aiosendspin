@@ -29,7 +29,10 @@ logger = logging.getLogger(__name__)
 
 # Bounded so many clients can't run more encodes at once, and kept off the loop's default
 # executor that the application uses.
-_ENCODE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aiosendspin-artwork")
+_ENCODE_WORKERS = 2
+_ENCODE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ENCODE_WORKERS, thread_name_prefix="aiosendspin-artwork"
+)
 
 
 class ArtworkGroupRole(GroupRole):
@@ -52,6 +55,7 @@ class ArtworkGroupRole(GroupRole):
             WeakKeyDictionary()
         )
         self._replay_tasks: dict[ArtworkRoleProtocol, dict[int, asyncio.Task[None]]] = {}
+        self._encode_slots = asyncio.Semaphore(_ENCODE_WORKERS)
 
     def on_member_join(self, role: Role) -> None:
         """Send current artwork to newly joined member."""
@@ -144,25 +148,26 @@ class ArtworkGroupRole(GroupRole):
             assert channel_config.width is not None
             assert channel_config.height is not None
             assert channel_config.format is not None
-            job = _ENCODE_EXECUTOR.submit(
-                self._process_and_encode_image,
-                # Pillow images are not safe to share across concurrent encode tasks.
-                image.copy(),
-                channel_config.width,
-                channel_config.height,
-                channel_config.format,
-            )
-            encoded = asyncio.wrap_future(job)
-            try:
-                img_data = await asyncio.shield(encoded)
-            except asyncio.CancelledError:
-                # Hold the send lock until a started encode ends, so a replaced replay never
-                # queues a second image copy for the channel.
-                if not job.cancel():
+            # Copy only once a worker is free, so replaced replays leave no copies queued.
+            async with self._encode_slots:
+                encoded = asyncio.get_running_loop().run_in_executor(
+                    _ENCODE_EXECUTOR,
+                    self._process_and_encode_image,
+                    # Pillow images are not safe to share across concurrent encode tasks.
+                    image.copy(),
+                    channel_config.width,
+                    channel_config.height,
+                    channel_config.format,
+                )
+                try:
+                    img_data = await asyncio.shield(encoded)
+                except asyncio.CancelledError:
+                    # Hold the send lock until the encode ends, so a replaced replay never
+                    # queues a second image copy for the channel.
                     await asyncio.wait([encoded])
                     if (exc := encoded.exception()) is not None:
                         logger.debug("Artwork encode failed after it was replaced", exc_info=exc)
-                raise
+                    raise
             current = role.get_channel_configs().get(channel)
             if current is None or _encoding(current) != _encoding(channel_config):
                 # Reconfigured while encoding; the new configuration triggers its own send.
