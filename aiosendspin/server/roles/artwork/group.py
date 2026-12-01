@@ -27,9 +27,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Kept apart from the default executor so encodes don't queue ahead of audio work, and
-# bounded so many clients can't run more encodes at once.
-_ENCODE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sendspin-artwork")
+# Bounded so many clients can't run more encodes at once, and kept off the loop's default
+# executor that the application uses.
+_ENCODE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aiosendspin-artwork")
 
 
 class ArtworkGroupRole(GroupRole):
