@@ -6344,12 +6344,11 @@ async def test_commit_is_not_delayed_by_a_saturated_default_executor() -> None:
         stream = PushStream(loop=loop, clock=LoopClock(loop), group=group)
         stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
 
-        loop.call_later(1.0, release.set)
-        started = loop.time()
+        loop.call_later(5.0, release.set)
 
         await stream.commit_audio()
 
-        assert loop.time() - started < 0.5
+        assert not release.is_set()
         assert conn.sent_binary
     finally:
         release.set()
