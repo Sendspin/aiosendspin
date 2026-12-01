@@ -176,8 +176,7 @@ class ArtworkGroupRole(GroupRole):
                     if (exc := encoded.exception()) is not None:
                         logger.debug("Artwork encode failed after it was replaced", exc_info=exc)
                     raise
-            current = role.get_channel_configs().get(channel)
-            if current is None or _encoding(current) != _encoding(channel_config):
+            if not _still_streamed(role, channel, channel_config):
                 # Reconfigured while encoding; the new configuration triggers its own send.
                 return
             role.send_artwork(channel, img_data, timestamp_us)
@@ -401,3 +400,9 @@ def _forget_task(
 def _encoding(channel: ArtworkChannel) -> tuple[object, ...]:
     """Return the fields an encoded image depends on."""
     return (channel.source, channel.format, channel.width, channel.height)
+
+
+def _still_streamed(role: ArtworkRoleProtocol, channel: int, config: ArtworkChannel) -> bool:
+    """Return whether the role still streams the channel with the encoding of `config`."""
+    current = role.get_channel_configs().get(channel)
+    return current is not None and _encoding(current) == _encoding(config)
