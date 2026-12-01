@@ -236,7 +236,7 @@ class SendspinServer:
     _pending_connections: set[SendspinConnection]
     """Incoming connections that have not finished their handshake/message loop yet."""
 
-    def __init__(  # noqa: PLR0915
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         loop: asyncio.AbstractEventLoop,
         identity: Identity,
@@ -249,6 +249,7 @@ class SendspinServer:
         languages: Sequence[str] | None = None,
         clock: Clock | None = None,
         player_max_buffer_duration_ms: int = 30_000,
+        artwork_max_side_px: int = 4096,
     ) -> None:
         """Initialize a Sendspin server instance.
 
@@ -272,11 +273,14 @@ class SendspinServer:
             clock: Clock source, or None for the default monotonic clock.
             player_max_buffer_duration_ms: Maximum duration of audio, in milliseconds, the server
                 buffers ahead on each player, within the player's ``buffer_capacity``.
+            artwork_max_side_px: Largest width or height, in pixels, of the artwork the server
+                encodes. Larger artwork channels are scaled down to fit, keeping their aspect ratio.
 
         Raises:
             TypeError: If ``languages`` is a single string rather than a sequence of tags.
             ValueError: If ``languages`` is empty or contains a blank tag, or if
-                ``player_max_buffer_duration_ms`` is not positive.
+                ``player_max_buffer_duration_ms`` is not positive, or if
+                ``artwork_max_side_px`` is below the 512 pixels the spec requires.
         """
         if languages is not None:
             if isinstance(languages, str):
@@ -294,6 +298,9 @@ class SendspinServer:
                 f"got {player_max_buffer_duration_ms}"
             )
             raise ValueError(msg)
+        if artwork_max_side_px < 512:
+            msg = f"artwork_max_side_px must be at least 512, got {artwork_max_side_px}"
+            raise ValueError(msg)
         self._loop = loop
         self._identity = identity
         self._id = identity.peer_id
@@ -309,6 +316,7 @@ class SendspinServer:
         self._allow_unencrypted = allow_unencrypted
         self._allow_noncompliant_clients = allow_noncompliant_clients
         self._player_max_buffer_duration_ms = player_max_buffer_duration_ms
+        self._artwork_max_side_px = artwork_max_side_px
         if allow_unencrypted and not allow_noncompliant_clients:
             logger.warning(
                 "allow_unencrypted has no effect: allow_noncompliant_clients=False "
@@ -412,6 +420,11 @@ class SendspinServer:
     def player_max_buffer_duration_ms(self) -> int:
         """Maximum duration of audio, in milliseconds, the server buffers ahead on each player."""
         return self._player_max_buffer_duration_ms
+
+    @property
+    def artwork_max_side_px(self) -> int:
+        """Largest width or height, in pixels, of the artwork the server encodes."""
+        return self._artwork_max_side_px
 
     @property
     def name(self) -> str:

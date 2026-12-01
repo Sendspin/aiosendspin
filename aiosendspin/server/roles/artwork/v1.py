@@ -9,6 +9,8 @@ This role handles artwork binary streaming to display clients:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import time
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -34,7 +36,7 @@ from aiosendspin.models.core import (
 from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.roles.artwork.group import ArtworkGroupRole
 from aiosendspin.server.roles.base import Role
-from aiosendspin.util import create_task
+from aiosendspin.util import WARN_INTERVAL_S, create_task
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
@@ -78,6 +80,7 @@ class ArtworkV1Role(Role):
         self._scheduled_announced: set[int] = set()
         self._transfer_task: asyncio.Task[None] | None = None
         self._queue_changed = asyncio.Event()
+        self._last_oversized_log_s: float | None = None
 
     @property
     def role_id(self) -> str:
@@ -328,6 +331,7 @@ class ArtworkV1Role(Role):
 
     def _apply_channels(self, channels: list[ArtworkChannel]) -> None:
         """Stream `channels`, re-announcing the stream when its configuration changed."""
+        channels = self._cap_oversized(channels)
         if not self._client.available:
             # Kept for the stream that starts once the client is available.
             self._channels = channels
@@ -350,6 +354,39 @@ class ArtworkV1Role(Role):
 
         self._channels = channels
         self._start_stream()
+
+    def _cap_oversized(self, channels: list[ArtworkChannel]) -> list[ArtworkChannel]:
+        """Scale channels larger than the server's `artwork_max_side_px` down to fit."""
+        max_side = self._client._server.artwork_max_side_px  # noqa: SLF001
+        oversized = [
+            channel_num
+            for channel_num, channel in enumerate(channels)
+            if channel.source is not ArtworkSource.NONE
+            and max(channel.width or 0, channel.height or 0) > max_side
+        ]
+        if not oversized:
+            return channels
+        now_s = time.monotonic()
+        last_log_s = self._last_oversized_log_s
+        if last_log_s is None or now_s - last_log_s >= WARN_INTERVAL_S:
+            self._client._logger.warning(  # noqa: SLF001
+                "Capping artwork channels %s to %d pixels per side",
+                oversized,
+                max_side,
+            )
+            self._last_oversized_log_s = now_s
+        capped = list(channels)
+        for channel_num in oversized:
+            channel = channels[channel_num]
+            assert channel.width is not None
+            assert channel.height is not None
+            scale = max_side / max(channel.width, channel.height)
+            capped[channel_num] = dataclasses.replace(
+                channel,
+                width=max(1, round(channel.width * scale)),
+                height=max(1, round(channel.height * scale)),
+            )
+        return capped
 
     def _start_stream(self) -> None:
         """Send stream/start for the current channels, then their current images."""

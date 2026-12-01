@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from PIL import Image
 
@@ -25,6 +26,24 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Bounded so many clients can't run more encodes at once, and kept off the loop's default
+# executor that the application uses.
+_ENCODE_WORKERS = 2
+_ENCODE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ENCODE_WORKERS, thread_name_prefix="aiosendspin-artwork"
+)
+# Shared by every group on a loop, so encodes wait here rather than in the executor queue.
+_ENCODE_SLOTS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakValueDictionary()
+)
+
+
+def _encode_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if (slots := _ENCODE_SLOTS.get(loop)) is None:
+        slots = _ENCODE_SLOTS[loop] = asyncio.Semaphore(_ENCODE_WORKERS)
+    return slots
 
 
 class ArtworkGroupRole(GroupRole):
@@ -139,16 +158,29 @@ class ArtworkGroupRole(GroupRole):
             assert channel_config.width is not None
             assert channel_config.height is not None
             assert channel_config.format is not None
-            img_data = await asyncio.to_thread(
-                self._process_and_encode_image,
-                # Pillow images are not safe to share across concurrent encode tasks.
-                image.copy(),
-                channel_config.width,
-                channel_config.height,
-                channel_config.format,
-            )
-            current = role.get_channel_configs().get(channel)
-            if current is None or _encoding(current) != _encoding(channel_config):
+            # Copy only once a worker is free, so replaced replays leave no copies queued.
+            async with _encode_slots():
+                if not _still_streamed(role, channel, channel_config):
+                    return
+                encoded = asyncio.get_running_loop().run_in_executor(
+                    _ENCODE_EXECUTOR,
+                    self._process_and_encode_image,
+                    # Pillow images are not safe to share across concurrent encode tasks.
+                    image.copy(),
+                    channel_config.width,
+                    channel_config.height,
+                    channel_config.format,
+                )
+                try:
+                    img_data = await asyncio.shield(encoded)
+                except asyncio.CancelledError:
+                    # Hold the send lock until the encode ends, so a replaced replay never
+                    # queues a second image copy for the channel.
+                    await asyncio.wait([encoded])
+                    if (exc := encoded.exception()) is not None:
+                        logger.debug("Artwork encode failed after it was replaced", exc_info=exc)
+                    raise
+            if not _still_streamed(role, channel, channel_config):
                 # Reconfigured while encoding; the new configuration triggers its own send.
                 return
             role.send_artwork(channel, img_data, timestamp_us)
@@ -315,10 +347,10 @@ class ArtworkGroupRole(GroupRole):
 
         if image_aspect > target_aspect:
             new_width = target_width
-            new_height = int(target_width / image_aspect)
+            new_height = max(1, int(target_width / image_aspect))
         else:
             new_height = target_height
-            new_width = int(target_height * image_aspect)
+            new_width = max(1, int(target_height * image_aspect))
 
         resized = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
         letterboxed = Image.new("RGB", (target_width, target_height), (0, 0, 0))
@@ -372,3 +404,9 @@ def _forget_task(
 def _encoding(channel: ArtworkChannel) -> tuple[object, ...]:
     """Return the fields an encoded image depends on."""
     return (channel.source, channel.format, channel.width, channel.height)
+
+
+def _still_streamed(role: ArtworkRoleProtocol, channel: int, config: ArtworkChannel) -> bool:
+    """Return whether the role still streams the channel with the encoding of `config`."""
+    current = role.get_channel_configs().get(channel)
+    return current is not None and _encoding(current) == _encoding(config)

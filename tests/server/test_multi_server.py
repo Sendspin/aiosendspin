@@ -86,6 +86,7 @@ class _MockServer:
     id: str = "srv"
     name: str = "server"
     player_max_buffer_duration_ms: int = 30_000
+    artwork_max_side_px: int = 4096
     languages: tuple[str, ...] | None = None
     allow_noncompliant_clients: bool = True
     pairing_store: ServerPairingStore = field(default_factory=InMemoryServerPairingStore)

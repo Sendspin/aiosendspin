@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import weakref
 from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock
@@ -16,7 +18,7 @@ from aiosendspin.models import BINARY_HEADER_SIZE
 from aiosendspin.models.artwork import ArtworkChannel, ClientHelloArtworkSupport
 from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.roles.artwork.events import ArtworkClearedEvent, ArtworkUpdatedEvent
-from aiosendspin.server.roles.artwork.group import ArtworkGroupRole
+from aiosendspin.server.roles.artwork.group import ArtworkGroupRole, _encode_slots
 from aiosendspin.server.roles.artwork.v1 import ArtworkV1Role
 
 
@@ -76,6 +78,17 @@ def test_encode_letterboxes_to_the_declared_dimensions() -> None:
         assert decoded.convert("RGB").getpixel((0, 0)) == (0, 0, 0)
 
 
+def test_encode_fits_a_wide_image_into_a_one_pixel_channel() -> None:
+    """A fitted side that rounds below one pixel is kept at one."""
+    agr = ArtworkGroupRole(_make_group_stub())
+    image = Image.new("RGB", (3, 2), (255, 0, 0))
+
+    encoded = agr._process_and_encode_image(image, 1, 1, PictureFormat.PNG)  # noqa: SLF001
+
+    with Image.open(BytesIO(encoded)) as decoded:
+        assert decoded.size == (1, 1)
+
+
 # DEPRECATED(spec-pr-168): remove in aiosendspin <version>
 def test_encode_still_supports_bmp() -> None:
     """A client declaring the removed 'bmp' format still gets a BMP image."""
@@ -98,10 +111,11 @@ class _Member:
 
     def __init__(self, *, can_cancel: bool = True) -> None:
         self.sent: list[tuple[int | None, int] | tuple[str]] = []
+        self.channels = {0: _CHANNEL}
         self._can_cancel = can_cancel
 
     def get_channel_configs(self) -> dict[int, ArtworkChannel]:
-        return {0: _CHANNEL}
+        return self.channels
 
     def send_artwork(self, _channel: int, image_data: bytes, timestamp_us: int) -> None:
         with Image.open(BytesIO(image_data)) as image:
@@ -306,6 +320,7 @@ async def test_replacing_scheduled_artwork_restates_current_for_single_message_c
     client = MagicMock()
     client.info.artwork_support = ClientHelloArtworkSupport(channels=[_CHANNEL])
     client._server.clock = clock  # noqa: SLF001
+    client._server.artwork_max_side_px = 4096  # noqa: SLF001
     client.group.group_role.return_value = agr
     legacy_sent: list[tuple[int | None, int]] = []
 
@@ -336,3 +351,231 @@ async def test_replacing_scheduled_artwork_restates_current_for_single_message_c
     await _settle()
     assert legacy_sent[3:] == [(3, far_us)]
     legacy.on_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_replaced_replays_copy_one_image_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replay replaced while encoding keeps the next one from copying the image until done."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    image = _image(1)
+    await agr.set_album_artwork(image)
+    copies = 0
+    copy = image.copy
+
+    def _counted_copy() -> Image.Image:
+        nonlocal copies
+        copies += 1
+        return copy()
+
+    monkeypatch.setattr(image, "copy", _counted_copy)
+    member = _Member()
+    release = _gate_encoding(agr, monkeypatch)
+
+    for _ in range(5):
+        agr.send_current_artwork(member)  # type: ignore[arg-type]
+        await _settle()
+    copies_while_encoding = copies
+    release.set()
+    await _settle()
+
+    assert copies_while_encoding == 1
+    assert member.sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
+async def test_encodes_for_many_members_run_two_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Members joining together never have more than two encodes running at once."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    release = threading.Event()
+    counter = threading.Lock()
+    running = 0
+    peak = 0
+    encode = agr._process_and_encode_image  # noqa: SLF001
+
+    def _counted(*args: Any) -> bytes:
+        nonlocal running, peak
+        with counter:
+            running += 1
+            peak = max(peak, running)
+        release.wait(5)
+        with counter:
+            running -= 1
+        return encode(*args)
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
+    members = [_Member() for _ in range(3)]
+
+    for member in members:
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    release.set()
+    await _settle()
+
+    assert peak <= 2
+    assert all(member.sent == [(1, 1_000_000)] for member in members)
+
+
+@pytest.mark.asyncio
+async def test_replays_waiting_for_a_worker_copy_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replays replaced while both workers are busy never copy the image."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    image = _image(1)
+    await agr.set_album_artwork(image)
+    copies = 0
+    copy = image.copy
+
+    def _counted_copy() -> Image.Image:
+        nonlocal copies
+        copies += 1
+        return copy()
+
+    monkeypatch.setattr(image, "copy", _counted_copy)
+    release = _gate_encoding(agr, monkeypatch)
+    for member in (_Member(), _Member()):
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    waiting = _Member()
+
+    for _ in range(5):
+        agr.send_current_artwork(waiting)  # type: ignore[arg-type]
+        await _settle()
+    copies_while_busy = copies
+    release.set()
+    await _settle()
+
+    assert copies_while_busy == 2
+    assert waiting.sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
+async def test_groups_share_the_encode_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A group whose encode waits for another group's workers copies nothing yet."""
+    image = _image(1)
+    roles = [ArtworkGroupRole(_make_scheduling_group()[0]) for _ in range(2)]
+    for agr in roles:
+        await agr.set_album_artwork(image)
+    copies = 0
+    copy = image.copy
+
+    def _counted_copy() -> Image.Image:
+        nonlocal copies
+        copies += 1
+        return copy()
+
+    monkeypatch.setattr(image, "copy", _counted_copy)
+    releases = [_gate_encoding(agr, monkeypatch) for agr in roles]
+    busy, waiting = roles
+    for member in (_Member(), _Member()):
+        busy.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    member = _Member()
+    waiting.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    copies_while_busy = copies
+    for release in releases:
+        release.set()
+    await _settle()
+
+    assert copies_while_busy == 2
+    assert member.sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
+async def test_encode_failing_after_its_replay_left_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An encode that fails after its member left is logged, not left unretrieved."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    started = threading.Event()
+    release = threading.Event()
+
+    def _failing(*_: Any) -> bytes:
+        started.set()
+        release.wait(5)
+        raise ValueError("encode failed")
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _failing)
+    member = _Member()
+    agr.subscribe(member)  # type: ignore[arg-type]
+    assert await asyncio.to_thread(started.wait, 5)
+
+    with caplog.at_level("DEBUG"):
+        agr.unsubscribe(member)  # type: ignore[arg-type]
+        await _settle()
+        release.set()
+        await _settle()
+        gc.collect()
+
+    failures = [record for record in caplog.records if record.exc_info]
+    assert [record.name for record in failures] == ["aiosendspin.server.roles.artwork.group"]
+
+
+@pytest.mark.asyncio
+async def test_encode_waiting_for_a_worker_skips_a_disabled_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A channel turned off while its encode waits for a worker is never encoded."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    encodes = 0
+    encode = agr._process_and_encode_image  # noqa: SLF001
+
+    def _counted(*args: Any) -> bytes:
+        nonlocal encodes
+        encodes += 1
+        return encode(*args)
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
+    release = _gate_encoding(agr, monkeypatch)
+    for member in (_Member(), _Member()):
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+    waiting = _Member()
+    agr.subscribe(waiting)  # type: ignore[arg-type]
+    await _settle()
+
+    waiting.channels = {}
+    release.set()
+    await _settle()
+
+    assert encodes == 2
+    assert waiting.sent == []
+
+
+def test_a_loop_whose_encodes_waited_is_freed_once_closed() -> None:
+    """The shared encode limit does not keep a closed event loop alive."""
+
+    async def _wait_for_a_slot() -> None:
+        slots = _encode_slots()
+        held = 0
+        while not slots.locked():
+            await slots.acquire()
+            held += 1
+        waiter = asyncio.ensure_future(slots.acquire())
+        await asyncio.sleep(0)
+        for _ in range(held):
+            slots.release()
+        await waiter
+        slots.release()
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_wait_for_a_slot())
+    loop.close()
+    freed = weakref.ref(loop)
+    del loop
+    gc.collect()
+
+    assert freed() is None
