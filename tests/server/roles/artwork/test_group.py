@@ -318,6 +318,7 @@ async def test_replacing_scheduled_artwork_restates_current_for_single_message_c
     client = MagicMock()
     client.info.artwork_support = ClientHelloArtworkSupport(channels=[_CHANNEL])
     client._server.clock = clock  # noqa: SLF001
+    client._server.artwork_max_side_px = 4096  # noqa: SLF001
     client.group.group_role.return_value = agr
     legacy_sent: list[tuple[int | None, int]] = []
 

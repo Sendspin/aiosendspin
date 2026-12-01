@@ -42,8 +42,6 @@ if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
 
 MAX_ARTWORK_CHANNELS = 4
-# Channels wider or taller than this are scaled down to fit.
-MAX_ARTWORK_SIDE = 4096
 # A scheduled image is announced at most this long before its timestamp.
 MAX_ANNOUNCE_LEAD_US = 20_000_000
 
@@ -358,12 +356,13 @@ class ArtworkV1Role(Role):
         self._start_stream()
 
     def _cap_oversized(self, channels: list[ArtworkChannel]) -> list[ArtworkChannel]:
-        """Scale channels larger than `MAX_ARTWORK_SIDE` down, keeping their aspect ratio."""
+        """Scale channels larger than the server's `artwork_max_side_px` down to fit."""
+        max_side = self._client._server.artwork_max_side_px  # noqa: SLF001
         oversized = [
             channel_num
             for channel_num, channel in enumerate(channels)
             if channel.source is not ArtworkSource.NONE
-            and max(channel.width or 0, channel.height or 0) > MAX_ARTWORK_SIDE
+            and max(channel.width or 0, channel.height or 0) > max_side
         ]
         if not oversized:
             return channels
@@ -373,7 +372,7 @@ class ArtworkV1Role(Role):
             self._client._logger.warning(  # noqa: SLF001
                 "Capping artwork channels %s to %d pixels per side",
                 oversized,
-                MAX_ARTWORK_SIDE,
+                max_side,
             )
             self._last_oversized_log_s = now_s
         capped = list(channels)
@@ -381,7 +380,7 @@ class ArtworkV1Role(Role):
             channel = channels[channel_num]
             assert channel.width is not None
             assert channel.height is not None
-            scale = MAX_ARTWORK_SIDE / max(channel.width, channel.height)
+            scale = max_side / max(channel.width, channel.height)
             capped[channel_num] = dataclasses.replace(
                 channel,
                 width=max(1, round(channel.width * scale)),

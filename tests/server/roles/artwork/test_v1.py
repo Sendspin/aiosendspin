@@ -28,11 +28,7 @@ from aiosendspin.models.core import (
 from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.clock import LoopClock, ManualClock
 from aiosendspin.server.roles.artwork.group import ArtworkGroupRole
-from aiosendspin.server.roles.artwork.v1 import (
-    MAX_ANNOUNCE_LEAD_US,
-    MAX_ARTWORK_SIDE,
-    ArtworkV1Role,
-)
+from aiosendspin.server.roles.artwork.v1 import MAX_ANNOUNCE_LEAD_US, ArtworkV1Role
 from aiosendspin.server.roles.scheduled_state import ScheduledRoleState
 
 _NOW_US = 1_000_000
@@ -62,6 +58,7 @@ def _make_client_stub() -> MagicMock:
     client.send_binary = MagicMock(return_value=True)
     client.wait_role_drained = AsyncMock()
     client._server.clock = ManualClock(now_us_value=_NOW_US)  # noqa: SLF001
+    client._server.artwork_max_side_px = 4096  # noqa: SLF001
     client._logger = MagicMock()  # noqa: SLF001
     return client
 
@@ -304,28 +301,21 @@ def test_artwork_state_start_is_followed_by_current_images(
 
 
 def test_artwork_oversized_channel_is_scaled_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A channel above the size limit is streamed at the largest size that fits."""
+    """A channel above the server's size limit is streamed at the largest size that fits."""
     client = _make_client_stub()
+    client._server.artwork_max_side_px = 1024  # noqa: SLF001
     events = _record(client, monkeypatch)
     role = ArtworkV1Role(client=client)
     role.on_connect()
     oversized = ArtworkChannel(
-        source=ArtworkSource.ARTIST,
-        format=PictureFormat.PNG,
-        width=MAX_ARTWORK_SIDE * 2,
-        height=MAX_ARTWORK_SIDE,
+        source=ArtworkSource.ARTIST, format=PictureFormat.PNG, width=2048, height=1024
     )
-    capped_wire = {
-        "source": "artist",
-        "format": "png",
-        "width": MAX_ARTWORK_SIDE,
-        "height": MAX_ARTWORK_SIDE // 2,
-    }
+    capped_wire = {"source": "artist", "format": "png", "width": 1024, "height": 512}
 
     role.on_client_state(_state(_ALBUM, oversized))
 
     assert events == [("start", [_ALBUM_WIRE, capped_wire]), ("image", 0), ("image", 1)]
-    assert role.get_channel_configs()[1].width == MAX_ARTWORK_SIDE
+    assert role.get_channel_configs()[1].width == 1024
     client.flag_noncompliance.assert_not_called()
 
 

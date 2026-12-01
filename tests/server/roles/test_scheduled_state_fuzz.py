@@ -353,6 +353,7 @@ async def _run_artwork_scenario(rng: random.Random) -> None:
     client_stub.info.artwork_support = None
     client_stub.group.group_role.return_value = None
     client_stub._server.clock = clock  # noqa: SLF001
+    client_stub._server.artwork_max_side_px = 4096  # noqa: SLF001
     written = asyncio.Semaphore(0)
 
     async def _wait_drained(_role_family: str) -> None:
