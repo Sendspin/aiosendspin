@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from io import BytesIO
 from typing import Any
@@ -416,3 +417,67 @@ async def test_encodes_for_many_members_run_two_at_a_time(
 
     assert peak <= 2
     assert all(member.sent == [(1, 1_000_000)] for member in members)
+
+
+@pytest.mark.asyncio
+async def test_replay_cancelled_while_queued_is_never_encoded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member leaving while its encode waits for a worker frees that worker slot."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    release = _gate_encoding(agr, monkeypatch)
+    gated = agr._process_and_encode_image  # noqa: SLF001
+    encodes = 0
+
+    def _counted(*args: Any) -> bytes:
+        nonlocal encodes
+        encodes += 1
+        return gated(*args)
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
+    members = [_Member() for _ in range(3)]
+    for member in members:
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+
+    agr.unsubscribe(members[2])  # type: ignore[arg-type]
+    await _settle()
+    release.set()
+    await _settle()
+
+    assert encodes == 2
+    assert members[2].sent == []
+
+
+@pytest.mark.asyncio
+async def test_encode_failing_after_its_replay_left_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An encode that fails after its member left is logged, not left unretrieved."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    started = threading.Event()
+    release = threading.Event()
+
+    def _failing(*_: Any) -> bytes:
+        started.set()
+        release.wait(5)
+        raise ValueError("encode failed")
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _failing)
+    member = _Member()
+    agr.subscribe(member)  # type: ignore[arg-type]
+    assert await asyncio.to_thread(started.wait, 5)
+
+    with caplog.at_level("DEBUG"):
+        agr.unsubscribe(member)  # type: ignore[arg-type]
+        await _settle()
+        release.set()
+        await _settle()
+        gc.collect()
+
+    failures = [record for record in caplog.records if record.exc_info]
+    assert [record.name for record in failures] == ["aiosendspin.server.roles.artwork.group"]
