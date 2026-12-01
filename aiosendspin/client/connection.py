@@ -191,6 +191,9 @@ _VISUALIZATION_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
 _APPLICATION_BINARY_TYPES = range(192, 256)
 
 _GROUP_ID_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+# DEPRECATED(spec-pr-340): remove in aiosendspin <version>
+# Servers on aiosendspin 10.x send `str(uuid.uuid4())` as the group id.
+_LEGACY_GROUP_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 @dataclass(slots=True)
@@ -1789,7 +1792,12 @@ class SendspinConnection:
         self._client._notify_stream_end(ended)  # noqa: SLF001
 
     def _handle_group_update(self, payload: GroupUpdatePayload) -> None:
-        if payload.group_id is not None and not _GROUP_ID_RE.fullmatch(payload.group_id):
+        group_id = payload.group_id
+        if (
+            group_id is not None
+            and not _GROUP_ID_RE.fullmatch(group_id)
+            and not _LEGACY_GROUP_ID_RE.fullmatch(group_id)
+        ):
             self._close_on_protocol_error("group/update group_id is not 43 base64url characters")
             return
         self._group_state = payload
