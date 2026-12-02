@@ -1776,6 +1776,22 @@ async def test_source_signal_survives_reconnect() -> None:
     assert resent[0]["source"] == {"signal": "present"}
 
 
+async def test_source_signal_set_before_activation_is_reported_on_activation() -> None:
+    """A signal set while the source role is inactive goes out with the activation's state."""
+    connection, sent = await _state_connection([], roles=[Roles.SOURCE])
+    client = connection._client  # noqa: SLF001
+    client._admitted_connection = connection  # noqa: SLF001
+    await connection._handle_server_time(_SERVER_TIME, connection.now_us())  # noqa: SLF001
+
+    await client.set_source_signal(SignalState.PRESENT)
+    assert sent == []
+
+    await connection._handle_server_activate(  # noqa: SLF001
+        ServerActivatePayload(activities=[Activity.PLAYBACK], active_roles=[Roles.SOURCE.value])
+    )
+    assert sent[0]["source"] == {"signal": "present"}
+
+
 @pytest.mark.parametrize("role", [Roles.CONTROLLER, Roles.METADATA])
 async def test_stateless_roles_send_initial_state(role: Roles) -> None:
     """A client with only stateless roles active still sends its initial client/state."""
