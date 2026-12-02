@@ -224,6 +224,12 @@ class ClientLevelCommand(Enum):
     SET_NAME = "set_name"
 
 
+class SourceCommand(Enum):
+    """Enum for the commands a source lists in supported_commands, besides start and stop."""
+
+    SET_NAME = "set_name"
+
+
 class MediaCommand(Enum):
     """Enum for Media Commands."""
 

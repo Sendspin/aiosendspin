@@ -41,6 +41,7 @@ __all__ = [
     "SendspinGroup",
     "SendspinServer",
     "SignalState",
+    "SourceNameChangedEvent",
     "SourceSignalChangedEvent",
     "SourceStream",
     "SourceStreamEndedEvent",
@@ -78,6 +79,7 @@ from .roles.player.events import (
     VolumeChangedEvent,
 )
 from .roles.source import (
+    SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStream,
     SourceStreamEndedEvent,

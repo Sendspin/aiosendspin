@@ -17,11 +17,12 @@ from aiosendspin.audio.codecs import (
 from aiosendspin.audio.format import AudioFormat
 from aiosendspin.models.core import ServerCommandMessage, ServerCommandPayload
 from aiosendspin.models.source import SourceCommandPayload
-from aiosendspin.models.types import AudioCodec, BinaryMessageType
+from aiosendspin.models.types import AudioCodec, BinaryMessageType, SourceCommand
 from aiosendspin.server.roles.base import Role
-from aiosendspin.util import WARN_INTERVAL_S
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, WARN_INTERVAL_S, truncate_utf8
 
 from .events import (
+    SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStreamEndedEvent,
     SourceStreamStartedEvent,
@@ -79,6 +80,8 @@ class SourceV1Role(Role):
         self._last_timestamp_us = 0
         self._signal: SignalState | None = None
         self._returning_signal: SignalState | None = None
+        self._name: str | None = None
+        self._supported_commands: list[SourceCommand] = []
         self._decode_error_count = 0
         self._last_decode_error_log_s: float | None = None
         self._unsupported_count = 0
@@ -93,6 +96,16 @@ class SourceV1Role(Role):
     def stream_active(self) -> bool:
         """Whether a stream handle is open for consumers."""
         return self._stream_active
+
+    @property
+    def name(self) -> str | None:
+        """Name of the input as the source reports it, None while it has none."""
+        return self._name
+
+    @property
+    def supported_commands(self) -> list[SourceCommand]:
+        """Commands besides start and stop the server may send on the current connection."""
+        return self._supported_commands
 
     def handles_inbound_binary(self, message_type: int) -> bool:
         """Return whether this role consumes the source audio message type."""
@@ -121,6 +134,7 @@ class SourceV1Role(Role):
         self._start_queued = False
         self._stream_wanted = False
         self._signal = None
+        self._supported_commands = []
 
     def on_deactivate(self) -> None:
         """End any active stream when the role leaves active_roles."""
@@ -129,6 +143,7 @@ class SourceV1Role(Role):
         self._start_queued = False
         self._stream_wanted = False
         self._signal = None
+        self._supported_commands = []
         super().on_deactivate()
 
     def requires_initial_state(self) -> bool:
@@ -181,6 +196,31 @@ class SourceV1Role(Role):
             )
         )
         self._refresh_activities()
+
+    def set_name(self, name: str) -> None:
+        """
+        Name the input, or remove its name with an empty `name`.
+
+        Does nothing unless the source lists `set_name`. The client gets at most 64 bytes of
+        the name in UTF-8.
+        """
+        if SourceCommand.SET_NAME not in self._supported_commands:
+            return
+        if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            logger.debug(
+                "Input name is over %d bytes in UTF-8, the client gets it truncated: %s",
+                FRIENDLY_NAME_MAX_BYTES,
+                name,
+            )
+        self.send_message(
+            ServerCommandMessage(
+                payload=ServerCommandPayload(
+                    source=SourceCommandPayload(
+                        command="set_name", name=truncate_utf8(name, FRIENDLY_NAME_MAX_BYTES)
+                    )
+                )
+            )
+        )
 
     @staticmethod
     def check_client_stream_start(
@@ -420,18 +460,27 @@ class SourceV1Role(Role):
         if was_active:
             self._client._signal_event(SourceStreamEndedEvent())  # noqa: SLF001
 
-    # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
     def client_state_deviations(self, payload: ClientStatePayload) -> list[str]:
-        """Report a source object without the required signal."""
-        if payload.source is not None and payload.source.signal is None:
-            return ["source object omitted the required signal"]
-        return []
+        """Report source object fields that violate the spec."""
+        source = payload.source
+        if source is None:
+            return []
+        reasons: list[str] = []
+        # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
+        if source.signal is None:
+            reasons.append("source object omitted the required signal")
+        if source.name is not None and len(source.name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            reasons.append(f"source object reported a name over {FRIENDLY_NAME_MAX_BYTES} bytes")
+        return reasons
 
     def on_client_state(self, payload: ClientStatePayload) -> None:
-        """Send a queued start the state allows, and surface a signal change."""
+        """Send a queued start the state allows, and surface a signal or name change."""
         source = payload.source
         if source is not None:
             self._source_state_received = True
+            # Applied before any event so listeners gate set_name on it.
+            self._supported_commands = list(source.supported_commands or [])
+            self._apply_name(source.name)
         self._send_queued_start()
         signal = source.signal if source is not None else None
         if payload.available and not self._client.available:
@@ -466,6 +515,14 @@ class SourceV1Role(Role):
     def _refresh_activities(self) -> None:
         if (connection := self._client.connection) is not None:
             connection._refresh_activities()  # noqa: SLF001
+
+    def _apply_name(self, name: str | None) -> None:
+        """Store the reported input name, emitting SourceNameChangedEvent when it changed."""
+        name = truncate_utf8(name, FRIENDLY_NAME_MAX_BYTES) if name else None
+        if name == self._name:
+            return
+        self._name = name
+        self._client._signal_event(SourceNameChangedEvent(name=name))  # noqa: SLF001
 
     def _surface_signal(self, signal: SignalState) -> None:
         """Emit SourceSignalChangedEvent when the signal differs from the last one surfaced."""

@@ -37,6 +37,7 @@ from aiosendspin.models.types import (
     PlayerCommand,
     Roles,
     SignalState,
+    SourceCommand,
 )
 from aiosendspin.models.visualizer import (
     ClientHelloVisualizerSupport,
@@ -78,6 +79,15 @@ def _validate_decodable_formats(player_support: ClientHelloPlayerSupport) -> Non
         raise ValueError(
             f"player_support advertises codecs the SDK cannot decode ({names}); "
             "only PCM and FLAC are supported"
+        )
+
+
+def _warn_if_long_source_name(name: str) -> None:
+    """Warn that servers get an input name over 64 bytes in UTF-8 truncated."""
+    if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+        logger.warning(
+            "Source name is over %d bytes in UTF-8, servers get it truncated",
+            FRIENDLY_NAME_MAX_BYTES,
         )
 
 
@@ -144,6 +154,10 @@ ClientNameCallback = Callable[[str], None]
 # Callback invoked with the new multichannel group, or None once removed, whenever it changes.
 MultichannelGroupCallback = Callable[[MultichannelGroup | None], None]
 
+# Callback invoked with the new input name of the source, or None once removed, whenever it
+# changes.
+SourceNameCallback = Callable[[str | None], None]
+
 # Callback invoked when visualizer frames are received. Beat events are
 # delivered through the same callback as a `VisualizerFrame` carrying
 # only `timestamp_us` + `is_downbeat`.
@@ -173,9 +187,11 @@ class SendspinClient:
       ``client_name``
     - the multichannel group (``set_multichannel_group``):
       ``add_multichannel_group_listener()``, passed back as ``multichannel_group``
+    - the input name of the source (its ``set_name``): ``add_source_name_listener()``,
+      passed back as ``source_name``
 
-    While the client holds a pairing record, it offers ``set_output_delay``, ``set_name``
-    and ``set_multichannel_group`` only on paired sessions.
+    While the client holds a pairing record, it offers ``set_output_delay``, ``set_name``,
+    ``set_multichannel_group`` and the source's ``set_name`` only on paired sessions.
     """
 
     _identity: Identity
@@ -216,6 +232,8 @@ class SendspinClient:
     """Player format preference reported via client/state."""
     _source_signal: SignalState = SignalState.ABSENT
     """Source signal reported via client/state while the source role is active."""
+    _source_name: str | None = None
+    """Input name reported via client/state while the source role is active."""
     _multichannel_group: MultichannelGroup | None = None
     """Multichannel group reported in the client/state player object."""
 
@@ -276,6 +294,8 @@ class SendspinClient:
     """Callbacks invoked when the client name changes."""
     _multichannel_group_callbacks: list[MultichannelGroupCallback]
     """Callbacks invoked when the multichannel group changes."""
+    _source_name_callbacks: list[SourceNameCallback]
+    """Callbacks invoked when the input name of the source changes."""
     _visualizer_callbacks: list[VisualizerCallback]
     """Callbacks invoked when visualizer frames are received (beats included)."""
     _artwork_callbacks: list[ArtworkCallback]
@@ -291,6 +311,8 @@ class SendspinClient:
     """Commands advertised in client/state messages."""
     _client_supported_commands: list[ClientLevelCommand]
     """Client-level commands advertised in client/state messages."""
+    _source_supported_commands: list[SourceCommand]
+    """Source commands besides start and stop advertised in client/state messages."""
 
     def __init__(  # noqa: PLR0913, PLR0915
         self,
@@ -313,6 +335,8 @@ class SendspinClient:
         state_supported_commands: list[PlayerCommand] | None = None,
         client_supported_commands: list[ClientLevelCommand] | None = None,
         multichannel_group: MultichannelGroup | None = None,
+        source_name: str | None = None,
+        source_supported_commands: list[SourceCommand] | None = None,
         pairing_support: PairingSupport | None = None,
         clock: Clock | None = None,
         cipher_suite: NoiseCipherSuite = NoiseCipherSuite.CHACHAPOLY,
@@ -396,6 +420,11 @@ class SendspinClient:
             _check_multichannel_group(multichannel_group)
         self._multichannel_group = multichannel_group
         self._multichannel_group_callbacks = []
+        if source_name is not None:
+            _warn_if_long_source_name(source_name)
+        self._source_name = source_name or None
+        self._source_supported_commands = list(source_supported_commands or [])
+        self._source_name_callbacks = []
 
         self._provisional_connections = set()
         self._open_connections = set()
@@ -900,6 +929,37 @@ class SendspinClient:
         if Roles.SOURCE not in self._roles:
             raise ValueError("SOURCE role is not specified")
         self._source_signal = signal
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_source_state()
+
+    @property
+    def source_name(self) -> str | None:
+        """Input name reported via client/state while the source role is active."""
+        return self._source_name
+
+    @property
+    def source_supported_commands(self) -> list[SourceCommand]:
+        """Source commands besides start and stop advertised in client/state."""
+        return self._source_supported_commands
+
+    async def set_source_name(self, name: str | None) -> None:
+        """Name the input, or remove its name with None, and report it to the server.
+
+        The value is kept across reconnects and reported in every client/state while the
+        source role is active; servers get at most 64 bytes of it in UTF-8.
+
+        Raises ValueError when the SOURCE role is not specified.
+        """
+        if Roles.SOURCE not in self._roles:
+            raise ValueError("SOURCE role is not specified")
+        name = name or None
+        if name is not None:
+            _warn_if_long_source_name(name)
+        if name == self._source_name:
+            return
+        self._source_name = name
+        self._notify_source_name_callback(name)
         connection = self._admitted_connection
         if connection is not None and connection.connected:
             await connection.send_source_state()
@@ -1549,6 +1609,22 @@ class SendspinClient:
             else None
         )
 
+    def add_source_name_listener(self, callback: SourceNameCallback) -> Callable[[], None]:
+        """Add a listener for changes of the input name of the source, local or server-set.
+
+        The callback receives the new name, or None once it is removed. Persist it and pass
+        it back as ``source_name`` on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._source_name_callbacks.append(callback)
+        return lambda: (
+            self._source_name_callbacks.remove(callback)
+            if callback in self._source_name_callbacks
+            else None
+        )
+
     def add_visualizer_listener(self, callback: VisualizerCallback) -> Callable[[], None]:
         """Add a listener for visualizer frame events.
 
@@ -1713,6 +1789,14 @@ class SendspinClient:
                 callback(group)
             except Exception:
                 logger.exception("Error in multichannel group callback %s", callback)
+
+    def _notify_source_name_callback(self, name: str | None) -> None:
+        """Dispatch a change of the input name to the registered listeners."""
+        for callback in list(self._source_name_callbacks):
+            try:
+                callback(name)
+            except Exception:
+                logger.exception("Error in source name callback %s", callback)
 
     def _notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
         """Dispatch visualizer frames to the registered listeners."""

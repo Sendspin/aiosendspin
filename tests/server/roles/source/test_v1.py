@@ -17,8 +17,14 @@ from aiosendspin.models.source import (
     ClientStreamStartSource,
     SourceStatePayload,
 )
-from aiosendspin.models.types import AudioCodec, BinaryMessageType, SignalState
+from aiosendspin.models.types import (
+    AudioCodec,
+    BinaryMessageType,
+    SignalState,
+    SourceCommand,
+)
 from aiosendspin.server.roles.source import (
+    SourceNameChangedEvent,
     SourceSignalChangedEvent,
     SourceStreamEndedEvent,
     SourceStreamStartedEvent,
@@ -1065,3 +1071,128 @@ def test_source_with_a_slightly_fast_clock_keeps_streaming() -> None:
         client._server.clock.advance_us(100_000)  # noqa: SLF001
 
     assert received == 3000
+
+
+def _name_events(client: _FakeClient) -> list[str | None]:
+    return [e.name for e in client.events if isinstance(e, SourceNameChangedEvent)]
+
+
+def _sent_names(client: _FakeClient) -> list[str | None]:
+    return [m.payload.source.name for m in client.sent if m.payload.source.command == "set_name"]
+
+
+def _named_state(
+    name: str | None, commands: list[SourceCommand] | None = None
+) -> ClientStatePayload:
+    return ClientStatePayload(
+        available=True,
+        source=SourceStatePayload(
+            signal=SignalState.ABSENT, supported_commands=commands, name=name
+        ),
+    )
+
+
+def test_reported_input_name_and_commands_are_kept_with_one_event_per_change() -> None:
+    """The reported name and commands are stored; the name surfaces once per change."""
+    role, client = _connected_role()
+
+    role.on_client_state(_named_state("Record player", [SourceCommand.SET_NAME]))
+    role.on_client_state(_named_state("Record player", [SourceCommand.SET_NAME]))
+
+    assert role.name == "Record player"
+    assert role.supported_commands == [SourceCommand.SET_NAME]
+    assert _name_events(client) == ["Record player"]
+
+
+def test_absent_name_and_commands_mean_none() -> None:
+    """A source object without a name or commands reports an unnamed input that accepts none."""
+    role, client = _connected_role()
+    role.on_client_state(_named_state("Record player", [SourceCommand.SET_NAME]))
+
+    role.on_client_state(_named_state(None))
+
+    assert role.name is None
+    assert role.supported_commands == []
+    assert _name_events(client) == ["Record player", None]
+
+
+def test_client_state_without_source_object_keeps_the_name() -> None:
+    """A client/state without a source object leaves the name and commands unchanged."""
+    role, _ = _connected_role()
+    role.on_client_state(_named_state("Record player", [SourceCommand.SET_NAME]))
+
+    role.on_client_state(ClientStatePayload(available=True))
+
+    assert role.name == "Record player"
+    assert role.supported_commands == [SourceCommand.SET_NAME]
+
+
+def test_empty_reported_name_counts_as_no_name() -> None:
+    """A reported empty name is an input without a name."""
+    role, client = _connected_role()
+
+    role.on_client_state(_named_state(""))
+
+    assert role.name is None
+    assert _name_events(client) == []
+
+
+def test_overlong_reported_name_is_flagged_and_truncated() -> None:
+    """A reported name over 64 UTF-8 bytes is flagged and kept to 64 bytes."""
+    role, client = _connected_role()
+    state = _named_state("é" * 40)
+
+    reasons = role.client_state_deviations(state)
+    role.on_client_state(state)
+
+    assert reasons == ["source object reported a name over 64 bytes"]
+    assert role.name == "é" * 32
+    assert _name_events(client) == ["é" * 32]
+
+
+def test_unknown_source_command_is_not_flagged() -> None:
+    """An unknown source command is ignored without a deviation."""
+    role, _ = _connected_role()
+    state = ClientStatePayload.from_dict(
+        {"available": True, "source": {"signal": "absent", "supported_commands": ["rewind"]}}
+    )
+
+    assert role.client_state_deviations(state) == []
+    role.on_client_state(state)
+    assert role.supported_commands == []
+
+
+def test_set_name_sends_the_command_when_listed() -> None:
+    """set_name sends the new name, cut to 64 UTF-8 bytes, to a source that lists it."""
+    role, client = _connected_role()
+    role.on_client_state(_named_state(None, [SourceCommand.SET_NAME]))
+
+    role.set_name("Record player")
+    role.set_name("a" + "é" * 40)
+    role.set_name("")
+
+    assert _sent_names(client) == ["Record player", "a" + "é" * 31, ""]
+
+
+def test_set_name_does_nothing_unless_listed() -> None:
+    """set_name sends nothing to a source that does not list it."""
+    role, client = _connected_role()
+    role.on_client_state(_named_state("Optical"))
+
+    role.set_name("Record player")
+
+    assert _sent_names(client) == []
+
+
+@pytest.mark.parametrize("teardown", ["on_disconnect", "on_deactivate"])
+def test_listed_commands_end_with_the_connection(teardown: str) -> None:
+    """A disconnect or deactivation clears the commands until the next source object."""
+    role, client = _connected_role()
+    role.on_client_state(_named_state("Record player", [SourceCommand.SET_NAME]))
+
+    getattr(role, teardown)()
+    role.set_name("Den")
+
+    assert role.supported_commands == []
+    assert role.name == "Record player"
+    assert _sent_names(client) == []

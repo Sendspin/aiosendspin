@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .base import SendspinConfig, SendspinModel
-from .types import AudioCodec, ClientMessage, SignalState
+from .base import SendspinConfig, SendspinModel, split_enum_values
+from .types import AudioCodec, ClientMessage, SignalState, SourceCommand
 
 
 # DEPRECATED(spec-pr-335): remove in aiosendspin <version>
@@ -62,6 +62,21 @@ class SourceStatePayload(SendspinModel):
 
     signal: SignalState | None = None
     """Whether the source has input audio to offer."""
+    supported_commands: list[SourceCommand] | None = None
+    """Commands the source accepts besides start and stop, absent when it accepts none.
+
+    Commands this implementation does not recognize are dropped during parse.
+    """
+    name: str | None = None
+    """Name of the input, at most 64 bytes in UTF-8, absent while the input has no name."""
+
+    @classmethod
+    def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
+        """Drop supported commands this implementation does not recognize."""
+        if "supported_commands" not in d:
+            return super().__pre_deserialize__(d)
+        commands, _ = split_enum_values(d["supported_commands"], SourceCommand)
+        return super().__pre_deserialize__(d | {"supported_commands": commands})
 
     class Config(SendspinConfig):
         """Config for parsing json messages."""
@@ -74,8 +89,19 @@ class SourceStatePayload(SendspinModel):
 class SourceCommandPayload(SendspinModel):
     """Source object in server/command message (server-requested streaming change)."""
 
-    command: Literal["start", "stop"]
-    """'start' requests the source begin streaming, 'stop' requests it stop."""
+    command: Literal["start", "stop", "set_name"]
+    """'start' requests the source begin streaming, 'stop' requests it stop, 'set_name' names
+    the input."""
+    name: str | None = None
+    """New name of the input, only set if command is set_name; an empty name removes it."""
+
+    def __post_init__(self) -> None:
+        """Validate command consistency."""
+        if self.command == "set_name":
+            if self.name is None:
+                raise ValueError("name must be provided when command is 'set_name'")
+        elif self.name is not None:
+            raise ValueError(f"name should not be provided for command '{self.command}'")
 
     class Config(SendspinConfig):
         """Config for parsing json messages."""
