@@ -159,20 +159,25 @@ async def test_server_hello_records_accepted_source_codecs(
 
 
 async def _connection(
-    category: PskCategory, *, unpaired_access: bool = False, **client_kwargs: Any
+    category: PskCategory,
+    *,
+    unpaired_access: bool = False,
+    client: SendspinClient | None = None,
+    **client_kwargs: Any,
 ) -> SendspinConnection:
-    store = InMemoryClientPairingStore()
-    await store.store_pairing_config(
-        replace(await store.get_pairing_config(), unpaired_access_enabled=unpaired_access)
-    )
-    client_kwargs.setdefault("roles", [Roles.PLAYER, Roles.ARTWORK])
-    client = make_sdk_client(
-        client_name="Test Client",
-        player_support=_player_support(),
-        artwork_state=_artwork_state(),
-        pairing_store=store,
-        **client_kwargs,
-    )
+    if client is None:
+        store = InMemoryClientPairingStore()
+        await store.store_pairing_config(
+            replace(await store.get_pairing_config(), unpaired_access_enabled=unpaired_access)
+        )
+        client_kwargs.setdefault("roles", [Roles.PLAYER, Roles.ARTWORK])
+        client = make_sdk_client(
+            client_name="Test Client",
+            player_support=_player_support(),
+            artwork_state=_artwork_state(),
+            pairing_store=store,
+            **client_kwargs,
+        )
     connection = SendspinConnection(client)
     psk = generate_psk()
     connection._noise_psk = ResolvedPsk(  # noqa: SLF001
@@ -1754,14 +1759,21 @@ async def test_player_and_source_states_carry_source_object() -> None:
     ]
 
 
-async def test_source_signal_is_reported() -> None:
-    """A source reports its signal in client/state."""
-    connection, sent = await _state_connection([Roles.SOURCE.value], roles=[Roles.SOURCE])
-    await connection._handle_server_time(_SERVER_TIME, connection.now_us())  # noqa: SLF001
-
-    await connection.send_source_signal(SignalState.PRESENT)
-
+async def test_source_signal_survives_reconnect() -> None:
+    """The signal set on the client is sent, and the next connection's first state carries it."""
+    first, sent = await _state_connection([Roles.SOURCE.value], roles=[Roles.SOURCE])
+    client = first._client  # noqa: SLF001
+    client._admitted_connection = first  # noqa: SLF001
+    await first._handle_server_time(_SERVER_TIME, first.now_us())  # noqa: SLF001
+    await client.set_source_signal(SignalState.PRESENT)
     assert sent[-1]["source"] == {"signal": "present"}
+
+    client._on_connection_closed(first)  # noqa: SLF001
+    second, resent = await _state_connection([Roles.SOURCE.value], client=client)
+    await second.start()
+    await second._handle_server_time(_SERVER_TIME, second.now_us())  # noqa: SLF001
+
+    assert resent[0]["source"] == {"signal": "present"}
 
 
 @pytest.mark.parametrize("role", [Roles.CONTROLLER, Roles.METADATA])

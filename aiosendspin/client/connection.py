@@ -91,7 +91,6 @@ from aiosendspin.models.types import (
     PlayerCommand,
     Roles,
     ServerMessage,
-    SignalState,
     UndefinedField,
     role_family,
     undefined_field,
@@ -350,7 +349,6 @@ class SendspinConnection:
         self._reported_volume = client.initial_volume
         self._reported_muted = client.initial_muted
         self._reported_supported_commands: frozenset[PlayerCommand] = frozenset()
-        self._reported_source_signal = SignalState.ABSENT
         self._selected_pairing: ActivatePairing | None = None
         self._pairing_index = 0
         self._pairing_attempt_in_progress = False
@@ -1187,7 +1185,7 @@ class SendspinConnection:
         """Return the source object every client/state carries while the role is active."""
         if not self._is_role_active("source"):
             return None
-        return SourceStatePayload(signal=self._reported_source_signal)
+        return SourceStatePayload(signal=self._client.source_signal)
 
     def _active_artwork_state(self) -> ArtworkStatePayload | None:
         """Return the artwork object every client/state carries while the role is active."""
@@ -1312,13 +1310,10 @@ class SendspinConnection:
             self._ensure_source_authorized(require_stream=True)
             await self._send_bytes_locked(header + frame)
 
-    async def send_source_signal(self, signal: SignalState) -> None:
-        """Report whether the source has input audio to offer."""
-        self._ensure_source_authorized()
-        self._reported_source_signal = signal
-        if not self.is_time_synchronized():
-            return
-        await self._send_source_state()
+    async def send_source_state(self) -> None:
+        """Report the source signal when the source role is active and the clock synchronized."""
+        if self._is_role_active("source"):
+            await self.send_available(available=self._reported_available)
 
     async def _send_source_state(self) -> None:
         """Send current source state."""

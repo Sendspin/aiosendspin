@@ -48,6 +48,7 @@ def _streaming_source_connection(ws: _Ws) -> SendspinConnection:
         roles=[Roles.SOURCE],
     )
     conn = SendspinConnection(client)
+    client._admitted_connection = conn  # noqa: SLF001
     conn._ws = ws  # type: ignore[assignment]  # noqa: SLF001
     conn._connected = True  # noqa: SLF001
     conn._server_id = "server-0"  # noqa: SLF001
@@ -135,7 +136,7 @@ async def test_no_source_message_reaches_the_wire_in_the_quiet_period(
         ):
             with pytest.raises(RuntimeError, match="in-band exchange"):
                 await refused
-        await conn.send_source_signal(SignalState.PRESENT)
+        await conn._client.set_source_signal(SignalState.PRESENT)  # noqa: SLF001
         assert ws.sent == []
         assert ws.sent_bytes == []
 
