@@ -164,6 +164,7 @@ async def test_stop_without_pending_or_open_is_ignored() -> None:
 async def test_ignored_source_command_keeps_player_command() -> None:
     """Dropping an ignored source command still forwards the player command beside it."""
     conn, _, client = _source_connection()
+    conn._active_roles = [Roles.SOURCE.value, Roles.PLAYER.value]  # noqa: SLF001
     conn._reported_supported_commands = [PlayerCommand.MUTE]  # noqa: SLF001
     player = PlayerCommandPayload(command=PlayerCommand.MUTE, mute=True)
 

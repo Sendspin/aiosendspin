@@ -18,6 +18,8 @@ from aiosendspin.models.core import (
 )
 from aiosendspin.models.player import (
     ClientHelloPlayerSupport,
+    MultichannelGroup,
+    MultichannelSpeaker,
     PlayerCommandPayload,
     SupportedAudioFormat,
 )
@@ -328,3 +330,53 @@ async def test_set_name_alone_is_not_listed_unpaired_while_a_record_is_held() ->
     await connection.send_available(available=True)
 
     assert sent[-1]["payload"]["client"]["supported_commands"] == []
+
+
+@pytest.mark.parametrize(
+    ("category", "holds_record", "offered"),
+    [
+        (PskCategory.SENTINEL, True, ["volume"]),
+        (PskCategory.SENTINEL, False, ["volume", "set_multichannel_group"]),
+        (PskCategory.LONG_TERM, True, ["volume", "set_multichannel_group"]),
+    ],
+)
+async def test_set_multichannel_group_follows_the_pairing_rule(
+    category: PskCategory, *, holds_record: bool, offered: list[str]
+) -> None:
+    """set_multichannel_group is listed only where the session may offer it."""
+    connection, sent = await _connection(
+        category,
+        holds_record=holds_record,
+        player_commands=(PlayerCommand.VOLUME, PlayerCommand.SET_MULTICHANNEL_GROUP),
+    )
+
+    await connection.send_player_state(available=True, volume=50, muted=False)
+
+    assert _player_commands(sent[-1]) == offered
+
+
+async def test_set_multichannel_group_listed_before_a_pairing_record_is_ignored_after_it() -> None:
+    """A record stored after the state was sent stops set_multichannel_group unpaired."""
+    connection, sent = await _connection(
+        PskCategory.SENTINEL,
+        holds_record=False,
+        player_commands=(PlayerCommand.SET_MULTICHANNEL_GROUP,),
+    )
+    await connection.send_player_state(available=True, volume=50, muted=False)
+    assert _player_commands(sent[-1]) == ["set_multichannel_group"]
+
+    await connection._client.pairing_store.store_record(  # noqa: SLF001
+        ClientPairingRecord(psk_id="psk-id", psk=_PSK, server_id="s")
+    )
+    await connection._handle_server_command(  # noqa: SLF001
+        ServerCommandPayload(
+            player=PlayerCommandPayload(
+                command=PlayerCommand.SET_MULTICHANNEL_GROUP,
+                multichannel_group=MultichannelGroup(
+                    id="A" * 43, speakers=[MultichannelSpeaker(channel="lfe")]
+                ),
+            )
+        )
+    )
+
+    assert connection._client.multichannel_group is None  # noqa: SLF001

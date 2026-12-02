@@ -18,6 +18,7 @@ __all__ = [
     "RepeatMode",
     "Roles",
     "ServerMessage",
+    "SpeakerChannel",
     "UndefinedField",
     "artwork",
     "color",
@@ -60,6 +61,7 @@ from .types import (
     RepeatMode,
     Roles,
     ServerMessage,
+    SpeakerChannel,
     UndefinedField,
     undefined_field,
 )

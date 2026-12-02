@@ -33,6 +33,7 @@ __all__ = [
     "GroupRoleEvent",
     "GroupStateChangedEvent",
     "MinBufferChangedEvent",
+    "MultichannelGroupChangedEvent",
     "OutputDelayChangedEvent",
     "RequiredLeadTimeChangedEvent",
     "SendspinClient",
@@ -71,6 +72,7 @@ from .group import (
 from .roles.player.events import (
     ClientFormatChangedEvent,
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,
     VolumeChangedEvent,

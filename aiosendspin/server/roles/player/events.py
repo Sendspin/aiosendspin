@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.player import MultichannelGroup, SupportedAudioFormat
 from aiosendspin.server.events import ClientRoleEvent, GroupRoleEvent
 
 
@@ -35,6 +35,13 @@ class MinBufferChangedEvent(ClientRoleEvent):
     """The player's reported minimum ongoing buffer duration was changed."""
 
     min_buffer_ms: int
+
+
+@dataclass
+class MultichannelGroupChangedEvent(ClientRoleEvent):
+    """The multichannel group the player reports changed, None when it reports none."""
+
+    multichannel_group: MultichannelGroup | None
 
 
 @dataclass

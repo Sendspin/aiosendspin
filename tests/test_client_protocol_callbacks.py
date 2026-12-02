@@ -1430,6 +1430,7 @@ async def test_server_command_not_reported_is_ignored() -> None:
         state_supported_commands=[PlayerCommand.MUTE],
     )
     connection, _ = await _reporting_connection(client)
+    connection._active_roles = [Roles.PLAYER.value]  # noqa: SLF001
 
     received: list[ServerCommandPayload] = []
     client.add_server_command_listener(received.append)
@@ -1458,6 +1459,7 @@ async def test_server_command_set_output_delay_applies_and_notifies() -> None:
         state_supported_commands=[PlayerCommand.SET_OUTPUT_DELAY],
     )
     connection, _ = await _reporting_connection(client)
+    connection._active_roles = [Roles.PLAYER.value]  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
 
     received: list[ServerCommandPayload] = []
@@ -1485,6 +1487,7 @@ async def test_server_command_out_of_range_output_delay_is_clamped() -> None:
         state_supported_commands=[PlayerCommand.SET_OUTPUT_DELAY],
     )
     connection, _ = await _reporting_connection(client)
+    connection._active_roles = [Roles.PLAYER.value]  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
 
     await connection._handle_json_message(  # noqa: SLF001
@@ -1510,6 +1513,7 @@ async def test_server_command_pre_rename_delay_applies_and_notifies() -> None:
         state_supported_commands=[PlayerCommand.SET_STATIC_DELAY],
     )
     connection, _ = await _reporting_connection(client)
+    connection._active_roles = [Roles.PLAYER.value]  # noqa: SLF001
     client._admitted_connection = connection  # noqa: SLF001
 
     received: list[ServerCommandPayload] = []

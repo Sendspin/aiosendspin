@@ -71,6 +71,7 @@ from aiosendspin.models.player import (
     PLAYER_AUDIO_HEADER_SIZE,
     PlayerStatePayload,
     StreamStartPlayer,
+    multichannel_group_violation,
     unpack_player_audio_header,
 )
 from aiosendspin.models.source import (
@@ -163,6 +164,7 @@ _SENTINEL_PSK_ID: str = psk_id_for(SENTINEL_PSK)
 _PAIRED_ONLY_PLAYER_COMMANDS: frozenset[PlayerCommand] = frozenset(
     {
         PlayerCommand.SET_OUTPUT_DELAY,
+        PlayerCommand.SET_MULTICHANNEL_GROUP,
         # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
         PlayerCommand.SET_STATIC_DELAY,
     }
@@ -263,6 +265,11 @@ def _malformed_server_command(payload: ServerCommandPayload) -> str | None:
         and len(client.name.encode()) > FRIENDLY_NAME_MAX_BYTES
     ):
         return f"set_name name over {FRIENDLY_NAME_MAX_BYTES} bytes"
+    player = payload.player
+    if player is not None and player.multichannel_group is not None:
+        violation = multichannel_group_violation(player.multichannel_group)
+        if violation is not None:
+            return f"set_multichannel_group multichannel_group {violation}"
     return None
 
 
@@ -1165,6 +1172,7 @@ class SendspinConnection:
                 min_buffer_ms=round(self._client.min_buffer_ms),
                 supported_commands=commands,
                 format=self._client.preferred_format,
+                multichannel_group=self._client.multichannel_group,
             ),
         )
         await self._send_message(message.to_json())
@@ -2015,6 +2023,11 @@ class SendspinConnection:
 
     async def _handle_server_command(self, payload: ServerCommandPayload) -> None:
         """Handle server/command message."""
+        if payload.player is not None and not self._is_role_active("player"):
+            logger.debug("Ignoring player command while the player role is inactive")
+            if payload.source is None and payload.client is None:
+                return
+            payload = replace(payload, player=None)
         if (reason := _malformed_server_command(payload)) is not None:
             self._close_on_protocol_error(f"malformed server/command: {reason}")
             return
@@ -2050,6 +2063,8 @@ class SendspinConnection:
                 and player_cmd.output_delay_ms is not None
             ):
                 self._client.set_output_delay_ms(float(player_cmd.output_delay_ms))
+            elif player_cmd.command == PlayerCommand.SET_MULTICHANNEL_GROUP:
+                await self._client.set_multichannel_group(player_cmd.multichannel_group)
         self._client._notify_server_command_callback(payload)  # noqa: SLF001
 
     async def _apply_source_command(self, command: Literal["start", "stop"]) -> bool:

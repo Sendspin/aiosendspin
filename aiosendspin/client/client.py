@@ -20,7 +20,12 @@ from aiosendspin.models.core import (
     ServerStatePayload,
     StreamStartMessage,
 )
-from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
+from aiosendspin.models.player import (
+    ClientHelloPlayerSupport,
+    MultichannelGroup,
+    SupportedAudioFormat,
+    multichannel_group_violation,
+)
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
@@ -74,6 +79,12 @@ def _validate_decodable_formats(player_support: ClientHelloPlayerSupport) -> Non
             f"player_support advertises codecs the SDK cannot decode ({names}); "
             "only PCM and FLAC are supported"
         )
+
+
+def _check_multichannel_group(group: MultichannelGroup) -> None:
+    """Reject a multichannel group outside the spec's limits."""
+    if (violation := multichannel_group_violation(group)) is not None:
+        raise ValueError(f"multichannel_group {violation}")
 
 
 # Callback invoked when server state metadata becomes current, or with None when
@@ -130,6 +141,9 @@ OutputDelayCallback = Callable[[float], None]
 # Callback invoked with the new client name whenever it changes.
 ClientNameCallback = Callable[[str], None]
 
+# Callback invoked with the new multichannel group, or None once removed, whenever it changes.
+MultichannelGroupCallback = Callable[[MultichannelGroup | None], None]
+
 # Callback invoked when visualizer frames are received. Beat events are
 # delivered through the same callback as a `VisualizerFrame` carrying
 # only `timestamp_us` + `is_downbeat`.
@@ -157,9 +171,11 @@ class SendspinClient:
 
     - the name (``set_name``): ``add_client_name_listener()``, passed back as
       ``client_name``
+    - the multichannel group (``set_multichannel_group``):
+      ``add_multichannel_group_listener()``, passed back as ``multichannel_group``
 
-    While the client holds a pairing record, it offers ``set_output_delay`` and
-    ``set_name`` only on paired sessions.
+    While the client holds a pairing record, it offers ``set_output_delay``, ``set_name``
+    and ``set_multichannel_group`` only on paired sessions.
     """
 
     _identity: Identity
@@ -200,6 +216,8 @@ class SendspinClient:
     """Player format preference reported via client/state."""
     _source_signal: SignalState = SignalState.ABSENT
     """Source signal reported via client/state while the source role is active."""
+    _multichannel_group: MultichannelGroup | None = None
+    """Multichannel group reported in the client/state player object."""
 
     _admitted_connection: SendspinConnection | None = None
     """The currently-admitted connection (at most one), if any."""
@@ -256,6 +274,8 @@ class SendspinClient:
     """Callbacks invoked when the output delay changes."""
     _client_name_callbacks: list[ClientNameCallback]
     """Callbacks invoked when the client name changes."""
+    _multichannel_group_callbacks: list[MultichannelGroupCallback]
+    """Callbacks invoked when the multichannel group changes."""
     _visualizer_callbacks: list[VisualizerCallback]
     """Callbacks invoked when visualizer frames are received (beats included)."""
     _artwork_callbacks: list[ArtworkCallback]
@@ -292,6 +312,7 @@ class SendspinClient:
         initial_muted: bool = False,
         state_supported_commands: list[PlayerCommand] | None = None,
         client_supported_commands: list[ClientLevelCommand] | None = None,
+        multichannel_group: MultichannelGroup | None = None,
         pairing_support: PairingSupport | None = None,
         clock: Clock | None = None,
         cipher_suite: NoiseCipherSuite = NoiseCipherSuite.CHACHAPOLY,
@@ -371,6 +392,10 @@ class SendspinClient:
         )
         self._client_supported_commands = list(client_supported_commands or [])
         self._client_name_callbacks = []
+        if multichannel_group is not None:
+            _check_multichannel_group(multichannel_group)
+        self._multichannel_group = multichannel_group
+        self._multichannel_group_callbacks = []
 
         self._provisional_connections = set()
         self._open_connections = set()
@@ -817,6 +842,29 @@ class SendspinClient:
         if audio_format is not None and not any(audio_format.matches(fmt) for fmt in supported):
             raise ValueError(f"{audio_format} is not one of the client's supported_formats")
         self._preferred_format = audio_format
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_full_player_state()
+
+    @property
+    def multichannel_group(self) -> MultichannelGroup | None:
+        """Return the multichannel group reported in the client/state player object."""
+        return self._multichannel_group
+
+    async def set_multichannel_group(self, group: MultichannelGroup | None) -> None:
+        """Set or remove the multichannel group and report it to the server.
+
+        Raises ValueError when the PLAYER role is not specified, or when `group` breaks
+        the spec's limits.
+        """
+        if Roles.PLAYER not in self._roles:
+            raise ValueError("PLAYER role is not specified")
+        if group is not None:
+            _check_multichannel_group(group)
+        if group == self._multichannel_group:
+            return
+        self._multichannel_group = group
+        self._notify_multichannel_group_callback(group)
         connection = self._admitted_connection
         if connection is not None and connection.connected:
             await connection.send_full_player_state()
@@ -1483,6 +1531,24 @@ class SendspinClient:
             else None
         )
 
+    def add_multichannel_group_listener(
+        self, callback: MultichannelGroupCallback
+    ) -> Callable[[], None]:
+        """Add a listener for multichannel group changes, local or server-set.
+
+        The callback receives the new multichannel group, or None once it is removed.
+        Persist it and pass it back as ``multichannel_group`` on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._multichannel_group_callbacks.append(callback)
+        return lambda: (
+            self._multichannel_group_callbacks.remove(callback)
+            if callback in self._multichannel_group_callbacks
+            else None
+        )
+
     def add_visualizer_listener(self, callback: VisualizerCallback) -> Callable[[], None]:
         """Add a listener for visualizer frame events.
 
@@ -1639,6 +1705,14 @@ class SendspinClient:
                 callback(name)
             except Exception:
                 logger.exception("Error in client name callback %s", callback)
+
+    def _notify_multichannel_group_callback(self, group: MultichannelGroup | None) -> None:
+        """Dispatch a multichannel group change to the registered listeners."""
+        for callback in list(self._multichannel_group_callbacks):
+            try:
+                callback(group)
+            except Exception:
+                logger.exception("Error in multichannel group callback %s", callback)
 
     def _notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
         """Dispatch visualizer frames to the registered listeners."""
