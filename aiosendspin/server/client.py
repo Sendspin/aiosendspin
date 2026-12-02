@@ -17,10 +17,15 @@ from typing import TYPE_CHECKING, TypeVar
 
 from aiosendspin.models.core import (
     ClientHelloPayload,
+    ClientLevelCommandPayload,
+    ClientLevelStatePayload,
+    ServerCommandMessage,
+    ServerCommandPayload,
     StreamStartMessage,
 )
 from aiosendspin.models.types import (
     BinaryMessageType,
+    ClientLevelCommand,
     GoodbyeReason,
     PlaybackStateType,
     Roles,
@@ -28,7 +33,12 @@ from aiosendspin.models.types import (
     has_role_family,
 )
 from aiosendspin.noise.trust_store import PskCategory
-from aiosendspin.util import PrefixLoggerAdapter, create_task
+from aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
+    PrefixLoggerAdapter,
+    create_task,
+    truncate_utf8,
+)
 
 from .compliance import ClientComplianceError, describe_client, noncompliance_subject
 from .events import (
@@ -36,6 +46,7 @@ from .events import (
     ClientEvent,
     ClientGroupChangedEvent,
     ClientLeftGroupEvent,
+    ClientNameChangedEvent,
 )
 from .roles import Role
 from .roles.base import BinaryHandling
@@ -137,6 +148,7 @@ class SendspinClient:
 
         # Client-level availability (reported by client/state). Persists across reconnects.
         self._available: bool = True
+        self._supported_commands: list[ClientLevelCommand] = []
 
         # Previous-group recovery state (persists across reconnects).
         self._previous_group_id: str | None = None
@@ -182,8 +194,13 @@ class SendspinClient:
 
     @property
     def name(self) -> str:
-        """Return the human-readable device name."""
+        """Return the human-readable device name, as the client last reported it."""
         return self._name
+
+    @property
+    def supported_commands(self) -> list[ClientLevelCommand]:
+        """Client-level commands the server may send on the current connection."""
+        return self._supported_commands
 
     @property
     def info(self) -> ClientHelloPayload:
@@ -311,6 +328,37 @@ class SendspinClient:
         if self._leave_solo_group_id != self.group.group_id or len(self.group.clients) != 1:
             return None
         return self._previous_group_id
+
+    def set_name(self, name: str) -> None:
+        """Rename the client; does nothing unless it lists `set_name` on its current connection.
+
+        The client gets at most 64 bytes of the name in UTF-8.
+        """
+        if ClientLevelCommand.SET_NAME not in self._supported_commands:
+            return
+        if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            self._logger.debug(
+                "Name is over %d bytes in UTF-8, the client gets it truncated: %s",
+                FRIENDLY_NAME_MAX_BYTES,
+                name,
+            )
+        self.send_message(
+            ServerCommandMessage(
+                payload=ServerCommandPayload(
+                    client=ClientLevelCommandPayload(
+                        command=ClientLevelCommand.SET_NAME,
+                        name=truncate_utf8(name, FRIENDLY_NAME_MAX_BYTES),
+                    )
+                )
+            )
+        )
+
+    def handle_client_level_state(self, state: ClientLevelStatePayload) -> None:
+        """Record the client object a `client/state` reports; absent fields stay unchanged."""
+        if state.supported_commands is not None:
+            self._supported_commands = list(state.supported_commands)
+        if state.name is not None:
+            self._apply_name(truncate_utf8(state.name, FRIENDLY_NAME_MAX_BYTES))
 
     async def set_availability(self, available: bool) -> None:  # noqa: FBT001
         """Record the availability a `client/state` reports and notify all roles.
@@ -524,6 +572,8 @@ class SendspinClient:
 
         self._connection = connection
         self._connected = False  # set True once initial state is received (spec)
+        # No client-level command may be sent until this connection's client/state lists it.
+        self._supported_commands = []
         self._roles_awaiting_state.clear()
         self._cleanup_on_mdns_removal = False
         self._last_goodbye_reason = None
@@ -845,19 +895,28 @@ class SendspinClient:
         negotiated_roles: list[str] | None = None,
     ) -> None:
         """Store hello identity/capabilities with optional explicit negotiated roles."""
+        identified = self._info is not None
         self._info = client_info
         self._description = describe_client(client_info, self._client_id)
-        # A group with no name of its own reports its founding member's, so this device
-        # learning its own name can change what its whole group is called.
-        group = self._group
-        previous_group_name = group.group_name if group is not None else None
-        self._name = client_info.name
-        if group is not None and previous_group_name is not None:
-            group._publish_if_name_changed(previous_group_name)  # noqa: SLF001
+        self._apply_name(client_info.name, notify=identified)
         if negotiated_roles is None:
             self._negotiated_role_ids = negotiate_roles(client_info.activatable_roles)
         else:
             self._negotiated_role_ids = negotiated_roles
+
+    def _apply_name(self, name: str, *, notify: bool = True) -> None:
+        """Store the client's name, republishing its group's name and signalling a change."""
+        if name == self._name:
+            return
+        # A group with no name of its own reports its founding member's, so this device
+        # learning its own name can change what its whole group is called.
+        group = self._group
+        previous_group_name = group.group_name if group is not None else None
+        self._name = name
+        if group is not None and previous_group_name is not None:
+            group._publish_if_name_changed(previous_group_name)  # noqa: SLF001
+        if notify:
+            self._signal_event(ClientNameChangedEvent(name))
 
     def _rebuild_binary_handling_cache(self) -> None:
         """Build binary handling cache for fast lookup."""

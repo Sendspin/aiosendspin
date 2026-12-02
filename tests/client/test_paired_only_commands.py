@@ -11,13 +11,23 @@ from unittest.mock import MagicMock
 import pytest
 
 from aiosendspin.client.connection import SendspinConnection
-from aiosendspin.models.core import ActivatePairing, ServerCommandPayload
+from aiosendspin.models.core import (
+    ActivatePairing,
+    ClientLevelCommandPayload,
+    ServerCommandPayload,
+)
 from aiosendspin.models.player import (
     ClientHelloPlayerSupport,
     PlayerCommandPayload,
     SupportedAudioFormat,
 )
-from aiosendspin.models.types import AudioCodec, PairMethod, PlayerCommand, Roles
+from aiosendspin.models.types import (
+    AudioCodec,
+    ClientLevelCommand,
+    PairMethod,
+    PlayerCommand,
+    Roles,
+)
 from aiosendspin.noise.trust_store import (
     ClientPairingRecord,
     ClientPairingStore,
@@ -48,6 +58,7 @@ async def _connection(
         PlayerCommand.VOLUME,
         PlayerCommand.SET_OUTPUT_DELAY,
     ),
+    client_commands: tuple[ClientLevelCommand, ...] = (ClientLevelCommand.SET_NAME,),
 ) -> tuple[SendspinConnection, list[dict[str, Any]]]:
     """Return a connected player connection keyed by `category`, and the messages it sends."""
     store = store or InMemoryClientPairingStore()
@@ -58,6 +69,7 @@ async def _connection(
         roles=[Roles.PLAYER],
         player_support=_player_support(),
         state_supported_commands=list(player_commands),
+        client_supported_commands=list(client_commands),
         pairing_store=store,
     )
     connection = SendspinConnection(client)
@@ -172,6 +184,7 @@ async def test_client_without_paired_only_commands_never_reads_the_pairing_store
         holds_record=True,
         store=store,
         player_commands=(PlayerCommand.VOLUME,),
+        client_commands=(),
     )
     store.fail_reads = True
 
@@ -261,3 +274,57 @@ async def test_state_after_a_pairing_finalize_omits_paired_only_commands(
     await connection.send_player_state(available=True, volume=50, muted=False)
 
     assert _player_commands(sent[-1]) == ["volume"]
+
+
+@pytest.mark.parametrize(
+    ("category", "holds_record", "offered"),
+    [
+        (PskCategory.SENTINEL, True, []),
+        (PskCategory.SENTINEL, False, ["set_name"]),
+        (PskCategory.LONG_TERM, True, ["set_name"]),
+    ],
+)
+async def test_set_name_follows_the_pairing_rule(
+    category: PskCategory, *, holds_record: bool, offered: list[str]
+) -> None:
+    """set_name is listed and applied only where the session may offer it."""
+    connection, sent = await _connection(category, holds_record=holds_record)
+
+    await connection.send_available(available=True)
+    await connection._handle_server_command(  # noqa: SLF001
+        ServerCommandPayload(
+            client=ClientLevelCommandPayload(command=ClientLevelCommand.SET_NAME, name="Den")
+        )
+    )
+
+    assert sent[0]["payload"]["client"]["supported_commands"] == offered
+    assert (connection._client.client_name == "Den") == bool(offered)  # noqa: SLF001
+
+
+async def test_set_name_listed_before_a_pairing_record_is_ignored_after_it() -> None:
+    """A record stored after the state was sent stops set_name on the unpaired session."""
+    connection, sent = await _connection(PskCategory.SENTINEL, holds_record=False)
+    await connection.send_available(available=True)
+    assert sent[-1]["payload"]["client"]["supported_commands"] == ["set_name"]
+
+    await connection._client.pairing_store.store_record(  # noqa: SLF001
+        ClientPairingRecord(psk_id="psk-id", psk=_PSK, server_id="s")
+    )
+    await connection._handle_server_command(  # noqa: SLF001
+        ServerCommandPayload(
+            client=ClientLevelCommandPayload(command=ClientLevelCommand.SET_NAME, name="Den")
+        )
+    )
+
+    assert connection._client.client_name == "Test Client"  # noqa: SLF001
+
+
+async def test_set_name_alone_is_not_listed_unpaired_while_a_record_is_held() -> None:
+    """A client offering only set_name still leaves it out on an unpaired session with a record."""
+    connection, sent = await _connection(
+        PskCategory.SENTINEL, holds_record=True, player_commands=(PlayerCommand.VOLUME,)
+    )
+
+    await connection.send_available(available=True)
+
+    assert sent[-1]["payload"]["client"]["supported_commands"] == []

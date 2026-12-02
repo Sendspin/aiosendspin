@@ -41,6 +41,7 @@ from aiosendspin.models.core import (
     ClientHelloMessage,
     ClientHelloPayload,
     ClientLeaveMessage,
+    ClientLevelStatePayload,
     ClientStateMessage,
     ClientStatePayload,
     ClientTimeMessage,
@@ -84,6 +85,7 @@ from aiosendspin.models.types import (
     Activity,
     ArtworkSource,
     AudioCodec,
+    ClientLevelCommand,
     GoodbyeReason,
     MediaCommand,
     PairAbortReason,
@@ -164,6 +166,9 @@ _PAIRED_ONLY_PLAYER_COMMANDS: frozenset[PlayerCommand] = frozenset(
         # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
         PlayerCommand.SET_STATIC_DELAY,
     }
+)
+_PAIRED_ONLY_CLIENT_COMMANDS: frozenset[ClientLevelCommand] = frozenset(
+    {ClientLevelCommand.SET_NAME}
 )
 
 # Pairing message types a server sends; the reader hands them to the attempt in progress.
@@ -246,6 +251,18 @@ def _malformed_artwork_message(payload: bytes) -> str | None:
         return f"announce of {length} bytes"
     if flags & ARTWORK_FLAG_CANCEL and length != ARTWORK_PREFIX_SIZE:
         return f"cancel of {length} bytes"
+    return None
+
+
+def _malformed_server_command(payload: ServerCommandPayload) -> str | None:
+    """Return why `payload` holds a value outside the spec's limits, or None when it does not."""
+    client = payload.client
+    if (
+        client is not None
+        and client.name is not None
+        and len(client.name.encode()) > FRIENDLY_NAME_MAX_BYTES
+    ):
+        return f"set_name name over {FRIENDLY_NAME_MAX_BYTES} bytes"
     return None
 
 
@@ -360,6 +377,7 @@ class SendspinConnection:
         self._reported_volume = client.initial_volume
         self._reported_muted = client.initial_muted
         self._reported_supported_commands: frozenset[PlayerCommand] = frozenset()
+        self._reported_client_commands: frozenset[ClientLevelCommand] = frozenset()
         self._selected_pairing: ActivatePairing | None = None
         self._pairing_index = 0
         self._pairing_attempt_in_progress = False
@@ -684,7 +702,8 @@ class SendspinConnection:
             self._initial_state_sent = True
         if player_active or source_active or not self._active_roles:
             return
-        await self._send_message(self._client_state_message().to_json())
+        allowed = await self._offers_paired_only_commands()
+        await self._send_message(self._client_state_message(allowed=allowed).to_json())
         self._initial_state_sent = True
 
     def _start_pairing_attempt(self) -> None:
@@ -1137,6 +1156,7 @@ class SendspinConnection:
         )
         self._reported_supported_commands = frozenset(commands)
         message = self._client_state_message(
+            allowed=allowed,
             player=PlayerStatePayload(
                 volume=self._reported_volume,
                 muted=self._reported_muted,
@@ -1199,7 +1219,11 @@ class SendspinConnection:
 
     def _lists_paired_only_commands(self) -> bool:
         """Whether the client offers any command it offers only on paired sessions."""
-        return not _PAIRED_ONLY_PLAYER_COMMANDS.isdisjoint(self._client.state_supported_commands)
+        client = self._client
+        return not (
+            _PAIRED_ONLY_PLAYER_COMMANDS.isdisjoint(client.state_supported_commands)
+            and _PAIRED_ONLY_CLIENT_COMMANDS.isdisjoint(client.client_supported_commands)
+        )
 
     async def send_available(self, *, available: bool) -> None:
         """Send the current client-level availability."""
@@ -1211,7 +1235,8 @@ class SendspinConnection:
                 return
             await self._send_source_state()
             return
-        await self._send_message(self._client_state_message().to_json())
+        allowed = await self._offers_paired_only_commands()
+        await self._send_message(self._client_state_message(allowed=allowed).to_json())
 
     async def send_artwork_state(self) -> None:
         """
@@ -1233,19 +1258,51 @@ class SendspinConnection:
         if self._is_role_active("visualizer"):
             await self.send_available(available=self._reported_available)
 
+    async def send_client_level_state(self) -> None:
+        """
+        Report the client object when the client offers a client-level command.
+
+        Nothing is sent before the initial client/state, which carries the client object.
+        An active source withholds client/state until its clock synchronizes; the client
+        object is then reported with that state.
+        """
+        if self._client.client_supported_commands and self._initial_state_sent:
+            await self.send_available(available=self._reported_available)
+
     def _client_state_message(
-        self, *, player: PlayerStatePayload | None = None
+        self,
+        *,
+        allowed: bool,
+        player: PlayerStatePayload | None = None,
     ) -> ClientStateMessage:
-        """Build a client/state with availability and the objects of the active roles."""
+        """
+        Build a client/state with availability and the objects of the active roles.
+
+        `allowed` is the result of `_offers_paired_only_commands()`.
+        """
         visualizer = self._client.visualizer_state if self._is_role_active("visualizer") else None
         return ClientStateMessage(
             payload=ClientStatePayload(
                 available=self._wire_available(),
+                client=self._client_level_state(allowed),
                 player=player,
                 source=self._active_source_state(),
                 artwork=self._active_artwork_state(),
                 visualizer=visualizer,
             )
+        )
+
+    def _client_level_state(self, allowed: bool) -> ClientLevelStatePayload | None:  # noqa: FBT001
+        """Return the client object of client/state, None while no client command is offered."""
+        if not self._client.client_supported_commands:
+            return None
+        commands = self._offered_commands(
+            self._client.client_supported_commands, _PAIRED_ONLY_CLIENT_COMMANDS, allowed
+        )
+        self._reported_client_commands = frozenset(commands)
+        return ClientLevelStatePayload(
+            supported_commands=commands,
+            name=truncate_utf8(self._client.client_name, FRIENDLY_NAME_MAX_BYTES),
         )
 
     def _active_source_state(self) -> SourceStatePayload | None:
@@ -1384,7 +1441,8 @@ class SendspinConnection:
 
     async def _send_source_state(self) -> None:
         """Send current source state."""
-        await self._send_message(self._client_state_message().to_json())
+        allowed = await self._offers_paired_only_commands()
+        await self._send_message(self._client_state_message(allowed=allowed).to_json())
 
     def _ensure_source_authorized(self, *, require_stream: bool = False) -> None:
         if not self.connected:
@@ -1957,20 +2015,32 @@ class SendspinConnection:
 
     async def _handle_server_command(self, payload: ServerCommandPayload) -> None:
         """Handle server/command message."""
+        if (reason := _malformed_server_command(payload)) is not None:
+            self._close_on_protocol_error(f"malformed server/command: {reason}")
+            return
+        if payload.client is not None and not await self._accepts_command(
+            payload.client.command, self._reported_client_commands, _PAIRED_ONLY_CLIENT_COMMANDS
+        ):
+            logger.debug("Ignoring unsupported client command: %s", payload.client.command)
+            if payload.player is None and payload.source is None:
+                return
+            payload = replace(payload, client=None)
         if payload.source is not None and not await self._apply_source_command(
             payload.source.command
         ):
             logger.debug("Ignoring source command without effect: %s", payload.source.command)
-            if payload.player is None:
+            if payload.player is None and payload.client is None:
                 return
             payload = replace(payload, source=None)
         if payload.player is not None and not await self._accepts_command(
             payload.player.command, self._reported_supported_commands, _PAIRED_ONLY_PLAYER_COMMANDS
         ):
             logger.debug("Ignoring unsupported player command: %s", payload.player.command)
-            if payload.source is None:
+            if payload.source is None and payload.client is None:
                 return
             payload = replace(payload, player=None)
+        if payload.client is not None and payload.client.name is not None:
+            await self._client.set_client_name(payload.client.name)
         if payload.player is not None:
             player_cmd = payload.player
             # DEPRECATED(spec-pr-164): remove in aiosendspin <version>

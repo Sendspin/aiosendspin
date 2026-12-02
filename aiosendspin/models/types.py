@@ -191,6 +191,12 @@ class PlayerCommand(Enum):
     SET_STATIC_DELAY = "set_static_delay"
 
 
+class ClientLevelCommand(Enum):
+    """Enum for client-level commands, which apply to the client whatever its roles."""
+
+    SET_NAME = "set_name"
+
+
 class MediaCommand(Enum):
     """Enum for Media Commands."""
 

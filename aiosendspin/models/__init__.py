@@ -8,6 +8,7 @@ __all__ = [
     "AudioCodec",
     "BinaryHeader",
     "BinaryMessageType",
+    "ClientLevelCommand",
     "ClientMessage",
     "DeviceInfo",
     "MediaCommand",
@@ -50,6 +51,7 @@ from .core import DeviceInfo
 from .types import (
     AudioCodec,
     BinaryMessageType,
+    ClientLevelCommand,
     ClientMessage,
     MediaCommand,
     PictureFormat,
