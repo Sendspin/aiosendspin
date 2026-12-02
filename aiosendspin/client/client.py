@@ -30,6 +30,7 @@ from aiosendspin.models.types import (
     PairMethod,
     PlayerCommand,
     Roles,
+    SignalState,
 )
 from aiosendspin.models.visualizer import (
     ClientHelloVisualizerSupport,
@@ -186,6 +187,8 @@ class SendspinClient:
     """Reported minimum ongoing buffer duration in microseconds."""
     _preferred_format: SupportedAudioFormat | None = None
     """Player format preference reported via client/state."""
+    _source_signal: SignalState = SignalState.ABSENT
+    """Source signal reported via client/state while the source role is active."""
 
     _admitted_connection: SendspinConnection | None = None
     """The currently-admitted connection (at most one), if any."""
@@ -790,6 +793,26 @@ class SendspinClient:
         connection = self._admitted_connection
         if connection is not None and connection.connected:
             await connection.send_artwork_state()
+
+    @property
+    def source_signal(self) -> SignalState:
+        """Source signal reported via client/state while the source role is active."""
+        return self._source_signal
+
+    async def set_source_signal(self, signal: SignalState) -> None:
+        """Set whether the source has input audio to offer and report it to the server.
+
+        Can be called at any time. The value is kept across reconnects and reported in every
+        client/state while the source role is active.
+
+        Raises ValueError when the SOURCE role is not specified.
+        """
+        if Roles.SOURCE not in self._roles:
+            raise ValueError("SOURCE role is not specified")
+        self._source_signal = signal
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_source_state()
 
     async def set_visualizer_state(self, state: VisualizerStatePayload) -> None:
         """Set the requested visualizer stream configuration and report it to the server.
