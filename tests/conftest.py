@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import struct
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -11,7 +13,11 @@ import pytest
 
 from aiosendspin.client.client import SendspinClient
 from aiosendspin.noise.keys import Identity
-from aiosendspin.noise.trust_store import ClientPairingStore, InMemoryClientPairingStore
+from aiosendspin.noise.trust_store import (
+    ClientPairingRecord,
+    ClientPairingStore,
+    InMemoryClientPairingStore,
+)
 from aiosendspin.server import push_stream
 
 
@@ -38,6 +44,32 @@ def make_sdk_client(
         pairing_store=pairing_store or InMemoryClientPairingStore(),
         **kwargs,
     )
+
+
+class ProbedPairingStore(InMemoryClientPairingStore):
+    """
+    A client pairing store whose reads of its records can be held or fail the test.
+
+    Setting `hold` makes the next read wait for that event and sets `holding` while it waits;
+    setting `fail_reads` makes every read raise.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty store whose reads go through."""
+        super().__init__()
+        self.fail_reads = False
+        self.hold: asyncio.Event | None = None
+        self.holding = asyncio.Event()
+
+    async def list_records(self) -> Sequence[ClientPairingRecord]:
+        """Return all stored long-term records, held or failing as configured."""
+        if self.fail_reads:
+            raise AssertionError("pairing store read")
+        if self.hold is not None:
+            hold, self.hold = self.hold, None
+            self.holding.set()
+            await hold.wait()
+        return await super().list_records()
 
 
 def sine_pcm_16bit(samples: int, *, rate: int = 48000, channels: int = 2, freq: int = 440) -> bytes:

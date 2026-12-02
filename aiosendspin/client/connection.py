@@ -8,9 +8,10 @@ import logging
 import re
 import struct
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, fields, replace
+from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
@@ -154,6 +155,16 @@ UNSYNCED_PLAY_LEAD_US: int = 500_000
 
 # psk_id of the Sentinel PSK — the client matches it during pairing-code pairing / discovery.
 _SENTINEL_PSK_ID: str = psk_id_for(SENTINEL_PSK)
+
+# Player commands that change a setting the client keeps. A client that holds a pairing
+# record offers them only on paired sessions.
+_PAIRED_ONLY_PLAYER_COMMANDS: frozenset[PlayerCommand] = frozenset(
+    {
+        PlayerCommand.SET_OUTPUT_DELAY,
+        # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
+        PlayerCommand.SET_STATIC_DELAY,
+    }
+)
 
 # Pairing message types a server sends; the reader hands them to the attempt in progress.
 _PAIRING_MESSAGE_TYPES: frozenset[str] = frozenset(
@@ -1120,19 +1131,75 @@ class SendspinConnection:
         await self._update_reported_available(available=available)
         self._reported_volume = volume
         self._reported_muted = muted
-        self._reported_supported_commands = frozenset(self._client.state_supported_commands)
+        allowed = await self._offers_paired_only_commands()
+        commands = self._offered_commands(
+            self._client.state_supported_commands, _PAIRED_ONLY_PLAYER_COMMANDS, allowed
+        )
+        self._reported_supported_commands = frozenset(commands)
         message = self._client_state_message(
             player=PlayerStatePayload(
-                volume=volume,
-                muted=muted,
+                volume=self._reported_volume,
+                muted=self._reported_muted,
                 output_delay_ms=round(self._output_delay_us / 1_000),
                 required_lead_time_ms=round(self._client.required_lead_time_ms),
                 min_buffer_ms=round(self._client.min_buffer_ms),
-                supported_commands=list(self._client.state_supported_commands),
+                supported_commands=commands,
                 format=self._client.preferred_format,
             ),
         )
         await self._send_message(message.to_json())
+
+    @staticmethod
+    def _offered_commands[C: Enum](
+        commands: Sequence[C],
+        paired_only: frozenset[C],
+        allowed: bool,  # noqa: FBT001
+    ) -> list[C]:
+        """
+        Return `commands` without the `paired_only` ones unless `allowed`.
+
+        `allowed` is the result of `_offers_paired_only_commands()`.
+        """
+        if allowed:
+            return list(commands)
+        return [command for command in commands if command not in paired_only]
+
+    async def _accepts_command[C: Enum](
+        self, command: C, reported: frozenset[C], paired_only: frozenset[C]
+    ) -> bool:
+        """Whether `command` was listed on this session and the session may still offer it."""
+        if command not in reported:
+            return False
+        return command not in paired_only or await self._paired_or_holds_no_record()
+
+    async def _offers_paired_only_commands(self) -> bool:
+        """
+        Whether this session may offer the commands a paired client offers only to paired servers.
+
+        A sender of client/state awaits it before it reads anything else for the message and
+        awaits nothing more until the message is built, so a message holds the state of one
+        moment.
+        """
+        if self._is_paired_session() or not self._lists_paired_only_commands():
+            return True
+        return await self._paired_or_holds_no_record()
+
+    async def _paired_or_holds_no_record(self) -> bool:
+        """Whether this session is paired, or the client holds no pairing record."""
+        if self._is_paired_session():
+            return True
+        holds_record = bool(await self._client.pairing_store.list_records())
+        # A re-handshake may have paired the session while the store was read.
+        return self._is_paired_session() or not holds_record
+
+    def _is_paired_session(self) -> bool:
+        """Whether a long-term PSK keys this session."""
+        psk = self._noise_psk
+        return psk is not None and psk.category is PskCategory.LONG_TERM
+
+    def _lists_paired_only_commands(self) -> bool:
+        """Whether the client offers any command it offers only on paired sessions."""
+        return not _PAIRED_ONLY_PLAYER_COMMANDS.isdisjoint(self._client.state_supported_commands)
 
     async def send_available(self, *, available: bool) -> None:
         """Send the current client-level availability."""
@@ -1897,9 +1964,8 @@ class SendspinConnection:
             if payload.player is None:
                 return
             payload = replace(payload, source=None)
-        if (
-            payload.player is not None
-            and payload.player.command not in self._reported_supported_commands
+        if payload.player is not None and not await self._accepts_command(
+            payload.player.command, self._reported_supported_commands, _PAIRED_ONLY_PLAYER_COMMANDS
         ):
             logger.debug("Ignoring unsupported player command: %s", payload.player.command)
             if payload.source is None:
