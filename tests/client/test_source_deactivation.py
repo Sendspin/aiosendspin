@@ -37,6 +37,8 @@ class _FakeClient:
     roles: tuple[Roles, ...] = ()
     client_supported_commands = ()
     source_signal = None
+    source_supported_commands = ()
+    source_name = None
 
     async def _note_playback_activity(self, _conn: object) -> None:
         pass

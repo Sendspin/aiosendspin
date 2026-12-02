@@ -22,11 +22,14 @@ from aiosendspin.models.source import (
     ClientStreamStartPayload,
     ClientStreamStartSource,
     ServerHelloSourceSupport,
+    SourceCommandPayload,
+    SourceStatePayload,
 )
 from aiosendspin.models.types import (
     AudioCodec,
     ClientMessage,
     SignalState,
+    SourceCommand,
     _client_message_tags,
 )
 
@@ -232,3 +235,66 @@ def test_server_hello_ignores_unknown_source_codecs() -> None:
 
     assert hello.source_support is not None
     assert hello.source_support.supported_codecs == [AudioCodec.FLAC, AudioCodec.PCM]
+
+
+def test_client_state_source_carries_commands_and_name() -> None:
+    """The source object round-trips its commands and input name."""
+    payload = ClientStatePayload(
+        source=SourceStatePayload(
+            signal=SignalState.ABSENT,
+            supported_commands=[SourceCommand.SET_NAME],
+            name="Record player",
+        )
+    )
+
+    wire = payload.to_dict()
+
+    assert wire["source"] == {
+        "signal": "absent",
+        "supported_commands": ["set_name"],
+        "name": "Record player",
+    }
+    assert ClientStatePayload.from_dict(wire) == payload
+
+
+def test_client_state_source_without_commands_or_name() -> None:
+    """A source that accepts no command and has no name leaves both fields out."""
+    payload = ClientStatePayload.from_dict({"source": {"signal": "present"}})
+
+    assert payload.source is not None
+    assert payload.source.supported_commands is None
+    assert payload.source.name is None
+    assert payload.to_dict()["source"] == {"signal": "present"}
+
+
+def test_client_state_source_drops_unknown_commands() -> None:
+    """Source commands this implementation does not know are dropped."""
+    payload = ClientStatePayload.from_dict(
+        {"source": {"signal": "present", "supported_commands": ["rewind", "set_name"]}}
+    )
+
+    assert payload.source is not None
+    assert payload.source.supported_commands == [SourceCommand.SET_NAME]
+
+
+@pytest.mark.parametrize("name", ["Record player", ""])
+def test_server_command_source_carries_set_name(name: str) -> None:
+    """server/command carries set_name with the new name; an empty name is kept as sent."""
+    payload = ServerCommandPayload(source=SourceCommandPayload(command="set_name", name=name))
+
+    wire = payload.to_dict()
+
+    assert wire == {"source": {"command": "set_name", "name": name}}
+    assert ServerCommandPayload.from_dict(wire) == payload
+
+
+def test_server_command_source_set_name_requires_a_name() -> None:
+    """A set_name without a name is rejected."""
+    with pytest.raises(ValueError, match="name must be provided"):
+        SourceCommandPayload(command="set_name")
+
+
+def test_server_command_source_name_only_with_set_name() -> None:
+    """A start or stop carrying a name is rejected."""
+    with pytest.raises(ValueError, match="name should not be provided"):
+        SourceCommandPayload(command="start", name="Record player")

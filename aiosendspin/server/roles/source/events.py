@@ -30,6 +30,14 @@ class SourceStreamEndedEvent(ClientRoleEvent):
 
 
 @dataclass
+class SourceNameChangedEvent(ClientRoleEvent):
+    """A source client reported another name for its input."""
+
+    name: str | None
+    """Reported name of the input, None while it has none."""
+
+
+@dataclass
 class SourceSignalChangedEvent(ClientRoleEvent):
     """A source client reported signal presence."""
 
