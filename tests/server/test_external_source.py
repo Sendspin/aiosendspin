@@ -59,6 +59,10 @@ class _DummyServer:
         self._clients[client.client_id] = client
 
     @property
+    def clients(self) -> list[SendspinClient]:
+        return list(self._clients.values())
+
+    @property
     def connected_clients(self) -> list[SendspinClient]:
         return [c for c in self._clients.values() if c.is_connected]
 

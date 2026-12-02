@@ -399,10 +399,10 @@ class SendspinClient:
             await next_group.add_client(self)
 
     def _get_all_groups(self) -> list[SendspinGroup]:
-        """Return all unique groups across currently connected clients."""
+        """Return all unique groups of connected clients and external players."""
         groups_seen: set[str] = set()
         unique_groups: list[SendspinGroup] = []
-        for client in self._server.connected_clients:
+        for client in self._switch_reachable_clients():
             group = client.group
             if group.group_id not in groups_seen:
                 groups_seen.add(group.group_id)
@@ -479,10 +479,19 @@ class SendspinClient:
     def _find_group_by_id(self, group_id: str | None) -> SendspinGroup | None:
         if group_id is None:
             return None
-        for client in self._server.connected_clients:
+        for client in self._switch_reachable_clients():
             if client.group.group_id == group_id:
                 return client.group
         return None
+
+    def _switch_reachable_clients(self) -> list[SendspinClient]:
+        """Return the connected clients and the external players, which connect on demand."""
+        server = self._server
+        return [
+            client
+            for client in server.clients
+            if client.is_connected or server.is_external_player(client.client_id)
+        ]
 
     def check_role(self, role: Roles) -> bool:
         """Check if the client has a role active (by role family)."""
