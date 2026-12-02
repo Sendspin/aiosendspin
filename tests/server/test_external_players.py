@@ -953,3 +953,64 @@ async def test_preinitialized_role_is_not_held_by_a_previous_connection(
     assert role is not None
     assert not client.awaits_role_state("heldpreconnect")
     assert PushStream._role_in_audio_pipeline(client, role)  # noqa: SLF001
+
+
+def _connected_speaker(server: SendspinServer, client_id: str) -> SendspinClient:
+    """Return a connected player in a group of its own."""
+    speaker = server.get_or_create_client(client_id)
+    speaker.attach_connection(
+        _DummyConnection(),
+        client_info=_player_hello(client_id),
+        negotiated_roles=[Roles.PLAYER.value],
+        active_roles=[Roles.PLAYER.value],
+    )
+    speaker.mark_connected()
+    return speaker
+
+
+@pytest.mark.asyncio
+async def test_switch_rejoins_a_group_whose_only_other_member_is_an_external_player() -> None:
+    """A speaker that left a group led by an external player switches back into it."""
+    server = _make_server()
+    external = server.register_external_player(
+        _player_hello("external-leader"), on_stream_start=lambda _req: None
+    )
+    speaker = _connected_speaker(server, "speaker")
+    group = external.group
+    await group.add_client(speaker)
+
+    await speaker.handle_leave()
+    assert speaker.group is not group
+    await speaker.handle_switch_command()
+
+    assert speaker.group is group
+
+
+@pytest.mark.asyncio
+async def test_switch_cycle_offers_a_playing_group_led_by_an_external_player() -> None:
+    """A playing group whose only member is an external player is a switch target."""
+    server = _make_server()
+    external = server.register_external_player(
+        _player_hello("external-leader"), on_stream_start=lambda _req: None
+    )
+    external.group.start_stream()
+    speaker = _connected_speaker(server, "speaker")
+
+    await speaker.handle_switch_command()
+
+    assert speaker.group is external.group
+
+
+@pytest.mark.asyncio
+async def test_switch_cycle_skips_a_group_of_a_disconnected_client() -> None:
+    """A playing group whose only member is disconnected and not external is no target."""
+    server = _make_server()
+    gone = server.get_or_create_client("gone")
+    gone.preload_hello(_player_hello("gone"))
+    gone.group.start_stream()
+    speaker = _connected_speaker(server, "speaker")
+    solo_group = speaker.group
+
+    await speaker.handle_switch_command()
+
+    assert speaker.group is solo_group
