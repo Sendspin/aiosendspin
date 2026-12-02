@@ -149,6 +149,8 @@ class SendspinClient:
 
     Player embedders MUST persist the output delay across restarts, using
     ``add_output_delay_listener()``, and pass it back as ``output_delay_ms``.
+    While the client holds a pairing record, it offers ``set_output_delay`` only on
+    paired sessions.
     """
 
     _identity: Identity
