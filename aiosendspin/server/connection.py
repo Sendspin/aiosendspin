@@ -57,6 +57,7 @@ from aiosendspin.models.core import (
     ClientHelloMessage,
     ClientHelloPayload,
     ClientLeaveMessage,
+    ClientLevelStatePayload,
     ClientStateMessage,
     ClientStatePayload,
     ClientTimeMessage,
@@ -267,6 +268,18 @@ _PAIR_TRANSITION_TYPES: frozenset[str] = frozenset(
         "pair/abort",
     }
 )
+
+
+def _client_level_state_deviations(state: ClientLevelStatePayload) -> list[str]:
+    """Report fields of a client/state client object that violate the spec."""
+    reasons: list[str] = []
+    if state.supported_commands is None:
+        reasons.append("omitted the required client supported_commands")
+    if state.name is None:
+        reasons.append("omitted the required client name")
+    elif len(state.name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+        reasons.append(f"reported a client name over {FRIENDLY_NAME_MAX_BYTES} bytes")
+    return reasons
 
 
 def _is_versioned_role_id(role_id: str) -> bool:
@@ -2978,6 +2991,9 @@ class SendspinConnection:
         if payload.legacy_state_used:
             self._flag_noncompliance("client/state used the legacy top-level 'state' field")
             self._legacy_state = True
+        if payload.client is not None:
+            for reason in _client_level_state_deviations(payload.client):
+                self._flag_noncompliance(f"client/state {reason}")
         for role in self._client.active_roles:
             for reason in role.client_state_deviations(payload):
                 self._flag_noncompliance(f"client/state {reason}")
@@ -3011,6 +3027,8 @@ class SendspinConnection:
             else:
                 await self._client.handle_availability_change(available=False)
 
+        if payload.client is not None:
+            self._client.handle_client_level_state(payload.client)
         if is_initial:
             self._initial_state_received = True
             self._client.release_all_role_holds()

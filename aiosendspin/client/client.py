@@ -24,6 +24,7 @@ from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFo
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
+    ClientLevelCommand,
     GoodbyeReason,
     MediaCommand,
     PairAbortReason,
@@ -126,6 +127,9 @@ ServerCommandCallback = Callable[[ServerCommandPayload], None]
 # Callback invoked with the new output delay in milliseconds whenever it changes.
 OutputDelayCallback = Callable[[float], None]
 
+# Callback invoked with the new client name whenever it changes.
+ClientNameCallback = Callable[[str], None]
+
 # Callback invoked when visualizer frames are received. Beat events are
 # delivered through the same callback as a `VisualizerFrame` carrying
 # only `timestamp_us` + `is_downbeat`.
@@ -148,9 +152,14 @@ class SendspinClient:
     their respective roles are enabled.
 
     Player embedders MUST persist the output delay across restarts, using
-    ``add_output_delay_listener()``, and pass it back as ``output_delay_ms``.
-    While the client holds a pairing record, it offers ``set_output_delay`` only on
-    paired sessions.
+    ``add_output_delay_listener()``, and pass it back as ``output_delay_ms``. Embedders
+    MUST persist these the same way when they offer the command that sets them:
+
+    - the name (``set_name``): ``add_client_name_listener()``, passed back as
+      ``client_name``
+
+    While the client holds a pairing record, it offers ``set_output_delay`` and
+    ``set_name`` only on paired sessions.
     """
 
     _identity: Identity
@@ -245,6 +254,8 @@ class SendspinClient:
     """Callbacks invoked when server sends player commands."""
     _output_delay_callbacks: list[OutputDelayCallback]
     """Callbacks invoked when the output delay changes."""
+    _client_name_callbacks: list[ClientNameCallback]
+    """Callbacks invoked when the client name changes."""
     _visualizer_callbacks: list[VisualizerCallback]
     """Callbacks invoked when visualizer frames are received (beats included)."""
     _artwork_callbacks: list[ArtworkCallback]
@@ -258,6 +269,8 @@ class SendspinClient:
     """Initial mute state for player role."""
     _state_supported_commands: list[PlayerCommand]
     """Commands advertised in client/state messages."""
+    _client_supported_commands: list[ClientLevelCommand]
+    """Client-level commands advertised in client/state messages."""
 
     def __init__(  # noqa: PLR0913, PLR0915
         self,
@@ -278,6 +291,7 @@ class SendspinClient:
         initial_volume: int = 100,
         initial_muted: bool = False,
         state_supported_commands: list[PlayerCommand] | None = None,
+        client_supported_commands: list[ClientLevelCommand] | None = None,
         pairing_support: PairingSupport | None = None,
         clock: Clock | None = None,
         cipher_suite: NoiseCipherSuite = NoiseCipherSuite.CHACHAPOLY,
@@ -355,6 +369,8 @@ class SendspinClient:
         self._state_supported_commands: list[PlayerCommand] = list(
             dict.fromkeys([*(hello_commands or []), *(state_supported_commands or [])])
         )
+        self._client_supported_commands = list(client_supported_commands or [])
+        self._client_name_callbacks = []
 
         self._provisional_connections = set()
         self._open_connections = set()
@@ -396,6 +412,25 @@ class SendspinClient:
     def client_name(self) -> str:
         """Human-readable name for this client."""
         return self._client_name
+
+    async def set_client_name(self, name: str) -> None:
+        """Rename this client and report the new name to the server.
+
+        Servers get at most 64 bytes of the name in UTF-8: in client/state while the client
+        offers a client-level command, and in client/hello from the next connection.
+        """
+        if len(name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            logger.warning(
+                "Client name is over %d bytes in UTF-8, servers get it truncated",
+                FRIENDLY_NAME_MAX_BYTES,
+            )
+        if name == self._client_name:
+            return
+        self._client_name = name
+        self._notify_client_name_callback(name)
+        connection = self._admitted_connection
+        if connection is not None and connection.connected:
+            await connection.send_client_level_state()
 
     @property
     def device_info(self) -> DeviceInfo | None:
@@ -657,6 +692,11 @@ class SendspinClient:
     def state_supported_commands(self) -> list[PlayerCommand]:
         """Commands advertised in client/state, including any declared on player_support."""
         return self._state_supported_commands
+
+    @property
+    def client_supported_commands(self) -> list[ClientLevelCommand]:
+        """Client-level commands advertised in client/state."""
+        return self._client_supported_commands
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -1427,6 +1467,22 @@ class SendspinClient:
             else None
         )
 
+    def add_client_name_listener(self, callback: ClientNameCallback) -> Callable[[], None]:
+        """Add a listener for client name changes, local or server-set.
+
+        The callback receives the new name. Persist it and pass it back as ``client_name``
+        on the next start.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._client_name_callbacks.append(callback)
+        return lambda: (
+            self._client_name_callbacks.remove(callback)
+            if callback in self._client_name_callbacks
+            else None
+        )
+
     def add_visualizer_listener(self, callback: VisualizerCallback) -> Callable[[], None]:
         """Add a listener for visualizer frame events.
 
@@ -1575,6 +1631,14 @@ class SendspinClient:
                 callback(delay_ms)
             except Exception:
                 logger.exception("Error in output delay callback %s", callback)
+
+    def _notify_client_name_callback(self, name: str) -> None:
+        """Dispatch a client name change to the registered listeners."""
+        for callback in list(self._client_name_callbacks):
+            try:
+                callback(name)
+            except Exception:
+                logger.exception("Error in client name callback %s", callback)
 
     def _notify_visualizer_callbacks(self, frames: list[VisualizerFrame]) -> None:
         """Dispatch visualizer frames to the registered listeners."""

@@ -36,6 +36,14 @@ class ClientAvailabilityChangedEvent(ClientEvent):
 
 
 @dataclass
+class ClientNameChangedEvent(ClientEvent):
+    """The client's name changed, by `client/state` or the `client/hello` of a new connection."""
+
+    name: str
+    """The new name."""
+
+
+@dataclass
 class ClientLeftGroupEvent(ClientEvent):
     """The client left a shared group through `client/leave` or by becoming unavailable."""
 

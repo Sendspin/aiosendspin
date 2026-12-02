@@ -48,6 +48,7 @@ from .types import (
     PAIRING_CODE_OUT_CHANNELS,
     SECRET_LOCATIONS,
     Activity,
+    ClientLevelCommand,
     ClientMessage,
     GoodbyeReason,
     MediaCommand,
@@ -532,6 +533,34 @@ class ClientTimeMessage(ClientMessage):
     type: Literal["client/time"] = "client/time"
 
 
+# Client -> Server: client/state client object
+@dataclass
+class ClientLevelStatePayload(SendspinModel):
+    """Client object in client/state message."""
+
+    supported_commands: list[ClientLevelCommand] | None = None
+    """Client-level commands the server may send on this connection, empty when none.
+
+    Required in the client object. Commands this implementation does not recognize are
+    dropped during parse.
+    """
+    name: str | None = None
+    """Current friendly name of the client. Required in the client object."""
+
+    @classmethod
+    def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
+        """Drop supported commands this implementation does not recognize."""
+        if "supported_commands" not in d:
+            return super().__pre_deserialize__(d)
+        commands, _ = split_enum_values(d["supported_commands"], ClientLevelCommand)
+        return super().__pre_deserialize__(d | {"supported_commands": commands})
+
+    class Config(SendspinConfig):
+        """Config for parsing json messages."""
+
+        omit_none = True
+
+
 # Client -> Server: client/state
 @dataclass
 class ClientStatePayload(SendspinModel):
@@ -558,6 +587,8 @@ class ClientStatePayload(SendspinModel):
     """Visualizer stream configuration - only if client has visualizer role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
+    client: ClientLevelStatePayload | None = None
+    """Client-level state - only from a client that offers a client-level command."""
 
     @classmethod
     def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
@@ -1068,6 +1099,28 @@ class GroupUpdateMessage(ServerMessage):
         return GroupUpdateMessage(merged_payload)
 
 
+# Server -> Client: server/command client object
+@dataclass
+class ClientLevelCommandPayload(SendspinModel):
+    """Client object in server/command message."""
+
+    command: ClientLevelCommand
+    """Command - must be one of the values listed in supported_commands from the
+    latest client/state client object."""
+    name: str | None = None
+    """New friendly name of the client, only set if command is set_name."""
+
+    def __post_init__(self) -> None:
+        """Validate command consistency."""
+        if self.command == ClientLevelCommand.SET_NAME and self.name is None:
+            raise ValueError("name must be provided when command is 'set_name'")
+
+    class Config(SendspinConfig):
+        """Config for parsing json messages."""
+
+        omit_none = True
+
+
 # Server -> Client: server/command
 @dataclass
 class ServerCommandPayload(SendspinModel):
@@ -1079,6 +1132,8 @@ class ServerCommandPayload(SendspinModel):
     """Source command - only sent to clients with source role."""
     application_objects: dict[str, Any] = field(default_factory=dict)
     """Objects of application-specific roles, keyed by their `_`-prefixed wire key."""
+    client: ClientLevelCommandPayload | None = None
+    """Client-level command - only sent when listed in the client's client/state."""
 
     @classmethod
     def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
