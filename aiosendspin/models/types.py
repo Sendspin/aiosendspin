@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Final
 
 from mashumaro.types import Discriminator
@@ -186,9 +186,36 @@ class PlayerCommand(Enum):
     VOLUME = "volume"
     MUTE = "mute"
     SET_OUTPUT_DELAY = "set_output_delay"
+    SET_MULTICHANNEL_GROUP = "set_multichannel_group"
     # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
     # Removed from the spec, still served to clients that declare it.
     SET_STATIC_DELAY = "set_static_delay"
+
+
+class SpeakerChannel(StrEnum):
+    """Channels the spec names for a speaker in a multichannel group.
+
+    A `channel` may also hold a name a newer spec adds, which is kept as it is.
+    """
+
+    FRONT_LEFT = "front_left"
+    FRONT_RIGHT = "front_right"
+    FRONT_CENTER = "front_center"
+    LFE = "lfe"
+    BACK_LEFT = "back_left"
+    BACK_RIGHT = "back_right"
+    FRONT_LEFT_OF_CENTER = "front_left_of_center"
+    FRONT_RIGHT_OF_CENTER = "front_right_of_center"
+    BACK_CENTER = "back_center"
+    SIDE_LEFT = "side_left"
+    SIDE_RIGHT = "side_right"
+    TOP_CENTER = "top_center"
+    TOP_FRONT_LEFT = "top_front_left"
+    TOP_FRONT_CENTER = "top_front_center"
+    TOP_FRONT_RIGHT = "top_front_right"
+    TOP_REAR_LEFT = "top_rear_left"
+    TOP_REAR_CENTER = "top_rear_center"
+    TOP_REAR_RIGHT = "top_rear_right"
 
 
 class ClientLevelCommand(Enum):

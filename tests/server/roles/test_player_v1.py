@@ -18,6 +18,8 @@ from aiosendspin.models.core import (
 )
 from aiosendspin.models.player import (
     ClientHelloPlayerSupport,
+    MultichannelGroup,
+    MultichannelSpeaker,
     PlayerStatePayload,
     StreamRequestFormatPlayer,
     SupportedAudioFormat,
@@ -29,6 +31,7 @@ from aiosendspin.server.roles.base import AudioChunk, AudioRequirements, StreamR
 from aiosendspin.server.roles.player.audio_transformers import FlacEncoder, PcmPassthrough
 from aiosendspin.server.roles.player.events import (
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     RequiredLeadTimeChangedEvent,
     VolumeChangedEvent,
@@ -1446,3 +1449,173 @@ def test_player_client_state_deviations_flags_pre_rename_command_name() -> None:
     )
     reasons = role.client_state_deviations(payload)
     assert any("set_static_delay" in r for r in reasons)
+
+
+# --- Multichannel groups ---
+
+_GROUP = MultichannelGroup(
+    id="dkq0o1sWbDR216UH6JWUM70eQpyjPgJqPaGo-PGWC88",
+    name="Living room",
+    speakers=[MultichannelSpeaker(channel="front_left")],
+)
+
+
+def _multichannel_events(client: MagicMock) -> list[MultichannelGroup | None]:
+    return [
+        call.args[0].multichannel_group
+        for call in client._signal_event.call_args_list  # noqa: SLF001
+        if isinstance(call.args[0], MultichannelGroupChangedEvent)
+    ]
+
+
+def test_player_role_reports_the_multichannel_group_once_per_change() -> None:
+    """A reported multichannel group is stored, with one event per change."""
+    client = _make_client_stub()
+    role = PlayerV1Role(client=client)
+
+    role.on_client_state(_complete_timing_state(multichannel_group=_GROUP))
+    role.on_client_state(_complete_timing_state(multichannel_group=_GROUP))
+
+    assert role.multichannel_group == _GROUP
+    assert _multichannel_events(client) == [_GROUP]
+
+
+def test_player_role_absent_multichannel_group_means_none() -> None:
+    """A player object without a multichannel group reports membership of none."""
+    client = _make_client_stub()
+    role = PlayerV1Role(client=client)
+    role.on_client_state(_complete_timing_state(multichannel_group=_GROUP))
+
+    role.on_client_state(_complete_timing_state())
+
+    assert role.multichannel_group is None
+    assert _multichannel_events(client) == [_GROUP, None]
+
+
+def test_player_role_keeps_the_multichannel_group_across_reconnect() -> None:
+    """The multichannel group stays known while the client reconnects."""
+    client = _make_client_stub()
+    PlayerV1Role(client=client).on_client_state(_complete_timing_state(multichannel_group=_GROUP))
+
+    role = PlayerV1Role(client=client)
+    role.on_connect()
+
+    assert role.multichannel_group == _GROUP
+
+
+def test_player_role_flags_and_ignores_an_invalid_multichannel_group() -> None:
+    """An invalid reported multichannel group is flagged and keeps the stored one."""
+    client = _make_client_stub()
+    role = PlayerV1Role(client=client)
+    role.on_client_state(_complete_timing_state(multichannel_group=_GROUP))
+    invalid = MultichannelGroup(id="short", speakers=[MultichannelSpeaker(channel="lfe")])
+    state = _complete_timing_state(multichannel_group=invalid)
+
+    reasons = role.client_state_deviations(state)
+    role.on_client_state(state)
+
+    assert reasons == ["reported an invalid multichannel_group: id is not 43 base64url characters"]
+    assert role.multichannel_group == _GROUP
+    assert _multichannel_events(client) == [_GROUP]
+
+
+def test_player_client_state_deviations_ignores_unknown_commands() -> None:
+    """A supported command this implementation does not know is no deviation."""
+    role = PlayerV1Role(client=_make_client_stub())
+    state = ClientStatePayload(
+        available=True,
+        player=PlayerStatePayload.from_dict(
+            {
+                "output_delay_ms": 0,
+                "required_lead_time_ms": 100,
+                "min_buffer_ms": 200,
+                "supported_commands": ["teleport"],
+            }
+        ),
+    )
+
+    assert role.client_state_deviations(state) == []
+
+
+def test_set_multichannel_group_sends_the_group() -> None:
+    """set_multichannel_group() sends the group to a player that lists the command."""
+    client = _stub_with_player_support()
+    role = PlayerV1Role(client=client)
+    role.state_supported_commands = [PlayerCommand.SET_MULTICHANNEL_GROUP]
+
+    role.set_multichannel_group(_GROUP)
+
+    sent = client.send_message.call_args.args[0]
+    assert sent.payload.player.command == PlayerCommand.SET_MULTICHANNEL_GROUP
+    assert sent.payload.player.multichannel_group == _GROUP
+
+
+def test_set_multichannel_group_none_removes_it() -> None:
+    """set_multichannel_group(None) sends the command without a group."""
+    client = _stub_with_player_support()
+    role = PlayerV1Role(client=client)
+    role.state_supported_commands = [PlayerCommand.SET_MULTICHANNEL_GROUP]
+
+    role.set_multichannel_group(None)
+
+    sent = client.send_message.call_args.args[0]
+    assert sent.payload.player.to_dict() == {"command": "set_multichannel_group"}
+
+
+def test_set_multichannel_group_noop_without_support() -> None:
+    """set_multichannel_group() sends nothing to a player that does not list the command."""
+    client = _stub_with_player_support()
+    role = PlayerV1Role(client=client)
+
+    role.set_multichannel_group(_GROUP)
+
+    client.send_message.assert_not_called()
+
+
+def test_set_multichannel_group_rejects_an_invalid_group() -> None:
+    """set_multichannel_group() raises for a group outside the spec's limits."""
+    client = _stub_with_player_support()
+    role = PlayerV1Role(client=client)
+    role.state_supported_commands = [PlayerCommand.SET_MULTICHANNEL_GROUP]
+
+    with pytest.raises(ValueError, match="9 speakers"):
+        role.set_multichannel_group(
+            MultichannelGroup(id=_GROUP.id, speakers=[MultichannelSpeaker("lfe")] * 9)
+        )
+    client.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize(("speakers", "accepted"), [(1, True), (2, True), (3, False)])
+def test_set_multichannel_group_needs_a_format_per_speaker_count(
+    speakers: int, *, accepted: bool
+) -> None:
+    """A player gets more than one speaker only with a format of that many channels."""
+    client = _stub_with_player_support()
+    role = PlayerV1Role(client=client)
+    role.state_supported_commands = [PlayerCommand.SET_MULTICHANNEL_GROUP]
+    group = MultichannelGroup(id=_GROUP.id, speakers=[MultichannelSpeaker("lfe")] * speakers)
+
+    if accepted:
+        role.set_multichannel_group(group)
+        client.send_message.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="3 channels"):
+            role.set_multichannel_group(group)
+
+
+def test_set_multichannel_group_counts_formats_this_server_cannot_encode() -> None:
+    """The speaker count is checked against the formats the player declares, encodable or not."""
+    client = _stub_with_player_support()
+    client.info.player_support.supported_formats = [
+        SupportedAudioFormat(codec=AudioCodec.PCM, channels=1, sample_rate=48000, bit_depth=16),
+        SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=48000, bit_depth=32),
+    ]
+    role = PlayerV1Role(client=client)
+    role.state_supported_commands = [PlayerCommand.SET_MULTICHANNEL_GROUP]
+    assert role.get_supported_formats() == client.info.player_support.supported_formats[:1]
+
+    role.set_multichannel_group(
+        MultichannelGroup(id=_GROUP.id, speakers=[MultichannelSpeaker("lfe")] * 2)
+    )
+
+    client.send_message.assert_called_once()

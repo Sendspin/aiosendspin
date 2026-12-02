@@ -530,8 +530,8 @@ async def test_strict_rejection_of_artwork_request_format_skips_roles() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unrecognized_player_command_is_flagged_and_state_still_applies() -> None:
-    """An unrecognized player command is dropped and flagged; the rest of the state applies."""
+async def test_unrecognized_player_command_is_ignored_and_state_still_applies() -> None:
+    """An unrecognized player command is dropped without a flag; the rest of the state applies."""
     conn, client = _conn_with_client()
     conn._initial_state_received = True  # noqa: SLF001
     conn._client_state_received = True  # noqa: SLF001
@@ -562,8 +562,7 @@ async def test_unrecognized_player_command_is_flagged_and_state_still_applies() 
 
     await conn._handle_message(message, timestamp_us=0)  # noqa: SLF001
 
-    flagged = [call.args[0] for call in client.flag_noncompliance.call_args_list]
-    assert flagged == ["client/state declared unrecognized supported_commands"]
+    client.flag_noncompliance.assert_not_called()
     client.handle_availability_change.assert_awaited_once_with(available=False)
     (applied,) = role.on_client_state.call_args.args
     assert applied.player.volume == 40
@@ -571,23 +570,35 @@ async def test_unrecognized_player_command_is_flagged_and_state_still_applies() 
 
 
 @pytest.mark.asyncio
-async def test_unrecognized_player_command_rejected_when_strict() -> None:
-    """A strict server rejects a client/state declaring an unrecognized player command."""
+async def test_unrecognized_player_command_accepted_when_strict() -> None:
+    """A strict server applies a client/state declaring an unrecognized player command."""
     conn, client = _conn_with_client()
     conn._initial_state_received = True  # noqa: SLF001
+    conn._client_state_received = True  # noqa: SLF001
+    client.available = True
     client.flag_noncompliance.side_effect = ClientComplianceError("nope")
     role = _role("player")
     role.client_state_deviations.side_effect = PlayerV1Role(
         client=MagicMock()
     ).client_state_deviations
     client.active_roles = [role]
-    payload = ClientStatePayload.from_dict({"player": {"supported_commands": ["teleport"]}})
+    payload = ClientStatePayload.from_dict(
+        {
+            "available": True,
+            "player": {
+                "output_delay_ms": 0,
+                "required_lead_time_ms": 100,
+                "min_buffer_ms": 200,
+                "supported_commands": ["teleport"],
+            },
+        }
+    )
 
-    with pytest.raises(ClientComplianceError):
-        await conn._handle_message(  # noqa: SLF001
-            ClientStateMessage(payload=payload), timestamp_us=0
-        )
-    role.on_client_state.assert_not_called()
+    await conn._handle_message(  # noqa: SLF001
+        ClientStateMessage(payload=payload), timestamp_us=0
+    )
+
+    role.on_client_state.assert_called_once_with(payload)
 
 
 @pytest.mark.asyncio

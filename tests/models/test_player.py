@@ -140,7 +140,7 @@ def test_player_state_accepts_full_supported_command_set() -> None:
 
 
 def test_player_state_drops_unknown_supported_command() -> None:
-    """An unknown state-level command is dropped and recorded for the role to flag."""
+    """An unknown state-level command is dropped and recorded."""
     payload = PlayerStatePayload.from_dict({"supported_commands": ["reboot", "mute"]})
     assert payload.supported_commands == [PlayerCommand.MUTE]
     assert payload.ignored_commands == ["reboot"]

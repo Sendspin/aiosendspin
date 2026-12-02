@@ -5,6 +5,7 @@ from aiosendspin.server.roles.player.audio_transformers import FlacEncoder, PcmP
 from aiosendspin.server.roles.player.events import (
     ClientFormatChangedEvent,
     MinBufferChangedEvent,
+    MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
     PlayerGroupEvent,
     PlayerGroupMuteChangedEvent,
@@ -35,6 +36,7 @@ __all__ = [
     "ClientFormatChangedEvent",
     "FlacEncoder",
     "MinBufferChangedEvent",
+    "MultichannelGroupChangedEvent",
     "OutputDelayChangedEvent",
     "PcmPassthrough",
     "PlayerGroupEvent",
