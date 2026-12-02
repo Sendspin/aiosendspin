@@ -150,6 +150,24 @@ class SourceBridge:
         frames = len(self._buffer) // self._out_stride
         return frames * 1_000_000 // self._out.sample_rate
 
+    @property
+    def playout_timestamp_us(self) -> int | None:
+        """Capture timestamp of the audio the next ``read()`` starts with.
+
+        Derived from the end of the fed audio minus what is buffered, so it follows priming,
+        drops and gaps. Drift correction keeps it within a few milliseconds of the exact
+        capture time; silence inserted for a deficit counts from when it is inserted. None
+        while the bridge still primes, as ``read()`` then serves silence that is no capture.
+        """
+        if not self._primed or self._anchor_us is None:
+            return None
+        fed_end_us = (
+            self._anchor_us
+            + self._frames_since_anchor * 1_000_000 // self._in.sample_rate
+            + self._timestamp_skew_us
+        )
+        return fed_end_us - self.occupancy_us
+
     def feed(self, pcm: bytes, capture_timestamp_us: int) -> None:
         """Add PCM whose first sample has the given capture timestamp."""
         if not pcm:

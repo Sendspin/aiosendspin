@@ -64,6 +64,51 @@ def test_prime_trims_startup_surplus_to_target() -> None:
     assert bridge.occupancy_us == 90_000
 
 
+def test_playout_timestamp_is_none_while_priming() -> None:
+    """Before priming the bridge serves silence, which has no capture time."""
+    bridge = _bridge()
+    assert bridge.playout_timestamp_us is None
+    bridge.feed(_pattern(2400), 5_000_000)
+    bridge.read(480)
+    assert bridge.playout_timestamp_us is None
+
+
+def test_playout_timestamp_follows_priming_trim_and_reads() -> None:
+    """The next read starts with the capture time of the oldest audio still buffered."""
+    bridge = _bridge(target_ms=100, max_ms=500)
+    bridge.feed(_indexed(12000), 5_000_000)  # 250ms, of which 150ms are trimmed at priming
+    bridge.read(480)
+    # Frame 7200 + 480 is next: 160ms after the first capture.
+    assert bridge.playout_timestamp_us == 5_160_000
+    bridge.feed(_indexed(480, start=12000), 5_250_000)
+    bridge.read(960)
+    assert bridge.playout_timestamp_us == 5_180_000
+
+
+def test_playout_timestamp_skips_a_capture_gap() -> None:
+    """Audio after a capture gap plays out at its own capture time."""
+    bridge = _bridge()
+    bridge.feed(_pattern(4800), 0)
+    bridge.read(4800)
+    bridge.feed(_pattern(480), 120_000)  # 20ms after the expected continuation point
+    bridge.read(960)  # the inserted silence
+    assert bridge.playout_timestamp_us == 120_000
+
+
+def test_asrc_playout_timestamp_tracks_capture_time() -> None:
+    """With continuous correction the read position stays close to the capture time."""
+    bridge = AsrcSourceBridge(
+        input_format=FMT, output_format=FMT, target_latency_ms=100, max_latency_ms=300
+    )
+    for i in range(400):
+        bridge.feed(_pattern(240), 1_000_000 + i * 5_000)
+        bridge.read(240)
+    playout = bridge.playout_timestamp_us
+    assert playout is not None
+    # 400 chunks fed through 2_995_000 + 5ms; about the 100ms target is still buffered.
+    assert abs(playout - (3_000_000 - 100_000)) < 10_000
+
+
 def test_steady_state_passthrough_is_bit_exact() -> None:
     """Identical input and output formats pass audio through unmodified."""
     bridge = _bridge()

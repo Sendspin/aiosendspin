@@ -65,7 +65,11 @@ class SourceMetadata(SendspinModel):
     """What the input audio is, as the source reported it."""
 
     timestamp: int
-    """Server clock time in microseconds at which ``progress`` was measured."""
+    """Server clock time in microseconds at which this metadata takes effect.
+
+    On the timeline of the source audio chunk timestamps: the capture time of the audio it
+    describes, and the point ``progress`` is measured at. It may lie in the past.
+    """
     title: str | None = None
     artist: str | None = None
     album_artist: str | None = None
