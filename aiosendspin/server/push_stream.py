@@ -870,8 +870,10 @@ def _trim_pcm_chunk_start(chunk: CachedPCMChunk, start_us: int) -> CachedPCMChun
     """Drop the frames of `chunk` that start before `start_us`."""
     frame_stride = chunk.bit_depth // 8 * chunk.channels
     total_frames = len(chunk.pcm_data) // frame_stride
+    # Timestamps are rounded down to whole µs, so a frame that seems to start less than
+    # 1 µs before `start_us` may start at it.
     skip_frames = min(
-        total_frames, -(-(start_us - chunk.timestamp_us) * chunk.sample_rate // 1_000_000)
+        total_frames, (start_us - chunk.timestamp_us - 1) * chunk.sample_rate // 1_000_000 + 1
     )
     if skip_frames <= 0:
         return chunk

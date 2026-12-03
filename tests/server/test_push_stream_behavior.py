@@ -6042,6 +6042,40 @@ async def test_clear_from_replaces_audio_from_the_cut(mock_loop: Any, offset_us:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_frames", [3200, 1200])
+async def test_clear_from_at_a_commit_resends_every_sample(
+    mock_loop: Any, chunk_frames: int
+) -> None:
+    """Audio sent again from a cut is sample exact, also for commits of fractional µs."""
+    group = _DummyGroup(clients=[])
+    roles = [_pcm_passthrough_role(group), _pcm_passthrough_role(group, frame_duration_us=20_000)]
+    stream = _group_stream(mock_loop, group)
+
+    async def commit(signal: np.ndarray) -> list[int]:
+        starts = []
+        for chunk in signal.reshape(-1, chunk_frames):
+            stream.prepare_audio(np.repeat(chunk, 2).tobytes(), _FORMAT_48K)
+            starts.append(await stream.commit_audio())
+        return starts
+
+    old = (np.arange(30 * chunk_frames) % 30_000).astype(np.int16)
+    starts = await commit(old)
+
+    assert await stream.clear_from(starts[23]) is True
+    new = -1 - (np.arange(4 * chunk_frames) % 30_000).astype(np.int16)
+    await commit(new)
+    await stream.flush_audio()
+
+    expected = np.concatenate([old[: 23 * chunk_frames], new])
+    for role in roles:
+        frame_us = role.get_audio_requirements().frame_duration_us
+        timestamps = [chunk.timestamp_us for chunk in role.received]
+        assert timestamps == [starts[0] + frame_us * i for i in range(len(timestamps))]
+        samples = np.frombuffer(b"".join(chunk.data for chunk in role.received), dtype="<i2")
+        assert samples[::2][: len(expected)].tolist() == expected.tolist()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_rate", [48_000, 44_100])
 async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
     mock_loop: Any, source_rate: int
