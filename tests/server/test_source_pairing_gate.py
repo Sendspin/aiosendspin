@@ -8,12 +8,14 @@ from aiosendspin.server.roles.registry import role_requires_pairing
 
 
 def _connection_with_psk(category: PskCategory | None) -> SendspinConnection:
-    # The activation filter only reads _noise_psk and the approved roles, so build a bare instance.
+    # The activation filter reads _noise_psk, the approved roles and the withheld families,
+    # so build a bare instance with those (nothing withheld here).
     conn = SendspinConnection.__new__(SendspinConnection)
     conn._noise_psk = (  # noqa: SLF001
         None if category is None else ResolvedPsk("id", b"\x00" * 32, category)
     )
     conn._approved_role_families = frozenset()  # noqa: SLF001
+    conn._withheld_role_families = frozenset()  # noqa: SLF001
     return conn
 
 

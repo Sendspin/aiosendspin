@@ -137,6 +137,7 @@ async def _connect(
     category: PskCategory = PskCategory.SENTINEL,
     server: _MockServer | None = None,
     url: str | None = None,
+    withheld: frozenset[str] = frozenset(),
 ) -> tuple[SendspinConnection, _FakeTransport]:
     """Connect an unpaired client; a trusted one also delivers its initial client/state."""
     loop = asyncio.get_running_loop()
@@ -147,6 +148,7 @@ async def _connect(
             UnpairedApproval(client_id=CLIENT_ID, approved_roles=approved_roles)
         )
     conn = SendspinConnection(server, wsock_client=AsyncMock(), url=url)
+    conn._withheld_role_families = withheld  # noqa: SLF001
     psk = generate_psk()
     conn._client_id = CLIENT_ID  # noqa: SLF001
     conn._noise_psk = ResolvedPsk(  # noqa: SLF001

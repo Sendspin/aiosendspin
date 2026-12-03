@@ -282,6 +282,23 @@ def _client_level_state_deviations(state: ClientLevelStatePayload) -> list[str]:
     return reasons
 
 
+WITHHOLD_ROLES_QUERY_PARAM = "withhold_roles"
+
+
+def _parse_withheld_roles(request: web.Request | None) -> frozenset[str]:
+    """
+    Role families to leave out of this connection's activation, from its request query.
+
+    An application fronting the server names the role families a client may not activate on
+    this connection, regardless of what the client offers, in the ``withhold_roles`` query
+    parameter (comma-separated) of the connection it forwards. Absent or empty withholds none.
+    """
+    if request is None:
+        return frozenset()
+    raw = request.query.get(WITHHOLD_ROLES_QUERY_PARAM, "")
+    return frozenset(family for family in (part.strip() for part in raw.split(",")) if family)
+
+
 def _is_versioned_role_id(role_id: str) -> bool:
     family, _, version = role_id.partition("@")
     return bool(family and version)
@@ -364,6 +381,8 @@ class SendspinConnection:
         self._wsock_client = wsock_client
         self._wsock_server: web.WebSocketResponse | None = None
         self._request = request
+        # Role families the fronting application withholds from this connection's activation.
+        self._withheld_role_families = _parse_withheld_roles(request)
         self._url = url  # For server-initiated connections
         self._expected_client_id = expected_client_id
         self._in_pairing = False
@@ -1835,13 +1854,15 @@ class SendspinConnection:
         return self._noise_psk is not None and self._noise_psk.category is PskCategory.LONG_TERM
 
     def _filter_pairing_roles(self, role_ids: list[str]) -> list[str]:
-        """Drop roles that require pairing unless long-term paired or approved for this client."""
+        """Drop roles the client may not activate: withheld, or unapproved pairing families."""
+        withheld = self._withheld_role_families
         if self._is_long_term_paired:
-            return role_ids
+            return [rid for rid in role_ids if role_family(rid) not in withheld]
         return [
             rid
             for rid in role_ids
-            if not role_requires_pairing(rid) or role_family(rid) in self._approved_role_families
+            if role_family(rid) not in withheld
+            and (not role_requires_pairing(rid) or role_family(rid) in self._approved_role_families)
         ]
 
     @property
