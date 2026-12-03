@@ -56,6 +56,9 @@ logger = logging.getLogger(__name__)
 
 # Ceiling for the exponential backoff between reconnection attempts
 MAX_RECONNECT_BACKOFF_S = 300.0
+# Lower ceiling for URLs the caller configured itself: they are redialed without mDNS, so
+# a device that powers back on is reached this quickly.
+MAX_CONFIGURED_RECONNECT_BACKOFF_S = 30.0
 # Only consider a connection stable if it lasts at least this long, otherwise
 # a successful but broken session may cause a reconnection every second.
 STABLE_SERVER_INITIATED_SESSION_S = 10.0
@@ -363,6 +366,9 @@ class SendspinServer:
         self._mdns_missing_clients: dict[str, str] = {}
         # URLs of removed mDNS services whose dial task stops once its connection closes.
         self._mdns_removed_urls: set[str] = set()
+        # URLs a caller passed to connect_to_client*() with retry_initial_connection=True
+        # (e.g. a manual IP): kept dialing even when mDNS stops advertising the same URL.
+        self._configured_urls: set[str] = set()
         self._dial_connections: dict[str, SendspinConnection] = {}
         # URLs dialed explicitly while their dial task's connection was closing.
         self._redial_urls: set[str] = set()
@@ -639,6 +645,7 @@ class SendspinServer:
         If mDNS discovery is unavailable, callers can build a full client WebSocket URL
         from a configured hostname/IP, port, and path, then pass
         retry_initial_connection=True to keep retrying until the client is reachable.
+        Such a URL keeps reconnecting after its mDNS service is removed.
 
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial;
         when a dial task already exists it is queued for that task's next dial. When the
@@ -652,6 +659,8 @@ class SendspinServer:
         if self._pair_on_existing_connection(url, pairing_attempt):
             return
         self._redial_if_closing(url)
+        if retry_initial_connection:
+            self._configured_urls.add(url)
         self._dial(
             url,
             for_playback=for_playback,
@@ -707,6 +716,8 @@ class SendspinServer:
             return
         self._redial_if_closing(url)
         self._clear_mdns_redial_limits(url)
+        if retry_initial_connection:
+            self._configured_urls.add(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
         self._set_playback_dial(url, for_playback=for_playback)
         if url in self._initial_connect_succeeded:
@@ -1089,6 +1100,7 @@ class SendspinServer:
 
     def disconnect_from_client(self, url: str) -> None:
         """Disconnect a server-initiated connection previously established via connect_to_client."""
+        self._configured_urls.discard(url)
         self._connection_options.pop(url, None)
         self._playback_dials.discard(url)
         self._initial_connect_succeeded.discard(url)
@@ -1290,7 +1302,11 @@ class SendspinServer:
                     logger.debug("Not reconnecting to %s: its mDNS service was removed", url)
                     break
 
-                sleep_s = min(backoff, MAX_RECONNECT_BACKOFF_S)
+                configured = url in self._configured_urls
+                sleep_s = min(
+                    backoff,
+                    MAX_CONFIGURED_RECONNECT_BACKOFF_S if configured else MAX_RECONNECT_BACKOFF_S,
+                )
                 logger.debug("Trying to reconnect to client at %s in %.1fs", url, sleep_s)
                 if retry_event is not None:
                     try:
@@ -1673,7 +1689,9 @@ class SendspinServer:
             # Re-queries find a device that announces itself only at boot.
             self._mdns_missing_clients[name] = url
         conn = self._dial_connections.get(url)
-        if persistent and conn is not None and not conn._disconnecting:  # noqa: SLF001
+        if url in self._configured_urls:
+            logger.debug("mDNS service %s removed; still dialing configured URL %s", name, url)
+        elif persistent and conn is not None and not conn._disconnecting:  # noqa: SLF001
             self._mdns_removed_urls.add(url)
         else:
             self.disconnect_from_client(url)

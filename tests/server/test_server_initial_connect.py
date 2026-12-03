@@ -1426,8 +1426,10 @@ async def test_mdns_address_change_while_connection_closes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
 async def test_reconnect_follows_mdns_address_that_expired_without_update(
     monkeypatch: pytest.MonkeyPatch,
+    configured: bool,  # noqa: FBT001
 ) -> None:
     """Reconnects follow each address left after the dialed one expired, until one connects."""
     first_url = "ws://10.0.0.2:9999/sendspin"
@@ -1453,6 +1455,7 @@ async def test_reconnect_follows_mdns_address_that_expired_without_update(
     _FakeAsyncServiceInfo.properties = {b"path": b"/sendspin"}
     monkeypatch.setattr("aiosendspin.server.server.AsyncServiceInfo", _FakeAsyncServiceInfo)
     monkeypatch.setattr("aiosendspin.server.server.MAX_RECONNECT_BACKOFF_S", 0.01)
+    monkeypatch.setattr("aiosendspin.server.server.MAX_CONFIGURED_RECONNECT_BACKOFF_S", 0.01)
 
     class _DroppedConnection:
         """Connection double whose socket drops after the client moved to a new address."""
@@ -1477,6 +1480,8 @@ async def test_reconnect_follows_mdns_address_that_expired_without_update(
     monkeypatch.setattr("aiosendspin.server.server.SendspinConnection", _DroppedConnection)
     server.register_client_url("moving-client", first_url)
     server.register_client_url("stale-client", final_url)
+    if configured:
+        server.connect_to_client(first_url, retry_initial_connection=True)
 
     await server._handle_service_added(  # noqa: SLF001
         MagicMock(), service_type, service_name

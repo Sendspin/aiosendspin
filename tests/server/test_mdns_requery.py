@@ -118,3 +118,20 @@ async def test_stop_cancels_pending_requery(
     await browsing_server.stop_server()
 
     mock_loop.call_later.return_value.cancel.assert_called_once()
+
+
+async def test_mdns_removal_keeps_dialing_a_configured_url(
+    browsing_server: SendspinServer,
+) -> None:
+    """A URL dialed with retry_initial_connection=True outlives the expiry of its mDNS service."""
+    url = "ws://192.0.2.1:8928/sendspin"
+    task = MagicMock()
+    browsing_server._connection_tasks[url] = task  # noqa: SLF001
+    browsing_server.connect_to_client(url, retry_initial_connection=True)
+    browsing_server._mdns_client_urls[_SERVICE] = url  # noqa: SLF001
+    browsing_server.get_or_create_client("client-1")
+    browsing_server.register_client_url("client-1", url)
+
+    browsing_server._handle_service_removed(_SERVICE)  # noqa: SLF001
+
+    task.cancel.assert_not_called()
