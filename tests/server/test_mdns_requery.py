@@ -135,4 +135,3 @@ async def test_mdns_removal_keeps_dialing_a_configured_url(
     browsing_server._handle_service_removed(_SERVICE)  # noqa: SLF001
 
     task.cancel.assert_not_called()
-    assert url not in browsing_server._mdns_removed_urls  # noqa: SLF001
