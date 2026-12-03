@@ -1316,11 +1316,7 @@ class SendspinServer:
                 else:
                     await asyncio.sleep(sleep_s)
                 # Callers waiting on this URL's first connection keep the dial on it.
-                if (
-                    not configured
-                    and url not in self._initial_connect_waiters
-                    and self._redial_moved_mdns_client(url)
-                ):
+                if url not in self._initial_connect_waiters and self._redial_moved_mdns_client(url):
                     break
                 backoff = min(backoff * 2, MAX_RECONNECT_BACKOFF_S)
         except asyncio.CancelledError:
