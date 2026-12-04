@@ -1328,9 +1328,9 @@ class SendspinClient:
     def current_track_position(self) -> int | None:
         """Return the playback position in milliseconds as of now, or None when unknown.
 
-        The position is extrapolated from the progress in the latest metadata received,
-        including metadata whose timestamp is still in the future. Returns None while not
-        connected, without progress, or before time synchronization has converged.
+        The position is extrapolated from the progress in the current metadata, never from
+        scheduled metadata. Returns None while not connected, without progress, or before time
+        synchronization has converged.
         """
         if self._admitted_connection is None:
             return None
