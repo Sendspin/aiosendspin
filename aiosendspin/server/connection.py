@@ -1853,16 +1853,18 @@ class SendspinConnection:
         """Whether the connection was admitted by a long-term Sendspin PSK (trust ``user``)."""
         return self._noise_psk is not None and self._noise_psk.category is PskCategory.LONG_TERM
 
+    def _without_withheld_roles(self, role_ids: list[str]) -> list[str]:
+        return [rid for rid in role_ids if role_family(rid) not in self._withheld_role_families]
+
     def _filter_pairing_roles(self, role_ids: list[str]) -> list[str]:
         """Drop roles the client may not activate: withheld, or unapproved pairing families."""
-        withheld = self._withheld_role_families
+        role_ids = self._without_withheld_roles(role_ids)
         if self._is_long_term_paired:
-            return [rid for rid in role_ids if role_family(rid) not in withheld]
+            return role_ids
         return [
             rid
             for rid in role_ids
-            if role_family(rid) not in withheld
-            and (not role_requires_pairing(rid) or role_family(rid) in self._approved_role_families)
+            if not role_requires_pairing(rid) or role_family(rid) in self._approved_role_families
         ]
 
     @property
