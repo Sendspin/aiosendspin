@@ -117,8 +117,8 @@ class VisualizerFeatureExtractor:
         )
         self._window_samples: int = min(self._window_samples_for_rate(sample_rate), sample_rate)
 
-        # Rolling mono buffer + ts of its first sample.
-        self._buffer: np.ndarray = np.zeros(0, dtype=np.float32)
+        # Rolling (frames, channels) buffer + ts of its first frame.
+        self._buffer: np.ndarray = np.zeros((0, channels), dtype=np.float32)
         self._buffer_start_ts_us: int | None = None
         # Cursor: ts of the NEXT frame to emit. Set on first chunk.
         self._next_emit_ts_us: int | None = None
@@ -170,7 +170,7 @@ class VisualizerFeatureExtractor:
 
     def reset(self) -> None:
         """Reset extractor state at stream boundaries."""
-        self._buffer = np.zeros(0, dtype=np.float32)
+        self._buffer = np.zeros((0, self._channels), dtype=np.float32)
         self._buffer_start_ts_us = None
         self._next_emit_ts_us = None
         self._last_emit_ts_us = None
@@ -189,28 +189,28 @@ class VisualizerFeatureExtractor:
         Returns frames in non-decreasing timestamp order. May be empty if the
         chunk is too short to advance past the next hop boundary.
         """
-        mono = self._decode_pcm_to_mono_float32(pcm)
-        if mono.size == 0:
+        samples = self._decode_pcm(pcm)
+        if samples.shape[0] == 0:
             return []
 
-        chunk_duration_us = round(mono.size * 1_000_000 / self._sample_rate)
+        chunk_duration_us = round(samples.shape[0] * 1_000_000 / self._sample_rate)
         chunk_end_ts_us = timestamp_us + chunk_duration_us
 
         if self._buffer_start_ts_us is not None:
             expected_ts = self._buffer_start_ts_us + round(
-                self._buffer.size * 1_000_000 / self._sample_rate
+                self._buffer.shape[0] * 1_000_000 / self._sample_rate
             )
             # Discontinuity in chunk timestamps (seek, codec restart, sparse
             # feeding) invalidates the rolling buffer's contiguous-sample
             # assumption. Reset and treat this chunk as a fresh start.
             if abs(timestamp_us - expected_ts) > 1_000:
-                self._buffer = np.zeros(0, dtype=np.float32)
+                self._buffer = np.zeros((0, self._channels), dtype=np.float32)
                 self._buffer_start_ts_us = None
                 self._next_emit_ts_us = None
                 self._next_onset_ts_us = None
 
         if self._buffer_start_ts_us is None:
-            self._buffer = mono.copy()
+            self._buffer = samples.copy()
             self._buffer_start_ts_us = timestamp_us
             # Anchor first emit at chunk end so the first frame's window
             # covers the whole chunk, and at least one hop after the last frame.
@@ -219,7 +219,7 @@ class VisualizerFeatureExtractor:
                 self._next_emit_ts_us = max(chunk_end_ts_us, self._last_emit_ts_us + self._hop_us)
             self._next_onset_ts_us = chunk_end_ts_us
         else:
-            self._buffer = np.concatenate([self._buffer, mono])
+            self._buffer = np.concatenate([self._buffer, samples])
 
         # `rate_max <= 0` falls back to one frame per chunk at chunk end.
         if self._hop_us <= 0:
@@ -266,23 +266,23 @@ class VisualizerFeatureExtractor:
         return frames
 
     def _extract_window(self, emit_ts: int) -> np.ndarray | None:
-        """Return up to `_window_samples` PCM samples ending at `emit_ts`.
+        """Return the mono mix of up to `_window_samples` frames ending at `emit_ts`.
 
         Returns None when fewer than `_MIN_WINDOW_SAMPLES` are available.
         """
         assert self._buffer_start_ts_us is not None
         emit_idx = round((emit_ts - self._buffer_start_ts_us) * self._sample_rate / 1_000_000)
-        emit_idx = min(emit_idx, self._buffer.size)
+        emit_idx = min(emit_idx, self._buffer.shape[0])
         if emit_idx < _MIN_WINDOW_SAMPLES:
             return None
         n = min(self._window_samples, emit_idx)
-        return self._buffer[emit_idx - n : emit_idx]
+        return np.mean(self._buffer[emit_idx - n : emit_idx], axis=1, dtype=np.float32)
 
     def _trim_buffer(self) -> None:
         """Bound buffer growth — keep the last `_window_samples` only."""
         keep = self._window_samples
-        if self._buffer.size > keep * 2:
-            drop = self._buffer.size - keep
+        if self._buffer.shape[0] > keep * 2:
+            drop = self._buffer.shape[0] - keep
             self._buffer = self._buffer[-keep:]
             assert self._buffer_start_ts_us is not None
             self._buffer_start_ts_us += round(drop * 1_000_000 / self._sample_rate)
@@ -561,22 +561,12 @@ class VisualizerFeatureExtractor:
         self._energy_ema = 0.9 * ema + 0.1 * energy
         return None
 
-    def _decode_pcm_to_mono_float32(self, pcm: bytes) -> np.ndarray:
-        """Decode little-endian signed PCM16 to mono float32 in [-1, 1]."""
+    def _decode_pcm(self, pcm: bytes) -> np.ndarray:
+        """Decode little-endian signed PCM16 to (frames, channels) float32 in [-1, 1)."""
         raw = np.frombuffer(pcm, dtype="<i2")
-        if raw.size == 0:
-            return np.zeros(0, dtype=np.float32)
-
-        if self._channels > 1:
-            frame_count = raw.size // self._channels
-            if frame_count <= 0:
-                return np.zeros(0, dtype=np.float32)
-            reshaped = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
-            mono = np.mean(reshaped.astype(np.float32), axis=1, dtype=np.float32)
-        else:
-            mono = raw.astype(np.float32)
-
-        return np.asarray(np.clip(mono / 32768.0, -1.0, 1.0))
+        frame_count = raw.size // self._channels
+        frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
+        return frames.astype(np.float32) / 32768.0
 
     def _fft_magnitude(self, mono: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return FFT frequency bins and normalized magnitudes."""
