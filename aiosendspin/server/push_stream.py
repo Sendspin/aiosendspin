@@ -865,12 +865,12 @@ class CachedPCMChunk:
 _RESUME_ROUNDING_US = 1
 
 
-def _not_starting_before(chunk: AudioChunk, start_us: int) -> AudioChunk:
-    """Return the chunk, moved to start at `start_us` when it is stamped just before it."""
-    early_us = start_us - chunk.timestamp_us
-    if early_us <= 0:
+def _starting_at_resume_point(chunk: CachedChunk, resume_at_us: int) -> CachedChunk:
+    """Return the chunk, moved to start at the resume point when it is stamped just before it."""
+    early_us = resume_at_us - chunk.timestamp_us
+    if not 0 < early_us <= _RESUME_ROUNDING_US:
         return chunk
-    return replace(chunk, timestamp_us=start_us, duration_us=chunk.duration_us - early_us)
+    return replace(chunk, timestamp_us=resume_at_us, duration_us=chunk.duration_us - early_us)
 
 
 def _resume_lead_us(encoder: AudioTransformer | None) -> int:
@@ -2174,11 +2174,17 @@ class PushStream:
                 # this key; caching these frames would repopulate the transform key
                 # the boundary just evicted.
                 continue
+            # The roles of a key resume at the same point after a cut.
+            resume_at_us = next(
+                (self._resume_at_us[role] for role in roles if role in self._resume_at_us), None
+            )
             cached_for_key: list[CachedChunk] = []
             for data, ts, dur in frame_list:
                 cached = CachedChunk(
                     timestamp_us=ts, duration_us=dur, payload=data, byte_count=len(data)
                 )
+                if resume_at_us is not None:
+                    cached = _starting_at_resume_point(cached, resume_at_us)
                 cached_for_key.append(cached)
             if not cached_for_key:
                 continue
@@ -2202,14 +2208,12 @@ class PushStream:
                     continue
                 not_before_us = self._resume_at_us.get(role)
                 for audio_chunk in audio_chunks:
-                    chunk = audio_chunk
                     if not_before_us is not None:
-                        if audio_chunk.timestamp_us < not_before_us - _RESUME_ROUNDING_US:
+                        if audio_chunk.timestamp_us < not_before_us:
                             continue
                         del self._resume_at_us[role]
-                        chunk = _not_starting_before(audio_chunk, not_before_us)
                         not_before_us = None
-                    role.on_audio_chunk(chunk)
+                    role.on_audio_chunk(audio_chunk)
 
         return cache_results
 

@@ -6080,7 +6080,7 @@ async def test_clear_from_at_a_commit_resends_every_sample(
 async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
     mock_loop: Any, cut_index: int
 ) -> None:
-    """A role that takes chunks as committed gets the one at the cut again, starting at it."""
+    """A role that takes chunks as committed gets the one at the cut again, at each cut there."""
     group = _DummyGroup(clients=[])
     # the second role resamples, so the audio is prepared again from before the cut
     as_committed, _resampled = roles = [
@@ -6102,11 +6102,12 @@ async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
 
     starts = await commit(0, len(sizes))
 
-    assert await stream.clear_from(starts[cut_index]) is True
-    await commit(cut_index, 4)
+    for _ in range(2):
+        assert await stream.clear_from(starts[cut_index]) is True
+        await commit(cut_index, 4)
     await stream.flush_audio()
 
-    assert as_committed.clears == [starts[cut_index]]
+    assert as_committed.clears == [starts[cut_index]] * 2
     assert len(as_committed.received) == cut_index + 4
     assert as_committed.received[cut_index].timestamp_us == starts[cut_index]
     for prev, nxt in pairwise(as_committed.received):
