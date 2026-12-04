@@ -90,6 +90,29 @@ def test_resolve_audio_format_ten_channel_layout_extends_7_1() -> None:
     assert channels_10[:8] == channels_8
 
 
+@pytest.mark.parametrize(
+    ("channels", "order"),
+    [
+        (1, ["FC"]),
+        (2, ["FL", "FR"]),
+        (3, ["FL", "FR", "FC"]),
+        (4, ["FL", "FR", "BL", "BR"]),
+        (5, ["FL", "FR", "FC", "BL", "BR"]),
+        (6, ["FL", "FR", "FC", "LFE", "BL", "BR"]),
+        (7, ["FL", "FR", "FC", "LFE", "BC", "SL", "SR"]),
+        (8, ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"]),
+    ],
+)
+def test_resolve_audio_format_layout_follows_flac_channel_order(
+    channels: int, order: list[str]
+) -> None:
+    """Each named layout orders its channels as FLAC does."""
+    _, _, layout, _ = AudioFormat(
+        sample_rate=48_000, bit_depth=16, channels=channels
+    ).resolve_av_format()
+    assert [channel.name for channel in av.AudioLayout(layout).channels] == order
+
+
 def test_resolve_audio_format_rejects_no_channels() -> None:
     """A format needs at least one channel."""
     with pytest.raises(ValueError, match="channel count"):

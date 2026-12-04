@@ -34,9 +34,9 @@ def _get_numpy() -> types.ModuleType | None:
 _CHANNEL_LAYOUTS = {
     1: "mono",
     2: "stereo",
-    3: "2.1",
+    3: "3.0",
     4: "quad",
-    5: "4.1",
+    5: "5.0",
     6: "5.1",
     7: "6.1",
     8: "7.1",

@@ -18,15 +18,15 @@ MAX_SAMPLE_RATE = 384_000
 # DEPRECATED: unused since opus ignores bit_depth, remove in aiosendspin <version>
 OPUS_BIT_DEPTHS: frozenset[int] = frozenset({16})
 
-# Channel counts the resample graph can produce.
-VALID_CHANNELS: frozenset[int] = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 10})
+# Channel counts player@v1 allows.
+VALID_CHANNELS: frozenset[int] = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 
 
 def can_encode_format(fmt: SupportedAudioFormat) -> bool:
     """Check if the server can encode this format.
 
     Validates against server encoding constraints:
-    - PCM bit depth: 16, 24, or 32; channels: 1-8 or 10
+    - PCM bit depth: 16, 24, or 32; channels: 1-8
     - FLAC bit depth: 16 or 24; channels: 1-8; also requires PyAV with
       FFmpeg's FLAC encoder
     - Opus channels: 1 or 2 only, as multichannel not yet implemented;

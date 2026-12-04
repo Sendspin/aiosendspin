@@ -53,6 +53,12 @@ def test_filter_encodable_formats_drops_flac_above_8_channels() -> None:
     assert filter_encodable_formats([flac_10, flac_8]) == [flac_8]
 
 
+def test_can_encode_format_rejects_pcm_above_8_channels() -> None:
+    """PCM is limited to 8 channels."""
+    fmt = SupportedAudioFormat(codec=AudioCodec.PCM, sample_rate=48_000, bit_depth=16, channels=10)
+    assert not can_encode_format(fmt)
+
+
 def test_filter_encodable_formats_drops_rates_above_384k() -> None:
     """PCM and FLAC above 384 kHz are skipped, while 384 kHz itself stays encodable."""
     pcm_768k = SupportedAudioFormat(
