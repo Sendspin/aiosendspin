@@ -323,16 +323,22 @@ class VisualizerFeatureExtractor:
         offset = (self._dropped_frames + buffer_index) * 1_000_000
         return self._origin_ts_us + offset // self._sample_rate
 
+    def _window_bounds(self, center_ts_us: int, n: int) -> tuple[int, int]:
+        """Return the buffer index range of `n` frames centered on `center_ts_us`."""
+        assert self._origin_ts_us is not None
+        elapsed = (center_ts_us - self._origin_ts_us) * self._sample_rate
+        center = (elapsed + 500_000) // 1_000_000 - self._dropped_frames
+        start = center - n // 2
+        return start, start + n
+
     def _window(self, center_ts_us: int, n: int, *, history: int = 0) -> np.ndarray:
         """Return `n` buffered frames centered on `center_ts_us`, after `history` earlier frames.
 
         Frames before the start of the buffered audio read as silence.
         """
-        assert self._origin_ts_us is not None
-        elapsed = (center_ts_us - self._origin_ts_us) * self._sample_rate
-        center = (elapsed + 500_000) // 1_000_000 - self._dropped_frames
-        start = center - n // 2 - history
-        window = self._buffer[max(start, 0) : start + n + history]
+        start, end = self._window_bounds(center_ts_us, n)
+        start -= history
+        window = self._buffer[max(start, 0) : end]
         if start < 0:
             silence = np.zeros((-start, self._channels), dtype=np.float32)
             window = np.concatenate([silence, window])
