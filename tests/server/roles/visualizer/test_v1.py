@@ -104,12 +104,18 @@ def _connect(role: VisualizerV1Role) -> None:
     role.on_client_state(payload)
 
 
-def _audio_chunk(timestamp_us: int = 1_000_000) -> AudioChunk:
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
+# Middle of the first 2048-sample window at 48 kHz, rounded up.
+_FIRST_FRAME_OFFSET_US = 21_334
+
+
+def _audio_chunk(timestamp_us: int = 1_000_000, duration_us: int = 50_000) -> AudioChunk:
+    pcm = sine_pcm_16bit(
+        sample_rate=48_000, channels=2, hz=1000.0, duration_s=duration_us / 1_000_000
+    )
     return AudioChunk(
         data=pcm,
         timestamp_us=timestamp_us,
-        duration_us=25_000,
+        duration_us=duration_us,
         byte_count=len(pcm),
     )
 
@@ -393,7 +399,7 @@ def test_loudness_binary_layout_is_type_ts_value() -> None:
     payload = client.send_binary.call_args.args[0]
     kwargs = client.send_binary.call_args.kwargs
     assert payload[0] == BinaryMessageType.VISUALIZATION_LOUDNESS.value
-    expected_ts = 1_234_000 + 25_000
+    expected_ts = 1_234_000 + _FIRST_FRAME_OFFSET_US
     assert struct.unpack(">q", payload[1:9])[0] == expected_ts
     assert len(payload) == 11
     assert kwargs["timestamp_us"] == expected_ts
@@ -416,7 +422,7 @@ def test_f_peak_binary_carries_freq_and_amp() -> None:
     client.send_binary.assert_called_once()
     payload = client.send_binary.call_args.args[0]
     assert payload[0] == BinaryMessageType.VISUALIZATION_F_PEAK.value
-    assert struct.unpack(">q", payload[1:9])[0] == 2_000_000 + 25_000
+    assert struct.unpack(">q", payload[1:9])[0] == 2_000_000 + _FIRST_FRAME_OFFSET_US
     freq, amp = struct.unpack(">HH", payload[9:13])
     assert freq > 0
     assert amp > 0
@@ -584,6 +590,25 @@ def test_beats_interleave_with_periodic_frames_in_ts_order() -> None:
 
     ts_values = [c.kwargs["timestamp_us"] for c in client.send_binary.call_args_list]
     assert ts_values == sorted(ts_values)
+
+
+def test_beat_after_a_chunks_last_frame_waits_for_the_frames_before_it() -> None:
+    """A beat past a chunk's last frame is sent only after the next chunk's earlier frames."""
+    client = _make_beat_client_stub()
+    role = VisualizerV1Role(client=client)
+    _connect(role)
+    role.on_stream_start()
+    # The first chunk yields only the frame at 1_021_334, the next frame is at 1_038_001.
+    role.append_beats([BeatTiming(1_045_000)])
+    client.send_binary.reset_mock()
+
+    role.on_audio_chunk(_audio_chunk(1_000_000))
+    role.on_audio_chunk(_audio_chunk(1_050_000))
+
+    ts_values = [c.kwargs["timestamp_us"] for c in client.send_binary.call_args_list]
+    assert ts_values == sorted(ts_values)
+    assert 1_038_001 in ts_values
+    assert 1_045_000 in ts_values
 
 
 def test_beat_binary_layout() -> None:
@@ -1275,21 +1300,24 @@ def test_periodic_frames_stay_within_rate_max_across_config_change() -> None:
     _connect(role)
     role.on_stream_start()
     for timestamp_us in range(1_000_000, 1_400_000, 25_000):
-        role.on_audio_chunk(_audio_chunk(timestamp_us))
-    # The rebuilt extractor's first chunk ends less than one hop after the last frame.
-    assert 1_425_000 - client.send_binary.call_args_list[-1].kwargs["timestamp_us"] < 31_250
-    role.on_client_state(_state(types=["loudness", "f_peak"], rate_max=32))
-    for timestamp_us in range(1_400_000, 2_000_000, 25_000):
-        role.on_audio_chunk(_audio_chunk(timestamp_us))
+        role.on_audio_chunk(_audio_chunk(timestamp_us, duration_us=25_000))
+    last_ts = client.send_binary.call_args_list[-1].kwargs["timestamp_us"]
+    # At rate_max 8 the rebuilt extractor's first window middle is 62.5 ms into its audio,
+    # less than one 125 ms hop after the last frame.
+    assert 1_462_500 - last_ts < 125_000
+    role.on_client_state(_state(types=["loudness", "f_peak"], rate_max=8))
+    for timestamp_us in range(1_400_000, 2_400_000, 25_000):
+        role.on_audio_chunk(_audio_chunk(timestamp_us, duration_us=25_000))
 
     loudness_ts = [
         call.kwargs["timestamp_us"]
         for call in client.send_binary.call_args_list
         if call.kwargs["message_type"] == BinaryMessageType.VISUALIZATION_LOUDNESS.value
     ]
-    assert len(loudness_ts) > 20
-    gaps = [b - a for a, b in itertools.pairwise(loudness_ts)]
-    assert min(gaps) * 32 >= 1_000_000, gaps
+    after = [ts for ts in loudness_ts if ts > last_ts]
+    assert len(after) > 5
+    gaps = [b - a for a, b in itertools.pairwise([last_ts, *after])]
+    assert min(gaps) * 8 >= 1_000_000, gaps
 
 
 def test_state_change_not_affecting_config_sends_no_stream_start() -> None:
@@ -1493,7 +1521,7 @@ def test_pitch_emits_msg_21_with_midi_and_confidence() -> None:
     assert client.send_binary.call_count == 1
     payload = client.send_binary.call_args.args[0]
     assert payload[0] == BinaryMessageType.VISUALIZATION_PITCH.value
-    assert struct.unpack(">q", payload[1:9])[0] == 1_050_000
+    assert struct.unpack(">q", payload[1:9])[0] == 1_000_000 + _FIRST_FRAME_OFFSET_US
     (midi_q88,) = struct.unpack(">H", payload[9:11])
     confidence = payload[11]
     midi_float = midi_q88 / 256.0
@@ -1829,7 +1857,7 @@ async def test_state_change_mid_stream_keeps_wire_cursor() -> None:
     # Requesting beats rejoins the group, which replays beats already behind the cursor.
     role.on_client_state(_state(types=["loudness", "beat"], rate_max=30))
     for timestamp_us in range(2_025_000, 2_125_000, 25_000):
-        role.on_audio_chunk(_audio_chunk(timestamp_us))
+        role.on_audio_chunk(_audio_chunk(timestamp_us, duration_us=25_000))
 
     _assert_no_regression(client, sent_before, periodic_before)
     assert 2_100_000 in [c.kwargs["timestamp_us"] for c in _beat_calls(client)]
@@ -1872,7 +1900,7 @@ def test_periodic_frame_below_wire_cursor_is_dropped() -> None:
 
     role.on_audio_chunk(_audio_chunk(3_000_000))
     # loudness, f_peak and spectrum share one timestamp and all go out.
-    assert _sent_ts(client) == [3_025_000] * 3
+    assert _sent_ts(client) == [3_000_000 + _FIRST_FRAME_OFFSET_US] * 3
 
 
 def test_stream_clear_and_new_stream_reset_wire_cursor() -> None:
@@ -1924,12 +1952,12 @@ def test_stream_clear_from_sends_no_frame_before_the_cut_again() -> None:
     _connect(role)
     role.on_stream_start()
     for index in range(4):
-        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000))
+        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000, duration_us=25_000))
     client.send_binary.reset_mock()
 
     role.on_stream_clear_from(1_060_000, 1_050_000)
     for index in range(2, 4):
-        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000))
+        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000, duration_us=25_000))
 
     clear = client.send_role_message.call_args.args[1]
     assert isinstance(clear, StreamClearMessage)
@@ -1937,6 +1965,32 @@ def test_stream_clear_from_sends_no_frame_before_the_cut_again() -> None:
     frame_ts = [call.kwargs["timestamp_us"] for call in client.send_binary.call_args_list]
     assert frame_ts
     assert min(frame_ts) >= 1_060_000
+
+
+def test_stream_clear_from_keeps_counting_the_frames_before_the_cut() -> None:
+    """Frames the client keeps after a timestamped clear still count toward its buffer."""
+    client = _make_client_stub()
+    role = VisualizerV1Role(client=client)
+    _connect(role)
+    role.on_stream_start()
+    tracker = role.get_buffer_tracker()
+    assert tracker is not None
+    client.send_binary.side_effect = lambda _message, **kw: tracker.register(
+        kw["buffer_end_time_us"], kw["buffer_byte_count"], kw["duration_us"]
+    )
+    for index in range(4):
+        role.on_audio_chunk(_audio_chunk(1_000_000 + index * 25_000, duration_us=25_000))
+
+    role.on_stream_clear_from(1_050_000, 1_050_000)
+
+    clear = client.send_role_message.call_args.args[1]
+    assert isinstance(clear, StreamClearMessage)
+    kept = [
+        call.kwargs["buffer_byte_count"]
+        for call in client.send_binary.call_args_list
+        if call.kwargs["timestamp_us"] < clear.payload.from_timestamp
+    ]
+    assert tracker.buffered_bytes == sum(kept)
 
 
 def test_stream_clear_from_drops_pending_beats_from_the_cut_on() -> None:
