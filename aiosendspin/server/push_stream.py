@@ -11,7 +11,7 @@ import threading
 import weakref
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from errno import EAGAIN
 from functools import lru_cache
 from itertools import islice
@@ -863,6 +863,14 @@ class CachedPCMChunk:
 # PCM, without the fraction of a microsecond the stream carried there. Its first chunk
 # can so be stamped this much before the chunk it replaces, and still is that chunk.
 _RESUME_ROUNDING_US = 1
+
+
+def _not_starting_before(chunk: AudioChunk, start_us: int) -> AudioChunk:
+    """Return the chunk, moved to start at `start_us` when it is stamped just before it."""
+    early_us = start_us - chunk.timestamp_us
+    if early_us <= 0:
+        return chunk
+    return replace(chunk, timestamp_us=start_us, duration_us=chunk.duration_us - early_us)
 
 
 def _resume_lead_us(encoder: AudioTransformer | None) -> int:
@@ -2194,12 +2202,14 @@ class PushStream:
                     continue
                 not_before_us = self._resume_at_us.get(role)
                 for audio_chunk in audio_chunks:
+                    chunk = audio_chunk
                     if not_before_us is not None:
                         if audio_chunk.timestamp_us < not_before_us - _RESUME_ROUNDING_US:
                             continue
                         del self._resume_at_us[role]
+                        chunk = _not_starting_before(audio_chunk, not_before_us)
                         not_before_us = None
-                    role.on_audio_chunk(audio_chunk)
+                    role.on_audio_chunk(chunk)
 
         return cache_results
 
@@ -2311,10 +2321,7 @@ class PushStream:
         """Send cached chunks to a role, skipping chunks whose start is not in the future."""
         skipped_late = 0
         for cached_chunk in cached_chunks:
-            if (
-                not_before_us is not None
-                and cached_chunk.timestamp_us < not_before_us - _RESUME_ROUNDING_US
-            ):
+            if not_before_us is not None and cached_chunk.timestamp_us < not_before_us:
                 continue
             if cached_chunk.timestamp_us <= now_us:
                 skipped_late += 1
