@@ -25,6 +25,9 @@ def test_parse_withheld_roles_from_the_query() -> None:
     assert _parse_withheld_roles(
         make_mocked_request("GET", "/sendspin?withhold_roles=controller,%20source")
     ) == frozenset({"controller", "source"})
+    assert _parse_withheld_roles(
+        make_mocked_request("GET", "/sendspin?withhold_roles=&withhold_roles=controller")
+    ) == frozenset({"controller"})
     assert _parse_withheld_roles(make_mocked_request("GET", "/sendspin")) == frozenset()
     assert (
         _parse_withheld_roles(make_mocked_request("GET", "/sendspin?withhold_roles="))

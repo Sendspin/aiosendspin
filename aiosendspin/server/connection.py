@@ -295,7 +295,7 @@ def _parse_withheld_roles(request: web.Request | None) -> frozenset[str]:
     """
     if request is None:
         return frozenset()
-    raw = request.query.get(WITHHOLD_ROLES_QUERY_PARAM, "")
+    raw = ",".join(request.query.getall(WITHHOLD_ROLES_QUERY_PARAM, []))
     return frozenset(family for family in (part.strip() for part in raw.split(",")) if family)
 
 
