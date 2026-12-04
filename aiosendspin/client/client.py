@@ -18,6 +18,7 @@ from aiosendspin.models.core import (
     GroupUpdatePayload,
     ServerCommandPayload,
     ServerStatePayload,
+    StreamClearMessage,
     StreamStartMessage,
 )
 from aiosendspin.models.player import (
@@ -128,9 +129,11 @@ StreamStartCallback = Callable[[StreamStartMessage], None]
 StreamEndCallback = Callable[[list[str] | None], None]
 
 # Callback invoked when stream buffers should be cleared (e.g., seek operation).
-# Receives list of roles to clear, or None if all roles should be cleared.
-# Buffered data MUST be cleared for those roles, also while unavailable.
-StreamClearCallback = Callable[[list[str] | None], None]
+# Receives the stream/clear message. Its payload.roles are the roles to clear, or None for all
+# active player and visualizer streams. Its payload.from_timestamp is the server timestamp in
+# microseconds from which to clear, or None to clear all buffered data.
+# The buffered data from that time on MUST be cleared as each role defines, also while unavailable.
+StreamClearCallback = Callable[[StreamClearMessage], None]
 
 # Callback invoked with (server_timestamp_us, audio_data, format, send_ahead) when audio
 # chunks arrive. Audio data is the unchanged payload in the negotiated codec.
@@ -1471,10 +1474,17 @@ class SendspinClient:
     def add_stream_clear_listener(self, callback: StreamClearCallback) -> Callable[[], None]:
         """Add a listener for stream clear events.
 
-        The callback receives the roles to clear, or ``None`` for all. When the player
-        role is included, the embedder MUST drop all buffered audio and continue with
-        chunks received after the clear. Stream clear keeps arriving while the client
-        reports unavailable and MUST be handled then too.
+        The callback receives the ``stream/clear`` message. Its ``payload.roles`` are the roles
+        to clear, or ``None`` for all active player and visualizer streams, and its
+        ``payload.from_timestamp`` is the server time in microseconds to clear from. For those
+        roles, the embedder MUST drop the buffered chunks with a timestamp at or after
+        ``from_timestamp``, keep the earlier ones, and continue with data received after the
+        clear. Audio from that time on that the audio backend can no longer drop still
+        plays, and the embedder MUST then drop the audio received after the clear up to
+        where it ends. The first chunk after the clear can start earlier than chunks
+        received before it. When ``from_timestamp`` is ``None``, it MUST drop all buffered
+        data. Stream clear keeps arriving while the client reports unavailable and MUST be
+        handled then too.
 
         Returns:
             A function that removes this listener when called.
@@ -1734,11 +1744,11 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream end callback %s", callback)
 
-    def _notify_stream_clear(self, roles: list[str] | None) -> None:
+    def _notify_stream_clear(self, message: StreamClearMessage) -> None:
         """Dispatch a stream/clear to the registered listeners."""
         for callback in list(self._stream_clear_callbacks):
             try:
-                callback(roles)
+                callback(message)
             except Exception:
                 logger.exception("Error in stream clear callback %s", callback)
 
