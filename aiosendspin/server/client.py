@@ -143,6 +143,13 @@ class SendspinClient:
         self._roles_awaiting_state: set[str] = set()
 
         self.disconnect_behaviour = DisconnectBehaviour.UNGROUP
+        self.assigned_multichannel_group_id: str | None = None
+        """Multichannel group the application assigns this client to, used only by switch.
+
+        A switch on any client moves every available client with the same group along with it.
+        Overrides the group the player reports. Set it on the clients that can't report the
+        group, and again on a client re-created after cleanup.
+        """
 
         self._event_cbs: list[Callable[[SendspinClient, ClientEvent], None]] = []
         self._logger = PrefixLoggerAdapter(logger, client_id)
@@ -460,6 +467,8 @@ class SendspinClient:
                 await target.add_client(member)
 
     def _multichannel_group_id(self) -> str | None:
+        if self.assigned_multichannel_group_id is not None:
+            return self.assigned_multichannel_group_id
         if not has_role_family("player", self._negotiated_role_ids):
             return None
         state = self.get_role_state("player", PlayerPersistentState)

@@ -662,6 +662,25 @@ async def test_switch_leaves_unavailable_multichannel_member_in_place() -> None:
 
 
 @pytest.mark.asyncio
+async def test_switch_moves_assigned_multichannel_members_with_the_set() -> None:
+    """A client the app assigns to the set moves with it."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    bridge, _ = _make_client(server, "bridge", supported_roles=[Roles.METADATA.value])
+    bridge.assigned_multichannel_group_id = left._multichannel_group_id()  # noqa: SLF001
+    set_group = left.group
+    await set_group.add_client(bridge)
+    set_group.start_stream()
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert set(other.group.clients) == {other, left, right, bridge}
+
+
+@pytest.mark.asyncio
 async def test_controller_role_delegates_switch_command_to_client() -> None:
     """ControllerV1Role's on_command must hand SWITCH to the client state machine."""
     loop = asyncio.get_running_loop()
