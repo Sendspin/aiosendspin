@@ -262,6 +262,8 @@ class VisualizerFeatureExtractor:
 
         # (timestamp_us, energy) of the onset checks within the baseline span.
         self._onset_history: deque[tuple[int, float]] = deque()
+        # Onset energy of this chunk's frames, which equals the sum of their power spectrum.
+        self._frame_energies: dict[int, float] = {}
         self._last_peak_ts_us: int | None = None
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
         # Pitch octave-stabilization state: EMA of recent raw MIDI and the ts of
@@ -367,6 +369,7 @@ class VisualizerFeatureExtractor:
                 if peak is not None:
                     frames.append(ExtractedFrame(timestamp_us=onset_ts, peak=peak))
             frames.sort(key=lambda frame: frame.timestamp_us)
+            self._frame_energies.clear()
 
         self._trim_buffer()
         return frames
@@ -420,6 +423,8 @@ class VisualizerFeatureExtractor:
         window = self._window(emit_ts, self._window_samples)
         tables = self._fft_tables
         power = self._power_spectrum(window) if self._has_power_types else None
+        if power is not None and "peak" in types:
+            self._frame_energies[emit_ts] = float(np.sum(power))
 
         if "loudness" in types:
             loudness = self._compute_loudness(emit_ts)
@@ -665,13 +670,15 @@ class VisualizerFeatureExtractor:
 
     def _detect_onset(self, timestamp_us: int) -> int | None:
         """Return a peak strength when the energy rises past its recent average, else None."""
-        window = self._window(timestamp_us, self._window_samples)
-        tables = self._fft_tables
-        energy = (
-            float(np.mean(np.square(window * tables.hann, dtype=np.float64)))
-            * self._window_samples
-            / tables.hann_energy
-        )
+        energy = self._frame_energies.get(timestamp_us)
+        if energy is None:
+            window = self._window(timestamp_us, self._window_samples)
+            tables = self._fft_tables
+            energy = (
+                float(np.mean(np.square(window * tables.hann, dtype=np.float64)))
+                * self._window_samples
+                / tables.hann_energy
+            )
         history = self._onset_history
         while history and history[0][0] < timestamp_us - _ONSET_BASELINE_US:
             history.popleft()
