@@ -6076,6 +6076,43 @@ async def test_clear_from_at_a_commit_resends_every_sample(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cut_index", [52, 53, 54, 55])
+async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
+    mock_loop: Any, cut_index: int
+) -> None:
+    """A role that takes chunks as committed gets the one at the cut again."""
+    group = _DummyGroup(clients=[])
+    # the second role resamples, so the audio is prepared again from before the cut
+    as_committed, _resampled = roles = [
+        _DummyRole(AudioRequirements(sample_rate=rate, bit_depth=16, channels=2))
+        for rate in (44_100, 48_000)
+    ]
+    group.clients.extend(_DummyClient([role]) for role in roles)
+    stream = _group_stream(mock_loop, group)
+    source_format = AudioFormat(sample_rate=44_100, bit_depth=32, channels=2, sample_type="float")
+    # 3590 frames at 44.1 kHz are not a whole number of µs long
+    sizes = [4410, 3590] * 60
+
+    async def commit(first_index: int, count: int) -> list[int]:
+        starts = []
+        for frames in sizes[first_index : first_index + count]:
+            stream.prepare_audio(bytes(frames * 8), source_format)
+            starts.append(await stream.commit_audio())
+        return starts
+
+    starts = await commit(0, len(sizes))
+
+    assert await stream.clear_from(starts[cut_index]) is True
+    await commit(cut_index, 4)
+    await stream.flush_audio()
+
+    assert as_committed.clears == [starts[cut_index]]
+    assert len(as_committed.received) == cut_index + 4
+    for prev, nxt in pairwise(as_committed.received):
+        assert abs(nxt.timestamp_us - prev.timestamp_us - prev.duration_us) <= 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_rate", [48_000, 44_100])
 async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
     mock_loop: Any, source_rate: int

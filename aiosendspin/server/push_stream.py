@@ -859,6 +859,12 @@ class CachedPCMChunk:
     sample_type: Literal["int", "float"] = "int"
 
 
+# A resampler that is seeded again after a cut counts its timestamps from the cached
+# PCM, without the fraction of a microsecond the stream carried there. Its first chunk
+# can so be stamped this much before the chunk it replaces, and still is that chunk.
+_RESUME_ROUNDING_US = 1
+
+
 def _resume_lead_us(encoder: AudioTransformer | None) -> int:
     """Return how far before a resume point encoding starts so that a frame begins at it."""
     if encoder is None:
@@ -2189,7 +2195,7 @@ class PushStream:
                 not_before_us = self._resume_at_us.get(role)
                 for audio_chunk in audio_chunks:
                     if not_before_us is not None:
-                        if audio_chunk.timestamp_us < not_before_us:
+                        if audio_chunk.timestamp_us < not_before_us - _RESUME_ROUNDING_US:
                             continue
                         del self._resume_at_us[role]
                         not_before_us = None
@@ -2305,7 +2311,10 @@ class PushStream:
         """Send cached chunks to a role, skipping chunks whose start is not in the future."""
         skipped_late = 0
         for cached_chunk in cached_chunks:
-            if not_before_us is not None and cached_chunk.timestamp_us < not_before_us:
+            if (
+                not_before_us is not None
+                and cached_chunk.timestamp_us < not_before_us - _RESUME_ROUNDING_US
+            ):
                 continue
             if cached_chunk.timestamp_us <= now_us:
                 skipped_late += 1
