@@ -1895,7 +1895,7 @@ class SendspinConnection:
     def _handle_stream_clear(self, message: StreamClearMessage) -> None:
         roles = message.payload.roles
         logger.debug("Stream clear received for roles: %s", roles or "all")
-        self._client._notify_stream_clear(roles)  # noqa: SLF001
+        self._client._notify_stream_clear(message)  # noqa: SLF001
 
     def _handle_stream_end(self, message: StreamEndMessage) -> None:
         roles = message.payload.roles

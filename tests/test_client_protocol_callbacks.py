@@ -742,6 +742,26 @@ async def test_stream_start_with_only_application_objects_reaches_listener() -> 
 
 
 @pytest.mark.asyncio
+async def test_stream_clear_from_timestamp_reaches_listener() -> None:
+    """A timestamped stream/clear reaches the embedder with its from_timestamp."""
+    client = make_sdk_client(
+        client_name="Test Client",
+        roles=[Roles.PLAYER],
+        player_support=_player_support(),
+    )
+    captured: list[StreamClearMessage] = []
+    client.add_stream_clear_listener(captured.append)
+    connection = SendspinConnection(client)
+    message = StreamClearMessage(
+        payload=StreamClearPayload(roles=["player"], from_timestamp=5_000_000)
+    )
+
+    connection._handle_stream_clear(message)  # noqa: SLF001
+
+    assert captured == [message]
+
+
+@pytest.mark.asyncio
 async def test_application_binary_ids_reach_application_listener() -> None:
     """IDs 192-255 go to the application binary listener; other unknown IDs are dropped."""
     client = make_sdk_client(
@@ -1698,7 +1718,7 @@ async def test_unavailable_player_discards_audio_and_keeps_stream_control() -> N
     control: list[str] = []
     client.add_audio_chunk_listener(lambda ts, _data, _fmt, _send_ahead: chunks.append(ts))
     client.add_stream_start_listener(lambda _message: control.append("start"))
-    client.add_stream_clear_listener(lambda _roles: control.append("clear"))
+    client.add_stream_clear_listener(lambda _message: control.append("clear"))
     client.add_stream_end_listener(lambda _roles: control.append("end"))
     start = StreamStartMessage(payload=StreamStartPayload(player=_stream_start_player()))
 
