@@ -30,6 +30,7 @@ from aiosendspin.models.player import (
 )
 from aiosendspin.models.types import (
     AudioCodec,
+    GoodbyeReason,
     MediaCommand,
     PlaybackStateType,
     PlayerCommand,
@@ -659,6 +660,29 @@ async def test_switch_leaves_unavailable_multichannel_member_in_place() -> None:
 
     assert left.group is other.group
     assert right.group is right_group
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("goodbye_reason", "moves"), [(None, True), (GoodbyeReason.ANOTHER_SERVER, False)]
+)
+async def test_switch_moves_offline_multichannel_member_unless_another_server_holds_it(
+    goodbye_reason: GoodbyeReason | None,
+    moves: bool,  # noqa: FBT001
+) -> None:
+    """An offline member moves with the set unless it left for another server."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    right.detach_connection(goodbye_reason)
+    await asyncio.sleep(0)
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert left.group is other.group
+    assert (right.group is other.group) is moves
 
 
 @pytest.mark.asyncio

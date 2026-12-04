@@ -486,11 +486,15 @@ class SendspinClient:
         )
 
     def _switch_unit(self) -> list[SendspinClient]:
-        """Return this client and the available, reachable clients in its multichannel group."""
+        """Return this client and the available clients in its multichannel group."""
         return [self] + [
             client
-            for client in self._switch_reachable_clients()
-            if client is not self and client.available and self._shares_multichannel_group(client)
+            for client in self._server.clients
+            if client is not self
+            and client.available
+            # Skip clients that left for another server or lost their pairing.
+            and client._last_goodbye_reason not in _RETAINED_GOODBYE_REASONS  # noqa: SLF001
+            and self._shares_multichannel_group(client)
         ]
 
     def _get_all_groups(self) -> list[SendspinGroup]:
