@@ -7,6 +7,7 @@ SendspinServer is the core of the music listening experience, responsible for:
 """
 
 __all__ = [
+    "WITHHOLD_ROLES_QUERY_PARAM",
     "AudioCodec",
     "AudioFormat",
     "ClientAddedEvent",
@@ -53,6 +54,7 @@ from aiosendspin.models.types import AudioCodec, SignalState
 
 from .audio import AudioFormat
 from .client import ConnectionSecurity, DisconnectBehaviour, SendspinClient
+from .connection import WITHHOLD_ROLES_QUERY_PARAM
 from .events import (
     ClientAvailabilityChangedEvent,
     ClientEvent,
