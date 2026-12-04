@@ -11,7 +11,7 @@ import threading
 import weakref
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from errno import EAGAIN
 from functools import lru_cache
 from itertools import islice
@@ -857,6 +857,20 @@ class CachedPCMChunk:
     bit_depth: int
     channels: int
     sample_type: Literal["int", "float"] = "int"
+
+
+# A resampler that is seeded again after a cut counts its timestamps from the cached
+# PCM, without the fraction of a microsecond the stream carried there. Its first chunk
+# can so be stamped this much before the chunk it replaces, and still is that chunk.
+_RESUME_ROUNDING_US = 1
+
+
+def _starting_at_resume_point(chunk: CachedChunk, resume_at_us: int) -> CachedChunk:
+    """Return the chunk, moved to start at the resume point when it is stamped just before it."""
+    early_us = resume_at_us - chunk.timestamp_us
+    if not 0 < early_us <= _RESUME_ROUNDING_US:
+        return chunk
+    return replace(chunk, timestamp_us=resume_at_us, duration_us=chunk.duration_us - early_us)
 
 
 def _resume_lead_us(encoder: AudioTransformer | None) -> int:
@@ -2160,11 +2174,17 @@ class PushStream:
                 # this key; caching these frames would repopulate the transform key
                 # the boundary just evicted.
                 continue
+            # The roles of a key resume at the same point after a cut.
+            resume_at_us = next(
+                (self._resume_at_us[role] for role in roles if role in self._resume_at_us), None
+            )
             cached_for_key: list[CachedChunk] = []
             for data, ts, dur in frame_list:
                 cached = CachedChunk(
                     timestamp_us=ts, duration_us=dur, payload=data, byte_count=len(data)
                 )
+                if resume_at_us is not None:
+                    cached = _starting_at_resume_point(cached, resume_at_us)
                 cached_for_key.append(cached)
             if not cached_for_key:
                 continue
