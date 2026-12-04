@@ -1359,7 +1359,7 @@ class SendspinConnection:
                         server_id=self._server.id,
                         name=truncate_utf8(self._server.name, FRIENDLY_NAME_MAX_BYTES),
                         version=1,
-                        active_roles=self._negotiated_roles,
+                        active_roles=self._without_withheld_roles(self._negotiated_roles),
                         connection_reason="playback" if dialed_playback else "discovery",
                     )
                 ).to_json()
