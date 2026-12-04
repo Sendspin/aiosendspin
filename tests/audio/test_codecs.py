@@ -116,6 +116,27 @@ def test_flac_decoder_preserves_multichannel_frame_width() -> None:
     assert len(pcm) <= len(decoded) <= len(pcm) + 4608 * channels * 2
 
 
+@pytest.mark.parametrize("channels", [3, 4, 5, 6, 7, 8])
+def test_flac_roundtrip_keeps_each_channel_in_its_position(channels: int) -> None:
+    """FLAC encoding and decoding return every channel's samples in the same position."""
+    sample_rate = 48000
+    samples = [(c + 1) * 1000 + i % 100 for i in range(4800) for c in range(channels)]
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    encoder = create_encoder("flac", sample_rate=sample_rate, bit_depth=16, channels=channels)
+    frames = encoder.process(pcm, 0, 0) + encoder.flush()
+    decoder = create_decoder(
+        "flac",
+        sample_rate=sample_rate,
+        bit_depth=16,
+        channels=channels,
+        codec_header=encoder.get_codec_header(),
+    )
+
+    decoded = b"".join(decoder.decode(frame) for frame, _ in frames) + decoder.flush()
+
+    assert decoded[: len(pcm)] == pcm
+
+
 @pytest.mark.parametrize(
     ("codec", "bit_depth", "expected"),
     [
