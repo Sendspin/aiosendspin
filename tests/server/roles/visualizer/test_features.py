@@ -7,15 +7,51 @@ import math
 import struct
 
 import numpy as np
+import pytest
 
 from aiosendspin.models.types import BinaryMessageType
 from aiosendspin.models.visualizer import (
     StreamStartVisualizer,
     VisualizerSpectrum,
 )
-from aiosendspin.server.roles.visualizer.features import VisualizerFeatureExtractor
+from aiosendspin.server.roles.visualizer.features import (
+    VisualizerFeatureExtractor,
+    _power_to_uint16,
+)
 from aiosendspin.server.roles.visualizer.packing import pack_visualizer_frame
 from tests.server.roles.visualizer.conftest import sine_pcm_16bit
+
+_SAMPLE_RATE = 48_000
+# Middle of the first 2048-sample window at 48 kHz, rounded up.
+_FIRST_FRAME_OFFSET_US = 21_334
+
+
+def _to_db(value: int) -> float:
+    return value * 60.0 / 65535.0 - 60.0
+
+
+def _tone(hz: float, duration_s: float, amplitude: float = 1.0) -> np.ndarray:
+    t = np.arange(int(_SAMPLE_RATE * duration_s)) / _SAMPLE_RATE
+    return amplitude * np.sin(2.0 * np.pi * hz * t)
+
+
+def _feed(extractor: VisualizerFeatureExtractor, samples: np.ndarray, start_ts_us: int = 0) -> list:
+    """Feed mono or (frames, channels) float samples in 25 ms chunks and return all frames."""
+    if samples.ndim == 1:
+        samples = np.stack([samples, samples], axis=1)
+    pcm = (np.clip(samples, -1.0, 32767 / 32768) * 32768).astype("<i2")
+    frames: list = []
+    for start in range(0, pcm.shape[0], 1_200):
+        ts = start_ts_us + start * 1_000_000 // _SAMPLE_RATE
+        frames.extend(extractor.process_chunk(pcm[start : start + 1_200].tobytes(), ts))
+    return frames
+
+
+def _extractor(
+    types: tuple[str, ...], rate_max: int = 60, spectrum: VisualizerSpectrum | None = None
+) -> VisualizerFeatureExtractor:
+    config = StreamStartVisualizer(types=types, rate_max=rate_max, spectrum=spectrum)
+    return VisualizerFeatureExtractor(sample_rate=_SAMPLE_RATE, channels=2, config=config)
 
 
 def _dual_sine_pcm_16bit(
@@ -55,14 +91,14 @@ def test_extractor_produces_loudness_peak_and_spectrum() -> None:
     """Extractor returns non-empty features for a sine wave."""
     config = _spectrum_config()
     extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
+    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.05)
 
     frames = extractor.process_chunk(pcm, 1_000_000)
 
     assert frames, "first chunk should produce at least one frame"
     frame = frames[0]
-    # Trailing window: first chunk's frame is anchored at chunk end.
-    assert frame.timestamp_us == 1_025_000
+    # The first frame is the first full window, stamped at its middle.
+    assert frame.timestamp_us == 1_000_000 + _FIRST_FRAME_OFFSET_US
     assert frame.loudness is not None
     assert frame.loudness > 0
     assert frame.f_peak_freq is not None
@@ -118,38 +154,183 @@ def test_peak_frequency_uses_compensated_magnitude() -> None:
     assert abs(frame.f_peak_freq - 2_000) < 400
 
 
-def test_spectrum_db_mapping_is_linear_near_floor() -> None:
-    """A bin at -57 dB encodes at 5% of full scale."""
-    extractor = VisualizerFeatureExtractor(
-        sample_rate=48_000, channels=2, config=_spectrum_config()
-    )
-    freqs = np.fft.rfftfreq(2048, d=1.0 / 48_000).astype(np.float32)
-    magnitude = np.zeros(freqs.size, dtype=np.float32)
-    ref = (freqs.size * 2 - 1) / 4.0
-    magnitude[100] = ref * 10.0 ** (-57.0 / 20.0)
+def test_db_mapping_is_linear_near_floor() -> None:
+    """A power at -57 dB encodes at 5% of full scale."""
+    encoded = _power_to_uint16(np.array([10.0 ** (-57.0 / 10.0)]))
 
-    binned = extractor._compute_binned_spectrum(  # noqa: SLF001
-        freqs=freqs, magnitude=magnitude, n_bins=1, f_min=0, f_max=24_000, scale="lin"
-    )
-
-    assert abs(int(binned[0]) - round(0.05 * 65535)) <= 1
+    assert abs(int(encoded[0]) - round(0.05 * 65535)) <= 1
 
 
 def test_spectrum_bins_span_requested_range_above_nyquist() -> None:
     """With f_max above Nyquist, bins keep the requested spacing and the top bins stay empty."""
-    extractor = VisualizerFeatureExtractor(
-        sample_rate=48_000, channels=2, config=_spectrum_config()
+    extractor = _extractor(
+        ("spectrum",),
+        spectrum=VisualizerSpectrum(n_disp_bins=2, scale="lin", f_min=0, f_max=48_000),
     )
-    freqs = np.fft.rfftfreq(2048, d=1.0 / 48_000).astype(np.float32)
-    magnitude = np.zeros(freqs.size, dtype=np.float32)
-    magnitude[int(np.argmin(np.abs(freqs - 16_000.0)))] = (freqs.size * 2 - 1) / 4.0
+    tables = extractor._fft_tables  # noqa: SLF001
+    power = np.zeros(tables.freqs.size)
+    power[int(np.argmin(np.abs(tables.freqs - 16_000.0)))] = 0.5
 
-    binned = extractor._compute_binned_spectrum(  # noqa: SLF001
-        freqs=freqs, magnitude=magnitude, n_bins=2, f_min=0, f_max=48_000, scale="lin"
-    )
+    binned = extractor._compute_spectrum(power, tables)  # noqa: SLF001
 
     assert binned[0] > 0
     assert binned[1] == 0
+
+
+def test_spectrum_collects_the_whole_dc_and_nyquist_bins() -> None:
+    """A display bin from 0 Hz to Nyquist holds all the power of the first and last FFT bins."""
+    extractor = _extractor(
+        ("spectrum",),
+        spectrum=VisualizerSpectrum(n_disp_bins=1, scale="lin", f_min=0, f_max=24_000),
+    )
+    tables = extractor._fft_tables  # noqa: SLF001
+
+    for edge in (0, -1):
+        power = np.zeros(tables.freqs.size)
+        power[edge] = 1.0
+        assert extractor._compute_spectrum(power, tables)[0] == 65535  # noqa: SLF001
+
+
+def test_full_scale_sine_reads_minus_3_db() -> None:
+    """A full-scale 1 kHz sine reads about -3 dB as loudness and as f_peak amplitude."""
+    extractor = _extractor(("loudness", "f_peak"))
+
+    frame = _feed(extractor, _tone(1000.0, 0.2))[-1]
+
+    assert frame.loudness is not None
+    assert frame.f_peak_amp is not None
+    assert abs(_to_db(frame.loudness) + 3.01) < 0.1
+    assert abs(_to_db(frame.f_peak_amp) + 3.01) < 0.2
+
+
+@pytest.mark.parametrize(("hz", "a_weighting_db"), [(35.15625, -37.18), (50.0, -30.27)])
+def test_f_peak_reads_a_bass_tone_at_its_frequency_and_a_weighted_level(
+    hz: float, a_weighting_db: float
+) -> None:
+    """Every frame of a full-scale bass sine reads its frequency at -3 dB plus its A-weighting."""
+    frames = _feed(_extractor(("f_peak",)), _tone(hz, 0.3))[2:]
+
+    for frame in frames:
+        assert abs(frame.f_peak_freq - hz) <= 1
+        assert abs(_to_db(frame.f_peak_amp) - (a_weighting_db - 3.01)) < 0.6
+
+
+def test_f_peak_stays_at_the_a_weighted_peak_of_a_falling_spectrum() -> None:
+    """With power falling as 1/f, f_peak reads the A-weighted peak bin, not the lowest bin."""
+    extractor = _extractor(("f_peak",))
+    tables = extractor._fft_tables  # noqa: SLF001
+    power = np.zeros(tables.freqs.size)
+    power[1:] = 1e-2 * tables.freqs[1] / tables.freqs[1:]
+    power[0] = 2.0 * power[1]
+    a_weighted_peak_hz = tables.freqs[int(np.argmax(power * tables.a_gain))]
+
+    freq, _ = extractor._compute_f_peak(power, tables)  # noqa: SLF001
+
+    assert abs(freq - a_weighted_peak_hz) <= tables.freqs[1]
+
+
+def test_loudness_is_k_weighted() -> None:
+    """K-weighting and its -0.691 dB offset lower a full-scale 100 Hz sine to about -4.8 dB."""
+    extractor = _extractor(("loudness",))
+
+    frames = _feed(extractor, _tone(100.0, 0.3))[-6:]
+
+    # A 40 ms window holds a partial cycle of 100 Hz, so single frames ripple around the level.
+    assert abs(np.mean([_to_db(f.loudness) for f in frames]) + 4.83) < 0.1
+
+
+def test_spectrum_bin_sums_unweighted_power() -> None:
+    """A display bin around a full-scale 100 Hz sine holds all of its power, about -3 dB."""
+    extractor = _extractor(
+        ("spectrum",),
+        spectrum=VisualizerSpectrum(n_disp_bins=1, scale="lin", f_min=50, f_max=150),
+    )
+
+    frame = _feed(extractor, _tone(100.0, 0.2))[-1]
+
+    assert frame.spectrum is not None
+    assert abs(_to_db(int(frame.spectrum[0])) + 3.01) < 0.1
+
+
+def test_display_bins_narrower_than_fft_bins_share_its_power() -> None:
+    """1 Hz display bins next to a tone split the power of the FFT bins they overlap."""
+    extractor = _extractor(
+        ("spectrum",),
+        spectrum=VisualizerSpectrum(n_disp_bins=10, scale="lin", f_min=990, f_max=1000),
+    )
+
+    whole = _extractor(
+        ("spectrum",),
+        spectrum=VisualizerSpectrum(n_disp_bins=1, scale="lin", f_min=990, f_max=1000),
+    )
+
+    frame = _feed(extractor, _tone(1000.0, 0.2))[-1]
+    whole_frame = _feed(whole, _tone(1000.0, 0.2))[-1]
+
+    assert frame.spectrum is not None
+    assert whole_frame.spectrum is not None
+    shares = 10.0 ** (np.array([_to_db(int(v)) for v in frame.spectrum]) / 10.0)
+    assert abs(10.0 * np.log10(shares.sum()) - _to_db(int(whole_frame.spectrum[0]))) < 0.1
+    # 990 to 996 Hz lies inside one FFT bin, so those display bins get equal shares.
+    assert frame.spectrum[0] > 0
+    assert len(set(frame.spectrum[:6])) == 1
+
+
+def test_channels_are_averaged_by_power() -> None:
+    """Stereo channels in antiphase read as loud as one channel in every value, not as silence."""
+    extractor = _extractor(
+        ("loudness", "f_peak", "spectrum", "peak"),
+        spectrum=VisualizerSpectrum(n_disp_bins=1, scale="lin", f_min=500, f_max=1500),
+    )
+    # Half scale avoids clipping, so the channels cancel exactly when their samples are averaged.
+    tone = np.concatenate([np.zeros(_SAMPLE_RATE // 2), _tone(1000.0, 0.2, amplitude=0.5)])
+
+    frames = _feed(extractor, np.stack([tone, -tone], axis=1))
+    frame = next(f for f in reversed(frames) if f.loudness is not None)
+
+    assert frame.loudness is not None
+    assert frame.f_peak_amp is not None
+    assert frame.spectrum is not None
+    assert abs(_to_db(frame.loudness) + 9.03) < 0.1
+    assert abs(_to_db(frame.f_peak_amp) + 9.03) < 0.2
+    assert abs(_to_db(int(frame.spectrum[0])) + 9.03) < 0.1
+    assert any(f.peak for f in frames)
+
+
+def test_loudness_counts_a_burst_equally_wherever_it_falls() -> None:
+    """A 5 ms burst reads the same peak loudness at any position between two frames."""
+    levels = []
+    for offset_us in range(0, 34_000, 3_000):
+        extractor = _extractor(("loudness",), rate_max=30)
+        samples = np.zeros(_SAMPLE_RATE // 2)
+        start = (200_000 + offset_us) * _SAMPLE_RATE // 1_000_000
+        samples[start : start + 240] = _tone(1000.0, 0.005)
+        levels.append(max(_to_db(f.loudness) for f in _feed(extractor, samples)))
+
+    assert max(levels) - min(levels) < 0.3, levels
+
+
+def test_frame_is_stamped_at_its_window_middle() -> None:
+    """The frames that read a 10 ms burst at its full level are centered on the burst."""
+    extractor = _extractor(("loudness",))
+    samples = np.zeros(_SAMPLE_RATE)
+    samples[24_000:24_480] = _tone(1000.0, 0.01)
+
+    frames = _feed(extractor, samples)
+
+    top = max(frame.loudness for frame in frames)
+    loudest = [frame.timestamp_us for frame in frames if frame.loudness == top]
+    assert abs((loudest[0] + loudest[-1]) / 2 - 505_000) <= 16_667 // 2
+
+
+def test_loudness_window_spans_one_hop_at_low_rate_max() -> None:
+    """At rate_max 5 loudness covers 200 ms, so a 20 ms full-scale burst reads 10 dB under -3 dB."""
+    samples = np.zeros(2 * _SAMPLE_RATE)
+    samples[24_000:24_960] = _tone(1000.0, 0.02)
+
+    frames = _feed(_extractor(("loudness",), 5), samples)
+
+    assert abs(_to_db(max(f.loudness for f in frames)) + 13.0) < 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -213,12 +394,15 @@ def test_hop_never_exceeds_rate_max() -> None:
 
 
 def test_one_frame_per_chunk_with_rate_max_equal_chunk_rate() -> None:
-    """At rate_max=40 (chunk cadence) every chunk yields exactly one frame."""
+    """At rate_max=40 (chunk cadence) every chunk after the first yields exactly one frame."""
     config = _spectrum_config(rate_max=40)
     extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
+    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
 
-    frames = _feed_steady_chunks(extractor, sample_rate=48_000, channels=2, hz=1000.0, chunks=10)
-    assert len(frames) == 10
+    counts = [len(extractor.process_chunk(pcm, i * 25_000)) for i in range(10)]
+
+    # The first 25 ms chunk is shorter than one window.
+    assert counts == [0] + [1] * 9
 
 
 def test_high_rate_max_caps_at_window_resolution() -> None:
@@ -239,14 +423,14 @@ def test_reset_clears_emit_cursor_and_buffer() -> None:
     _feed_steady_chunks(extractor, sample_rate=48_000, channels=2, hz=1000.0, chunks=5)
     extractor.reset()
 
-    # After reset, first chunk anchors emit cursor to its chunk end again.
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
+    # After reset, the first frame is the first full window of the next chunk again.
+    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.05)
     frames = extractor.process_chunk(pcm, 9_000_000)
-    assert frames[0].timestamp_us == 9_025_000
+    assert frames[0].timestamp_us == 9_000_000 + _FIRST_FRAME_OFFSET_US
 
 
 def test_reset_lets_frames_restart_at_earlier_timestamps() -> None:
-    """After reset() the first frame anchors at the new chunk end, even before earlier frames."""
+    """After reset() the first frame follows the new chunk, even before earlier frames."""
     config = _spectrum_config(rate_max=30)
     extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
 
@@ -255,9 +439,9 @@ def test_reset_lets_frames_restart_at_earlier_timestamps() -> None:
     )
     extractor.reset()
 
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
+    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.05)
     frames = extractor.process_chunk(pcm, 1_000_000)
-    assert frames[0].timestamp_us == 1_025_000
+    assert frames[0].timestamp_us == 1_000_000 + _FIRST_FRAME_OFFSET_US
 
 
 # ---------------------------------------------------------------------------
@@ -271,11 +455,7 @@ def test_spectrum_stable_on_constant_tone() -> None:
     extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
 
     frames = _feed_steady_chunks(extractor, sample_rate=48_000, channels=2, hz=1000.0, chunks=40)
-    # Drop the warmup half: EMA + larger windows need time to stabilize.
-    steady = frames[len(frames) // 2 :]
-    assert steady
-    spectra = np.stack([f.spectrum for f in steady if f.spectrum is not None])
-    # Identify the loudest bin once stable.
+    spectra = np.stack([f.spectrum for f in frames if f.spectrum is not None])
     loudest_idx = int(np.argmax(spectra.mean(axis=0)))
     column = spectra[:, loudest_idx].astype(np.float64)
     mean = column.mean()
@@ -295,8 +475,7 @@ def test_f_peak_stable_on_constant_tone() -> None:
     extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
 
     frames = _feed_steady_chunks(extractor, sample_rate=48_000, channels=2, hz=1000.0, chunks=40)
-    steady = frames[len(frames) // 2 :]
-    freqs = np.array([f.f_peak_freq for f in steady if f.f_peak_freq is not None])
+    freqs = np.array([f.f_peak_freq for f in frames if f.f_peak_freq is not None])
     assert freqs.size > 5
     # All frames should sit within a ±5 Hz envelope of the median peak.
     median = float(np.median(freqs))
@@ -305,62 +484,23 @@ def test_f_peak_stable_on_constant_tone() -> None:
     assert abs(median - 1000.0) < 30.0
 
 
-def test_spectrum_ema_converges_after_silence_to_tone_transition() -> None:
-    """After step input, spectrum EMA reaches >=95% of steady value within a few hops."""
-    config = _spectrum_config(rate_max=60)
-    extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
-
-    # First half: silence. Second half: tone. Feed via independent calls so
-    # the buffer transitions cleanly.
-    silence = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
-    silence = b"\x00" * len(silence)
-    for i in range(10):
-        extractor.process_chunk(silence, i * 25_000)
-    # Now feed tone chunks and collect frames.
-    tone_frames: list = []
-    for i in range(40):
-        pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
-        tone_frames.extend(extractor.process_chunk(pcm, (10 + i) * 25_000))
-
-    assert tone_frames
-    spectra = np.stack([f.spectrum for f in tone_frames if f.spectrum is not None])
-    loudest_idx = int(np.argmax(spectra[-1]))
-    steady_value = float(spectra[-5:, loudest_idx].mean())
-    # Find when EMA crosses 95% of steady.
-    column = spectra[:, loudest_idx].astype(np.float64)
-    crossing = np.argmax(column >= 0.95 * steady_value)
-    assert crossing > 0, "EMA never reached steady"
-    # alpha=0.4 → 95% within ~6 frames; allow generous slack.
-    assert crossing < 15, f"EMA convergence too slow: {crossing} frames"
-
-
-def test_loudness_ema_smooths_step_input() -> None:
-    """Loudness on step input rises monotonically over ~3-5 frames."""
-    config = StreamStartVisualizer(
-        types=("loudness",),
-        rate_max=60,
-        spectrum=None,
+def test_frames_are_not_smoothed_across_windows() -> None:
+    """After silence, the first frame whose window is all tone already reads the steady level."""
+    extractor = _extractor(
+        ("loudness", "spectrum"),
+        spectrum=VisualizerSpectrum(n_disp_bins=8, scale="lin", f_min=20, f_max=16_000),
     )
-    extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
+    tone_start_us = 500_000
 
-    silence = b"\x00" * (48_000 * 2 * 2 // 40)  # 25 ms stereo PCM16
-    for i in range(5):
-        extractor.process_chunk(silence, i * 25_000)
-    loudness_trace: list = []
-    for i in range(20):
-        pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.025)
-        loudness_trace.extend(
-            frame.loudness
-            for frame in extractor.process_chunk(pcm, (5 + i) * 25_000)
-            if frame.loudness is not None
-        )
-    assert len(loudness_trace) >= 5
-    # Loudness should rise (EMA-smoothed), not snap to peak instantly.
-    first = loudness_trace[0]
-    last = loudness_trace[-1]
-    assert last > first
-    # Smoothing visible: no single-frame jump from 0 to peak.
-    assert first < 0.8 * last
+    frames = _feed(extractor, np.concatenate([np.zeros(_SAMPLE_RATE // 2), _tone(1000.0, 0.5)]))
+
+    in_tone = [f for f in frames if f.timestamp_us - _FIRST_FRAME_OFFSET_US >= tone_start_us]
+    in_silence = [f for f in frames if f.timestamp_us + _FIRST_FRAME_OFFSET_US <= tone_start_us]
+    assert len(in_tone) > 5
+    # The K-weighting filter still rings briefly from the tone's start, so allow 0.1 dB.
+    assert all(abs(_to_db(f.loudness) - _to_db(in_tone[-1].loudness)) < 0.1 for f in in_tone)
+    assert all(np.array_equal(f.spectrum, in_tone[-1].spectrum) for f in in_tone)
+    assert all(f.loudness == 0 for f in in_silence)
 
 
 def test_peak_detected_promptly_with_low_rate_max() -> None:
@@ -377,7 +517,50 @@ def test_peak_detected_promptly_with_low_rate_max() -> None:
 
     peak_ts = [f.timestamp_us for f in frames if f.peak is not None]
     assert peak_ts, "no peak detected"
-    assert 500_000 < peak_ts[0] <= 550_000
+    # Onsets are stamped at the middle of their window, which can start up to half a window early.
+    assert 500_000 - _FIRST_FRAME_OFFSET_US < peak_ts[0] <= 525_000
+
+
+def test_peak_checks_start_before_a_long_loudness_window_fills() -> None:
+    """A 1 s loudness window at rate_max 1 does not hide a burst 300 ms into the stream."""
+    extractor = _extractor(("loudness", "peak"), rate_max=1)
+    samples = np.zeros(_SAMPLE_RATE * 2)
+    samples[14_400:15_600] = _tone(1000.0, 0.025)
+
+    peak_ts = [f.timestamp_us for f in _feed(extractor, samples) if f.peak is not None]
+
+    assert peak_ts, "no peak detected"
+    assert 300_000 - _FIRST_FRAME_OFFSET_US < peak_ts[0] <= 325_000
+
+
+def test_peak_fires_only_when_energy_rises_past_the_threshold() -> None:
+    """A 1.5x power step fires no peak, a 2.5x step fires peaks with a low strength."""
+    quiet = _tone(1000.0, 0.5, amplitude=0.1)
+    strengths = {}
+    for ratio in (1.5, 2.5):
+        extractor = _extractor(("peak",))
+        loud = _tone(1000.0, 0.5, amplitude=0.1 * math.sqrt(ratio))
+        frames = _feed(extractor, np.concatenate([quiet, loud]))
+        strengths[ratio] = [f.peak for f in frames if f.peak is not None]
+
+    assert strengths[1.5] == []
+    assert strengths[2.5]
+    # Strength grows from 1 at a ratio of 1.6 to 255 at 7.6.
+    assert min(strengths[2.5]) >= 1
+    assert max(strengths[2.5]) <= 255 * (2.5 - 1.6) / 6.0
+
+
+def test_peaks_keep_80_ms_apart() -> None:
+    """A large step keeps the energy above its average for a while, firing peaks 80 ms apart."""
+    extractor = _extractor(("peak",))
+    samples = np.concatenate([_tone(1000.0, 0.5, amplitude=0.01), _tone(1000.0, 0.5)])
+
+    peak_ts = [f.timestamp_us for f in _feed(extractor, samples) if f.peak is not None]
+
+    gaps = np.diff(peak_ts)
+    assert len(gaps) > 0
+    assert gaps.min() >= 80_000
+    assert gaps.min() < 80_000 + 17_000
 
 
 def test_peak_and_periodic_frames_merge_in_timestamp_order() -> None:
@@ -494,26 +677,3 @@ def test_window_samples_scales_with_sample_rate() -> None:
     )
     assert extractor_48k._window_samples == 2048  # noqa: SLF001
     assert extractor_96k._window_samples == 4096  # noqa: SLF001
-
-
-def test_fft_size_caches_reused_across_frames() -> None:
-    """Per-window-size caches (hann, rfftfreq, bin assignment) are reused, not rebuilt."""
-    config = _spectrum_config(rate_max=60)
-    extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
-    # 100ms chunk fills the rolling buffer so the window settles to its full
-    # size (2048) on the very first frame.
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.1)
-
-    assert extractor.process_chunk(pcm, 1_000_000)
-    hann = extractor._hann_window  # noqa: SLF001
-    freqs = extractor._rfftfreq  # noqa: SLF001
-    bin_cache = extractor._spectrum_bin_cache  # noqa: SLF001
-    assert hann is not None
-    assert freqs is not None
-    assert bin_cache is not None
-
-    # Contiguous second chunk → same window size → cached arrays reused verbatim.
-    assert extractor.process_chunk(pcm, 1_100_000)
-    assert extractor._hann_window is hann  # noqa: SLF001
-    assert extractor._rfftfreq is freqs  # noqa: SLF001
-    assert extractor._spectrum_bin_cache is bin_cache  # noqa: SLF001

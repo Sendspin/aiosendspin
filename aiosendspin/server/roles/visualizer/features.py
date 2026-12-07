@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,15 +17,22 @@ from aiosendspin.models.visualizer import StreamStartVisualizer
 # see `_window_samples_for_rate`.
 _DEFAULT_WINDOW_SAMPLES = 2048
 _REFERENCE_SAMPLE_RATE = 48_000
-# Below this many samples the FFT result is too coarse to be worth emitting.
-_MIN_WINDOW_SAMPLES = 256
-# Temporal smoothing factors (new sample weight). 0 = no smoothing, 1 = no memory.
-_SPECTRUM_EMA_ALPHA = 0.4
-_LOUDNESS_EMA_ALPHA = 0.5
-# f_peak hysteresis: only switch reported peak bin when its magnitude exceeds
-# the held peak's magnitude by this ratio. Suppresses bin-hop jitter between
-# near-equal neighbours on steady tones.
-_F_PEAK_SWITCH_RATIO = 1.10
+# ITU-R BS.1770 K-weighting at 48 kHz as (b, a) biquads: high shelf, then high pass.
+_K_WEIGHT_BIQUADS_48K = (
+    (
+        (1.53512485958697, -2.69169618940638, 1.19839281085285),
+        (1.0, -1.69065929318241, 0.73248077421585),
+    ),
+    (
+        (1.0, -2.0, 1.0),
+        (1.0, -1.99004745483398, 0.99007225036621),
+    ),
+)
+_K_WEIGHT_OFFSET_DB = -0.691
+# Earlier audio run through the K-weighting filter so it settles before a loudness window.
+_K_WEIGHT_SETTLE_SAMPLES = 2048
+# A Hann window reads a sine between two bins at most 1.42 dB low.
+_HANN_MAX_SCALLOPING_GAIN = 10.0 ** (1.42 / 10.0)
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
 # Pitch (YINFFT) search bounds and gating. The floor is set to the melody
 # register (not the bass) so octave-down errors fall below it and are rejected.
@@ -52,6 +60,11 @@ _PITCH_REGISTER_GAP_US = 400_000
 # Fixed onset hop, independent of `rate_max`. Changing it changes `peak` sensitivity.
 # Rounded up like the periodic hop, so it equals the hop of a `rate_max` 60 client.
 _ONSET_HOP_US = -(-1_000_000 // 60)
+_ONSET_BASELINE_US = 300_000
+_ONSET_MIN_GAP_US = 80_000
+_ONSET_THRESHOLD_RATIO = 1.6
+_PERIODIC_TYPES = ("loudness", "f_peak", "spectrum", "pitch")
+_POWER_TYPES = ("f_peak", "spectrum")
 
 
 @dataclass(frozen=True)
@@ -72,6 +85,47 @@ class ExtractedFrame:
     pitch_confidence: int | None = None
 
 
+@dataclass(frozen=True)
+class _FftTables:
+    """Constants for turning a Hann-windowed FFT into power."""
+
+    hann: np.ndarray
+    hann_energy: float
+    # Multiplies |X|² so the bins sum to the window's weighted mean square.
+    bin_scale: np.ndarray
+    # Equivalent noise bandwidth in bins, turns a sine's peak-bin power into its power.
+    enbw: float
+    freqs: np.ndarray
+    # FFT bin edges, half a bin spacing either side of each bin, kept between 0 Hz and Nyquist.
+    bin_edges: np.ndarray
+    a_gain: np.ndarray
+
+    @classmethod
+    def build(cls, n: int, sample_rate: int) -> _FftTables:
+        hann = np.hanning(n)
+        hann_energy = float(np.sum(np.square(hann)))
+        freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+        bin_scale = np.full(freqs.size, 2.0 / (n * hann_energy))
+        bin_scale[0] /= 2.0
+        if n % 2 == 0:
+            bin_scale[-1] /= 2.0
+        spacing = sample_rate / n
+        bin_edges = np.clip(
+            np.append(freqs - spacing / 2.0, freqs[-1] + spacing / 2.0),
+            0.0,
+            sample_rate / 2.0,
+        )
+        return cls(
+            hann=hann.astype(np.float32)[:, np.newaxis],
+            hann_energy=hann_energy,
+            bin_scale=bin_scale,
+            enbw=n * hann_energy / float(np.sum(hann)) ** 2,
+            freqs=freqs,
+            bin_edges=bin_edges,
+            a_gain=_a_weight_power_gain(freqs),
+        )
+
+
 def _hz_to_mel(hz: np.ndarray) -> np.ndarray:
     return 2595.0 * np.log10(1.0 + hz / 700.0)
 
@@ -80,17 +134,28 @@ def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
 
-def _db_norm(value: float, ref: float) -> float:
-    """Map a linear A-weighted magnitude to the spec's [0, 1] dB scale.
+def _power_to_uint16(power: np.ndarray) -> np.ndarray:
+    """Map power relative to a full-scale square wave to the spec's dB scale in `[0, 65535]`."""
+    db = 10.0 * np.log10(np.maximum(power, 1e-12))
+    scaled: np.ndarray = np.clip((db + 60.0) / 60.0, 0.0, 1.0) * 65535.0
+    return scaled.astype(np.uint16)
 
-    -60 dB maps to 0, 0 dB to 1, linear in dB across that window. `ref` is the
-    full-scale reference in the caller's domain. Shared by `loudness` and the
-    `f_peak` amplitude so both use the single dB mapping the spec pins for
-    visualizer amplitudes.
-    """
-    ratio = max(value / ref, 1e-10)
-    db = 20.0 * np.log10(ratio)
-    return float(np.clip((db + 60.0) / 60.0, 0.0, 1.0))
+
+def _k_weight_response(freqs: np.ndarray) -> np.ndarray:
+    z1 = np.exp(-2j * np.pi * freqs / 48_000.0)
+    response = np.ones(freqs.size, dtype=np.complex128)
+    for b, a in _K_WEIGHT_BIQUADS_48K:
+        response *= (b[0] + b[1] * z1 + b[2] * z1 * z1) / (a[0] + a[1] * z1 + a[2] * z1 * z1)
+    return response
+
+
+def _a_weight_power_gain(freqs: np.ndarray) -> np.ndarray:
+    f2 = np.square(freqs)
+    r_a = (12194.0**2 * f2**2) / (
+        (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
+    )
+    gain: np.ndarray = np.square(r_a) * 10.0 ** (2.0 / 10.0)
+    return gain
 
 
 class VisualizerFeatureExtractor:
@@ -109,39 +174,44 @@ class VisualizerFeatureExtractor:
         self._channels = channels
         self._config = config
 
-        # Hop is derived from rate_max, rounded up. Zero/negative means "one frame per chunk":
-        # cursor is reset to chunk_end after every chunk.
-        self._hop_us: int = -(-1_000_000 // config.rate_max) if config.rate_max > 0 else 0
-        self._has_periodic_types = any(
-            t in config.types for t in ("loudness", "f_peak", "spectrum", "pitch")
-        )
+        self._hop_us: int = -(-1_000_000 // config.rate_max)
+        self._has_periodic_types = any(t in config.types for t in _PERIODIC_TYPES)
+        self._has_power_types = any(t in config.types for t in _POWER_TYPES)
         self._window_samples: int = min(self._window_samples_for_rate(sample_rate), sample_rate)
+        self._loudness_samples = max(
+            self._window_samples, -(-self._hop_us * sample_rate // 1_000_000)
+        )
+        longest = self._loudness_samples if "loudness" in config.types else self._window_samples
+        # Windows are centered on their frame's timestamp.
+        self._lead_samples = longest // 2
+        self._lookahead_samples = longest - self._lead_samples
+        self._max_window_samples = longest
+        if "loudness" in config.types:
+            self._max_window_samples += _K_WEIGHT_SETTLE_SAMPLES
 
-        # Rolling mono buffer + ts of its first sample.
-        self._buffer: np.ndarray = np.zeros(0, dtype=np.float32)
-        self._buffer_start_ts_us: int | None = None
+        # Rolling (frames, channels) buffer. Its first frame is frame
+        # `_dropped_frames` counted from `_origin_ts_us`.
+        self._buffer: np.ndarray = np.zeros((0, channels), dtype=np.float32)
+        self._origin_ts_us: int | None = None
+        self._dropped_frames = 0
         # Cursor: ts of the NEXT frame to emit. Set on first chunk.
         self._next_emit_ts_us: int | None = None
         self._last_emit_ts_us = last_emit_ts_us
         self._next_onset_ts_us: int | None = None
 
-        # Per-FFT-size caches for values that are constant once the window
-        # size settles (recomputing them every frame is pure overhead on
-        # constrained hardware). Keyed by window length so the brief warmup
-        # ramp, where the window grows, refreshes them and then they stick.
-        self._hann_window: np.ndarray | None = None
-        self._rfftfreq: np.ndarray | None = None
-        # (freqs.size, valid mask, bin-index array) for the spectrum binning.
-        self._spectrum_bin_cache: tuple[int, np.ndarray, np.ndarray] | None = None
+        self._fft_tables = _FftTables.build(self._window_samples, sample_rate)
+        self._k_responses: dict[int, np.ndarray] = {}
+        self._spectrum_edges: np.ndarray | None = None
+        if config.spectrum is not None:
+            self._spectrum_edges = self._frequency_bin_edges(
+                n_bins=config.spectrum.n_disp_bins,
+                f_min=config.spectrum.f_min,
+                f_max=config.spectrum.f_max,
+                scale=config.spectrum.scale,
+            )
 
-        # Smoothing / hysteresis state.
-        self._spectrum_ema: np.ndarray | None = None
-        self._loudness_ema: float | None = None
-        self._a_weight_cache: np.ndarray | None = None
-        self._f_peak_last_idx: int | None = None
-        # Onset detector state: EMA of A-weighted energy. A new frame fires a
-        # `peak` when current energy exceeds the EMA by a threshold ratio.
-        self._energy_ema: float | None = None
+        # (timestamp_us, energy) of the onset checks within the baseline span.
+        self._onset_history: deque[tuple[int, float]] = deque()
         self._last_peak_ts_us: int | None = None
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
         # Pitch octave-stabilization state: EMA of recent raw MIDI and the ts of
@@ -153,6 +223,11 @@ class VisualizerFeatureExtractor:
     def last_emit_ts_us(self) -> int | None:
         """Timestamp of the last periodic frame, None before the first."""
         return self._last_emit_ts_us
+
+    @property
+    def lookahead_us(self) -> int:
+        """How far a chunk's end runs ahead of the latest frame it can produce."""
+        return -(-self._lookahead_samples * 1_000_000 // self._sample_rate)
 
     @staticmethod
     def _window_samples_for_rate(sample_rate: int) -> int:
@@ -170,146 +245,136 @@ class VisualizerFeatureExtractor:
 
     def reset(self) -> None:
         """Reset extractor state at stream boundaries."""
-        self._buffer = np.zeros(0, dtype=np.float32)
-        self._buffer_start_ts_us = None
-        self._next_emit_ts_us = None
+        self._restart_buffer()
         self._last_emit_ts_us = None
-        self._next_onset_ts_us = None
-        self._spectrum_ema = None
-        self._loudness_ema = None
-        self._f_peak_last_idx = None
-        self._energy_ema = None
         self._last_peak_ts_us = None
         self._pitch_register = None
         self._pitch_last_ts_us = None
 
+    def _restart_buffer(self) -> None:
+        self._buffer = np.zeros((0, self._channels), dtype=np.float32)
+        self._origin_ts_us = None
+        self._dropped_frames = 0
+        self._next_emit_ts_us = None
+        self._next_onset_ts_us = None
+        self._onset_history.clear()
+
     def process_chunk(self, pcm: bytes, timestamp_us: int) -> list[ExtractedFrame]:
         """Append PCM and emit one frame per hop boundary that fits, plus detected onsets.
 
-        Returns frames in non-decreasing timestamp order. May be empty if the
-        chunk is too short to advance past the next hop boundary.
+        Frames are stamped at the middle of their window, so each chunk yields
+        frames up to `lookahead_us` before its end. Returns frames in
+        non-decreasing timestamp order. May be empty if the chunk is too short
+        to advance past the next hop boundary.
         """
-        mono = self._decode_pcm_to_mono_float32(pcm)
-        if mono.size == 0:
+        samples = self._decode_pcm(pcm)
+        if samples.shape[0] == 0:
             return []
 
-        chunk_duration_us = round(mono.size * 1_000_000 / self._sample_rate)
-        chunk_end_ts_us = timestamp_us + chunk_duration_us
+        # Discontinuity in chunk timestamps (seek, codec restart, sparse
+        # feeding) invalidates the rolling buffer's contiguous-sample
+        # assumption. Reset and treat this chunk as a fresh start.
+        if (
+            self._origin_ts_us is not None
+            and abs(timestamp_us - self._frame_ts_us(self._buffer.shape[0])) > 1_000
+        ):
+            self._restart_buffer()
 
-        if self._buffer_start_ts_us is not None:
-            expected_ts = self._buffer_start_ts_us + round(
-                self._buffer.size * 1_000_000 / self._sample_rate
-            )
-            # Discontinuity in chunk timestamps (seek, codec restart, sparse
-            # feeding) invalidates the rolling buffer's contiguous-sample
-            # assumption. Reset and treat this chunk as a fresh start.
-            if abs(timestamp_us - expected_ts) > 1_000:
-                self._buffer = np.zeros(0, dtype=np.float32)
-                self._buffer_start_ts_us = None
-                self._next_emit_ts_us = None
-                self._next_onset_ts_us = None
-
-        if self._buffer_start_ts_us is None:
-            self._buffer = mono.copy()
-            self._buffer_start_ts_us = timestamp_us
-            # Anchor first emit at chunk end so the first frame's window
-            # covers the whole chunk, and at least one hop after the last frame.
-            self._next_emit_ts_us = chunk_end_ts_us
+        if self._origin_ts_us is None:
+            self._buffer = samples.copy()
+            self._origin_ts_us = timestamp_us
+            # The first full window, but at least one hop after the last frame.
+            first_ts_us = timestamp_us + -(-self._lead_samples * 1_000_000 // self._sample_rate)
+            self._next_emit_ts_us = first_ts_us
             if self._last_emit_ts_us is not None:
-                self._next_emit_ts_us = max(chunk_end_ts_us, self._last_emit_ts_us + self._hop_us)
-            self._next_onset_ts_us = chunk_end_ts_us
+                self._next_emit_ts_us = max(first_ts_us, self._last_emit_ts_us + self._hop_us)
+            self._next_onset_ts_us = timestamp_us + -(
+                -(self._window_samples // 2) * 1_000_000 // self._sample_rate
+            )
         else:
-            self._buffer = np.concatenate([self._buffer, mono])
+            self._buffer = np.concatenate([self._buffer, samples])
 
-        # `rate_max <= 0` falls back to one frame per chunk at chunk end.
-        if self._hop_us <= 0:
-            self._next_emit_ts_us = chunk_end_ts_us
-
+        # Periodic frames and onsets share one horizon so their timestamps
+        # never interleave across calls.
+        horizon_ts_us = self._frame_ts_us(self._buffer.shape[0] - self._lookahead_samples)
         frames: list[ExtractedFrame] = []
         assert self._next_emit_ts_us is not None
-        while self._has_periodic_types and self._next_emit_ts_us <= chunk_end_ts_us:
-            emit_ts = self._next_emit_ts_us
-            window = self._extract_window(emit_ts)
-            if window is None:
-                if self._hop_us <= 0:
-                    break
-                self._next_emit_ts_us += self._hop_us
-                continue
-            frames.append(self._compute_frame(window, emit_ts))
-            self._last_emit_ts_us = emit_ts
-            if self._hop_us <= 0:
-                self._next_emit_ts_us = chunk_end_ts_us + 1
-                break
+        while self._has_periodic_types and self._next_emit_ts_us <= horizon_ts_us:
+            frames.append(self._compute_frame(self._next_emit_ts_us))
+            self._last_emit_ts_us = self._next_emit_ts_us
             self._next_emit_ts_us += self._hop_us
 
         if "peak" in self._config.types:
-            frames.extend(self._detect_onsets(chunk_end_ts_us))
+            assert self._next_onset_ts_us is not None
+            while self._next_onset_ts_us <= horizon_ts_us:
+                onset_ts = self._next_onset_ts_us
+                self._next_onset_ts_us += _ONSET_HOP_US
+                peak = self._detect_onset(onset_ts)
+                if peak is not None:
+                    frames.append(ExtractedFrame(timestamp_us=onset_ts, peak=peak))
             frames.sort(key=lambda frame: frame.timestamp_us)
 
         self._trim_buffer()
         return frames
 
-    def _detect_onsets(self, chunk_end_ts_us: int) -> list[ExtractedFrame]:
-        frames: list[ExtractedFrame] = []
-        assert self._next_onset_ts_us is not None
-        while self._next_onset_ts_us <= chunk_end_ts_us:
-            onset_ts = self._next_onset_ts_us
-            self._next_onset_ts_us += _ONSET_HOP_US
-            window = self._extract_window(onset_ts)
-            if window is None:
-                continue
-            freqs, magnitude = self._fft_magnitude(window)
-            compensated = self._apply_psychoacoustic_compensation(freqs, magnitude)
-            peak = self._detect_onset(compensated, onset_ts)
-            if peak is not None:
-                frames.append(ExtractedFrame(timestamp_us=onset_ts, peak=peak))
-        return frames
+    def _frame_ts_us(self, buffer_index: int) -> int:
+        """Return the timestamp of the buffer frame at `buffer_index`, rounded down."""
+        assert self._origin_ts_us is not None
+        offset = (self._dropped_frames + buffer_index) * 1_000_000
+        return self._origin_ts_us + offset // self._sample_rate
 
-    def _extract_window(self, emit_ts: int) -> np.ndarray | None:
-        """Return up to `_window_samples` PCM samples ending at `emit_ts`.
+    def _window(self, center_ts_us: int, n: int, *, history: int = 0) -> np.ndarray:
+        """Return `n` buffered frames centered on `center_ts_us`, after `history` earlier frames.
 
-        Returns None when fewer than `_MIN_WINDOW_SAMPLES` are available.
+        Frames before the start of the buffered audio read as silence.
         """
-        assert self._buffer_start_ts_us is not None
-        emit_idx = round((emit_ts - self._buffer_start_ts_us) * self._sample_rate / 1_000_000)
-        emit_idx = min(emit_idx, self._buffer.size)
-        if emit_idx < _MIN_WINDOW_SAMPLES:
-            return None
-        n = min(self._window_samples, emit_idx)
-        return self._buffer[emit_idx - n : emit_idx]
+        assert self._origin_ts_us is not None
+        elapsed = (center_ts_us - self._origin_ts_us) * self._sample_rate
+        center = (elapsed + 500_000) // 1_000_000 - self._dropped_frames
+        start = center - n // 2 - history
+        window = self._buffer[max(start, 0) : start + n + history]
+        if start < 0:
+            silence = np.zeros((-start, self._channels), dtype=np.float32)
+            window = np.concatenate([silence, window])
+        return window
 
     def _trim_buffer(self) -> None:
-        """Bound buffer growth — keep the last `_window_samples` only."""
-        keep = self._window_samples
-        if self._buffer.size > keep * 2:
-            drop = self._buffer.size - keep
+        """Bound buffer growth, keeping the longest window."""
+        keep = self._max_window_samples
+        if self._buffer.shape[0] > keep * 2:
+            self._dropped_frames += self._buffer.shape[0] - keep
             self._buffer = self._buffer[-keep:]
-            assert self._buffer_start_ts_us is not None
-            self._buffer_start_ts_us += round(drop * 1_000_000 / self._sample_rate)
 
-    def _compute_frame(self, mono: np.ndarray, emit_ts: int) -> ExtractedFrame:
-        """Compute a single frame from a windowed mono PCM slice."""
+    def _compute_frame(self, emit_ts: int) -> ExtractedFrame:
+        """Compute a single frame from the windows centered on `emit_ts`."""
         loudness: int | None = None
         f_peak_freq: int | None = None
         f_peak_amp: int | None = None
         spectrum: np.ndarray | None = None
         pitch_midi_q88: int | None = None
         pitch_confidence: int | None = None
+        types = self._config.types
 
-        freqs, magnitude = self._fft_magnitude(mono)
-        compensated = self._apply_psychoacoustic_compensation(freqs, magnitude)
+        window = self._window(emit_ts, self._window_samples)
+        tables = self._fft_tables
+        power = self._power_spectrum(window) if self._has_power_types else None
 
-        if "loudness" in self._config.types:
-            loudness = self._compute_loudness_db(compensated, mono.size)
+        if "loudness" in types:
+            loudness = self._compute_loudness(emit_ts)
 
-        if "f_peak" in self._config.types:
-            f_peak_freq, f_peak_amp = self._compute_f_peak(freqs, compensated, mono.size)
+        if "f_peak" in types:
+            assert power is not None
+            f_peak_freq, f_peak_amp = self._compute_f_peak(power, tables)
 
-        if "spectrum" in self._config.types:
-            spectrum = self._compute_spectrum(freqs, compensated)
+        if "spectrum" in types:
+            assert power is not None
+            spectrum = self._compute_spectrum(power, tables)
 
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        if "pitch" in self._config.types:
+        if "pitch" in types:
+            mono = np.mean(window, axis=1, dtype=np.float32)
+            magnitude = np.abs(np.fft.rfft(mono * tables.hann[:, 0])).astype(np.float32)
+            magnitude[0] = 0.0
             pitch_midi_q88, pitch_confidence = self._compute_pitch_yinfft(mono, magnitude)
             if pitch_midi_q88 is None:
                 self._pitch_register = None
@@ -327,73 +392,50 @@ class VisualizerFeatureExtractor:
             pitch_confidence=pitch_confidence,
         )
 
-    def _compute_loudness_db(self, compensated: np.ndarray, n_samples: int) -> int:
-        """A-weighted, dB-scaled loudness in `[0, 65535]`, lightly smoothed.
+    def _compute_loudness(self, emit_ts: int) -> int:
+        """Return the mean square of the K-weighted window centered on `emit_ts` as uint16 dB."""
+        n = self._loudness_samples
+        segment = self._window(emit_ts, n, history=_K_WEIGHT_SETTLE_SAMPLES)
+        size = 1 << (segment.shape[0] - 1).bit_length()
+        response = self._k_responses.get(size)
+        if response is None:
+            freqs = np.fft.rfftfreq(size, d=1.0 / self._sample_rate)
+            response = _k_weight_response(freqs)[:, np.newaxis]
+            self._k_responses[size] = response
+        # Filtering by FFT wraps around, which only mixes in the filter's decayed tail.
+        filtered = np.fft.irfft(np.fft.rfft(segment, n=size, axis=0) * response, n=size, axis=0)
+        window = filtered[_K_WEIGHT_SETTLE_SAMPLES : _K_WEIGHT_SETTLE_SAMPLES + n]
+        mean_square = float(np.mean(np.square(window, dtype=np.float64)))
+        return int(_power_to_uint16(np.asarray(mean_square * 10.0 ** (_K_WEIGHT_OFFSET_DB / 10.0))))
 
-        Mirrors the spectrum encoding: -60 dB → 0, 0 dB → 65535, linear in dB
-        across that window.
-        """
-        if compensated.size == 0:
-            return 0
-        weighted_power = float(np.sum(np.square(compensated, dtype=np.float64)))
-        rms = np.sqrt(2.0 * weighted_power) / max(n_samples, 1)
-        # Full-scale sine through Hanning has RMS ≈ sqrt(3/16) ≈ 0.43.
-        ref = float(np.sqrt(3.0 / 16.0))
-        normalized = _db_norm(float(rms), ref)
-        if self._loudness_ema is None:
-            self._loudness_ema = normalized
-        else:
-            self._loudness_ema = (
-                _LOUDNESS_EMA_ALPHA * normalized + (1.0 - _LOUDNESS_EMA_ALPHA) * self._loudness_ema
-            )
-        return int(self._loudness_ema * 65535.0)
-
-    def _compute_f_peak(
-        self, freqs: np.ndarray, compensated: np.ndarray, n_samples: int
-    ) -> tuple[int, int]:
-        """Return (freq_hz, amp_db_q16) for the dominant FFT bin with sub-bin interpolation."""
-        if compensated.size == 0:
+    def _compute_f_peak(self, power: np.ndarray, tables: _FftTables) -> tuple[int, int]:
+        """Return (freq_hz, amp_db_q16) for the dominant A-weighted FFT bin."""
+        idx = int(np.argmax(power * tables.a_gain))
+        if power[idx] * tables.a_gain[idx] <= 0.0:
             return 0, 0
-        candidate_idx = int(np.argmax(compensated))
-        last_idx = self._f_peak_last_idx
-        # Hysteresis: stay on the previously held bin unless the new candidate's
-        # magnitude exceeds it by the switch ratio.
-        if (
-            last_idx is not None
-            and 0 <= last_idx < compensated.size
-            and candidate_idx != last_idx
-            and compensated[candidate_idx] < _F_PEAK_SWITCH_RATIO * compensated[last_idx]
-        ):
-            idx = last_idx
-        else:
-            idx = candidate_idx
-        self._f_peak_last_idx = idx
-        if idx >= freqs.size or compensated[idx] <= 0.0:
-            return 0, 0
-        # Parabolic interpolation across the bin's neighbours for sub-bin freq.
-        peak_mag = float(compensated[idx])
-        peak_hz_float = float(freqs[idx])
-        if 0 < idx < compensated.size - 1:
-            a = float(compensated[idx - 1])
-            b = float(compensated[idx])
-            c = float(compensated[idx + 1])
+        # The A-weighting slope can pick the bin next to a bass peak, so step onto the peak.
+        left = power[idx - 1] if idx > 0 else 0.0
+        right = power[idx + 1] if idx < power.size - 1 else 0.0
+        if max(left, right) > power[idx]:
+            idx += -1 if left > right else 1
+        peak_hz = float(tables.freqs[idx])
+        peak_power = float(power[idx])
+        if 0 < idx < power.size - 1:
+            # Parabolic interpolation on log power for the sub-bin frequency and level.
+            a, b, c = np.log(np.maximum(power[idx - 1 : idx + 2], 1e-30))
             denom = a - 2.0 * b + c
-            if abs(denom) > 1e-12:
-                delta = 0.5 * (a - c) / denom
-                # Clamp to ±1 bin so a bad neighbour can't fling the peak.
-                delta = float(np.clip(delta, -1.0, 1.0))
-                bin_hz = float(freqs[idx + 1] - freqs[idx]) if idx + 1 < freqs.size else 0.0
-                peak_hz_float = float(freqs[idx]) + delta * bin_hz
-                peak_mag = b - 0.25 * (a - c) * delta
-        peak_hz = int(np.clip(round(peak_hz_float), 0, 65535))
-        # Convert peak magnitude to the shared dB encoding so the amp value
-        # matches `loudness`/`spectrum` scaling. Full-scale sine through Hanning
-        # has rfft peak N/2, reduced to N/4 by the window.
-        ref = max(float(n_samples) / 4.0, 1.0)
-        amp = int(_db_norm(peak_mag, ref) * 65535.0)
-        if peak_hz == 0:
-            amp = 0
-        return peak_hz, amp
+            if denom < 0.0:
+                delta = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+                peak_hz += delta * float(tables.freqs[1])
+                peak_power = min(
+                    float(np.exp(b - 0.25 * (a - c) * delta)),
+                    peak_power * _HANN_MAX_SCALLOPING_GAIN,
+                )
+        freq = int(np.clip(round(peak_hz), 0, 65535))
+        if freq == 0:
+            return 0, 0
+        weighted_power = peak_power * float(_a_weight_power_gain(np.asarray(peak_hz)))
+        return freq, int(_power_to_uint16(np.asarray(weighted_power * tables.enbw)))
 
     # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
     def _compute_pitch_yinfft(
@@ -425,7 +467,7 @@ class VisualizerFeatureExtractor:
 
         # DC-remove before the RMS voicing check: a small DC bias (e.g.
         # 0.01 amplitude → -40 dBFS) would otherwise pass the floor and,
-        # combined with `_fft_magnitude` zeroing bin 0, produce a
+        # combined with the zeroed magnitude bin 0, produce a
         # confident ghost pitch from a constant signal.
         mono_dc_removed = mono - np.mean(mono, dtype=np.float64)
         rms = float(np.sqrt(np.mean(np.square(mono_dc_removed, dtype=np.float64))))
@@ -528,168 +570,55 @@ class VisualizerFeatureExtractor:
         self._pitch_last_ts_us = emit_ts
         return int(np.clip(emit * 256.0, 0, 65535))
 
-    def _detect_onset(self, compensated: np.ndarray, timestamp_us: int) -> int | None:
-        """Energy-based onset detector.
+    def _detect_onset(self, timestamp_us: int) -> int | None:
+        """Return a peak strength when the energy rises past its recent average, else None."""
+        window = self._window(timestamp_us, self._window_samples)
+        tables = self._fft_tables
+        energy = (
+            float(np.mean(np.square(window * tables.hann, dtype=np.float64)))
+            * self._window_samples
+            / tables.hann_energy
+        )
+        history = self._onset_history
+        while history and history[0][0] < timestamp_us - _ONSET_BASELINE_US:
+            history.popleft()
+        baseline = sum(e for _, e in history) / len(history) if history else None
+        history.append((timestamp_us, energy))
+        if baseline is None:
+            return None
+        if (
+            self._last_peak_ts_us is not None
+            and timestamp_us - self._last_peak_ts_us < _ONSET_MIN_GAP_US
+        ):
+            return None
+        ratio = energy / max(baseline, 1e-12)
+        if ratio <= _ONSET_THRESHOLD_RATIO:
+            return None
+        self._last_peak_ts_us = timestamp_us
+        excess = ratio - _ONSET_THRESHOLD_RATIO
+        return max(1, int(np.clip(excess / 6.0, 0.0, 1.0) * 255.0))
 
-        Maintains an EMA of A-weighted broadband energy. When the current frame
-        exceeds that average by a fixed multiplier, fires a peak whose strength
-        (0-255) scales with the excess. Returns None when no onset is detected.
-        """
-        if compensated.size == 0:
-            return None
-        energy = float(np.sum(np.square(compensated.astype(np.float64))))
-        # Bootstrap EMA on first frame.
-        if self._energy_ema is None or self._energy_ema <= 0.0:
-            self._energy_ema = max(energy, 1e-12)
-            return None
-        ema = self._energy_ema
-        # Minimum 80 ms gap between successive onsets.
-        if self._last_peak_ts_us is not None and timestamp_us - self._last_peak_ts_us < 80_000:
-            # Still update EMA so the running average tracks loud passages.
-            self._energy_ema = 0.9 * ema + 0.1 * energy
-            return None
-        threshold_multiplier = 1.6
-        if energy > threshold_multiplier * ema:
-            # Strength scales the excess into 0-255 over a ~6x range.
-            excess = (energy / ema) - threshold_multiplier
-            strength = int(np.clip(excess / 6.0, 0.0, 1.0) * 255.0)
-            # Fast attack on EMA so we don't keep firing on a sustained rise.
-            self._energy_ema = 0.6 * ema + 0.4 * energy
-            self._last_peak_ts_us = timestamp_us
-            return max(1, strength)
-        # Standard EMA update outside onset events.
-        self._energy_ema = 0.9 * ema + 0.1 * energy
-        return None
-
-    def _decode_pcm_to_mono_float32(self, pcm: bytes) -> np.ndarray:
-        """Decode little-endian signed PCM16 to mono float32 in [-1, 1]."""
+    def _decode_pcm(self, pcm: bytes) -> np.ndarray:
+        """Decode little-endian signed PCM16 to (frames, channels) float32 in [-1, 1)."""
         raw = np.frombuffer(pcm, dtype="<i2")
-        if raw.size == 0:
-            return np.zeros(0, dtype=np.float32)
+        frame_count = raw.size // self._channels
+        frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
+        return frames.astype(np.float32) / 32768.0
 
-        if self._channels > 1:
-            frame_count = raw.size // self._channels
-            if frame_count <= 0:
-                return np.zeros(0, dtype=np.float32)
-            reshaped = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
-            mono = np.mean(reshaped.astype(np.float32), axis=1, dtype=np.float32)
-        else:
-            mono = raw.astype(np.float32)
-
-        return np.asarray(np.clip(mono / 32768.0, -1.0, 1.0))
-
-    def _fft_magnitude(self, mono: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return FFT frequency bins and normalized magnitudes."""
-        if mono.size <= 1:
-            return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
-
-        n = mono.size
-        if self._hann_window is None or self._hann_window.size != n:
-            self._hann_window = np.hanning(n).astype(np.float32)
-            self._rfftfreq = np.fft.rfftfreq(n, d=1.0 / float(self._sample_rate)).astype(np.float32)
-        assert self._rfftfreq is not None
-        windowed = mono * self._hann_window
-        spectrum = np.fft.rfft(windowed)
-        magnitude = np.abs(spectrum).astype(np.float32)
-        freqs = self._rfftfreq
-
-        # Drop DC for peak/spectrum display.
-        if magnitude.size > 0:
-            magnitude[0] = 0.0
-        return freqs, magnitude
-
-    def _apply_psychoacoustic_compensation(
-        self, freqs: np.ndarray, magnitude: np.ndarray
-    ) -> np.ndarray:
-        """Apply A-weighting gain so display tracks perceived loudness better."""
-        if freqs.size == 0 or magnitude.size == 0:
-            return magnitude
-
-        # Cache A-weight gains for the current FFT size.
-        if self._a_weight_cache is None or self._a_weight_cache.size != freqs.size:
-            f = np.maximum(freqs.astype(np.float64), 1.0)
-            f2 = f * f
-            ra_num = (12194.0**2) * (f2**2)
-            ra_den = (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
-            ra = np.clip(ra_num / np.maximum(ra_den, 1e-20), 1e-12, None)
-            a_db = 2.0 + (20.0 * np.log10(ra))
-            a_db = np.clip(a_db, -50.0, 6.0)
-            self._a_weight_cache = np.power(10.0, a_db / 20.0).astype(np.float32)
-
-        result: np.ndarray = magnitude * self._a_weight_cache
+    def _power_spectrum(self, window: np.ndarray) -> np.ndarray:
+        """Return the power per FFT bin of a Hann-windowed frame, averaged over channels."""
+        tables = self._fft_tables
+        spectrum = np.fft.rfft(window * tables.hann, axis=0)
+        power = np.mean(np.square(spectrum.real) + np.square(spectrum.imag), axis=1)
+        result: np.ndarray = power * tables.bin_scale
         return result
 
-    def _compute_spectrum(self, freqs: np.ndarray, magnitude: np.ndarray) -> np.ndarray:
-        """Compute binned spectrum with per-bin EMA smoothing."""
-        spectrum_cfg = self._config.spectrum
-        if spectrum_cfg is None:
-            raise ValueError("spectrum in config.types but config.spectrum is None")
-
-        computed = self._compute_binned_spectrum(
-            freqs=freqs,
-            magnitude=magnitude,
-            n_bins=spectrum_cfg.n_disp_bins,
-            f_min=spectrum_cfg.f_min,
-            f_max=spectrum_cfg.f_max,
-            scale=spectrum_cfg.scale,
-        )
-        # Per-bin EMA in normalized space, then quantize to uint16.
-        new_norm = computed.astype(np.float32) / 65535.0
-        if self._spectrum_ema is None or self._spectrum_ema.size != new_norm.size:
-            self._spectrum_ema = new_norm.copy()
-        else:
-            self._spectrum_ema = (
-                _SPECTRUM_EMA_ALPHA * new_norm + (1.0 - _SPECTRUM_EMA_ALPHA) * self._spectrum_ema
-            )
-        return (np.clip(self._spectrum_ema, 0.0, 1.0) * 65535.0).astype(np.uint16)
-
-    def _compute_binned_spectrum(
-        self,
-        *,
-        freqs: np.ndarray,
-        magnitude: np.ndarray,
-        n_bins: int,
-        f_min: int,
-        f_max: int,
-        scale: Literal["lin", "log", "mel"],
-    ) -> np.ndarray:
-        if freqs.size == 0 or magnitude.size == 0:
-            return np.zeros(n_bins, dtype=np.uint16)
-
-        lo = max(0, f_min)
-        hi = f_max
-        if hi <= lo:
-            return np.zeros(n_bins, dtype=np.uint16)
-
-        # Bin assignment is constant for a fixed freq grid + config; compute it
-        # once per window size and reuse (digitize over ~1k bins per frame is
-        # otherwise a steady cost). f_min/f_max/scale are fixed for the
-        # extractor's lifetime, so freqs.size alone keys the cache.
-        cache = self._spectrum_bin_cache
-        if cache is not None and cache[0] == freqs.size:
-            _, valid, idx = cache
-        else:
-            edges = self._frequency_bin_edges(n_bins=n_bins, f_min=lo, f_max=hi, scale=scale)
-            bin_indices = np.digitize(freqs, edges) - 1
-            valid = (bin_indices >= 0) & (bin_indices < n_bins)
-            idx = bin_indices[valid]
-            self._spectrum_bin_cache = (freqs.size, valid, idx)
-        mag = magnitude[valid]
-
-        sq = mag.astype(np.float64) ** 2
-        sums = np.bincount(idx, weights=sq, minlength=n_bins).astype(np.float32)
-        binned = np.sqrt(sums)
-
-        # dB scale: map [-60 dB, 0 dB] relative to full-scale sine → [0, 65535].
-        # Full-scale sine has rfft peak N/2, reduced to N/4 by Hanning window.
-        n = freqs.size * 2 - 1
-        ref = max(float(n) / 4.0, 1.0)
-        ratio = np.maximum(binned / ref, 1e-10)
-        db = 20.0 * np.log10(ratio)
-        db_floor = -60.0
-        t = (db - db_floor) / -db_floor
-        t = np.clip(t, 0.0, 1.0)
-        return (t * 65535.0).astype(np.uint16)
+    def _compute_spectrum(self, power: np.ndarray, tables: _FftTables) -> np.ndarray:
+        """Sum the power in each display bin, splitting FFT bins by overlap in Hz."""
+        assert self._spectrum_edges is not None
+        cumulative = np.concatenate(([0.0], np.cumsum(power)))
+        at_edges = np.interp(self._spectrum_edges, tables.bin_edges, cumulative)
+        return _power_to_uint16(np.diff(at_edges))
 
     def _frequency_bin_edges(
         self, *, n_bins: int, f_min: int, f_max: int, scale: Literal["lin", "log", "mel"]

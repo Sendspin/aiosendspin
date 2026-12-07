@@ -172,7 +172,7 @@ class VisualizerV1Role(Role):
         # flow-mode track change) is not dropped behind it. `UNAVAILABLE` lifts
         # the cap (no beats coming, so full send-ahead is fine).
         self._holdback_active: bool = False
-        self._pending_frames: deque[tuple[int, bytes, BinaryMessageType, int, int]] = deque()
+        self._pending_frames: deque[tuple[int, bytes, BinaryMessageType]] = deque()
         self._release_timer: asyncio.TimerHandle | None = None
 
     @property
@@ -407,26 +407,20 @@ class VisualizerV1Role(Role):
         """
         if not self.has_connection() or self._stream_config is None:
             return
-        # Drain pending beats that fall at or before this chunk's start
-        # so they precede the chunk's periodic frames. Frames inside the
-        # chunk drain further as they emit.
-        self._drain_beats_up_to(chunk.timestamp_us)
         if self._extractor is None:
+            self._drain_beats_up_to(chunk.timestamp_us)
             return
-        end_time_us = chunk.timestamp_us + chunk.duration_us
         for frame in self._extractor.process_chunk(chunk.data, chunk.timestamp_us):
             if self._clear_from_us is not None and frame.timestamp_us < self._clear_from_us:
                 continue
             self._drain_beats_up_to(frame.timestamp_us)
-            self._emit_frame(frame, end_time_us=end_time_us, duration_us=chunk.duration_us)
+            self._emit_frame(frame)
+        # Later chunks only produce frames after the analyzed audio, so its beats can go now.
+        self._drain_beats_up_to(
+            chunk.timestamp_us + chunk.duration_us - self._extractor.lookahead_us
+        )
 
-    def _emit_frame(
-        self,
-        frame: ExtractedFrame,
-        *,
-        end_time_us: int,
-        duration_us: int,
-    ) -> None:
+    def _emit_frame(self, frame: ExtractedFrame) -> None:
         """Pack and send all configured binaries for a single extractor frame."""
         if self._stream_config is None:
             return
@@ -438,8 +432,6 @@ class VisualizerV1Role(Role):
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_LOUDNESS, ts, payload),
                 ts_us=ts,
                 msg_type=BinaryMessageType.VISUALIZATION_LOUDNESS,
-                end_time_us=end_time_us,
-                duration_us=duration_us,
             )
         if "f_peak" in types and frame.f_peak_freq is not None and frame.f_peak_amp is not None:
             # Wire invariant: `freq == 0 implies amp == 0` so a misbehaving
@@ -451,8 +443,6 @@ class VisualizerV1Role(Role):
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_F_PEAK, ts, payload),
                 ts_us=ts,
                 msg_type=BinaryMessageType.VISUALIZATION_F_PEAK,
-                end_time_us=end_time_us,
-                duration_us=duration_us,
             )
         if "spectrum" in types and frame.spectrum is not None:
             payload = frame.spectrum.astype(">u2", copy=False).tobytes()
@@ -460,8 +450,6 @@ class VisualizerV1Role(Role):
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_SPECTRUM, ts, payload),
                 ts_us=ts,
                 msg_type=BinaryMessageType.VISUALIZATION_SPECTRUM,
-                end_time_us=end_time_us,
-                duration_us=duration_us,
             )
         if "peak" in types and frame.peak is not None:
             payload = bytes((int(np.clip(frame.peak, 0, 255)),))
@@ -469,8 +457,6 @@ class VisualizerV1Role(Role):
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PEAK, ts, payload),
                 ts_us=ts,
                 msg_type=BinaryMessageType.VISUALIZATION_PEAK,
-                end_time_us=end_time_us,
-                duration_us=duration_us,
             )
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
         if (
@@ -485,8 +471,6 @@ class VisualizerV1Role(Role):
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PITCH, ts, payload),
                 ts_us=ts,
                 msg_type=BinaryMessageType.VISUALIZATION_PITCH,
-                end_time_us=end_time_us,
-                duration_us=duration_us,
             )
 
     def _dispatch_frame(
@@ -495,24 +479,15 @@ class VisualizerV1Role(Role):
         *,
         ts_us: int,
         msg_type: BinaryMessageType,
-        end_time_us: int,
-        duration_us: int,
     ) -> None:
         """Send a periodic frame now, or park it while the warmup cap is active."""
         if self._holdback_active and ts_us > self._warmup_cutoff_us():
-            self._pending_frames.append((ts_us, message, msg_type, end_time_us, duration_us))
+            self._pending_frames.append((ts_us, message, msg_type))
             self._arm_release_timer()
             return
-        self._send_frame_now(ts_us, message, msg_type, end_time_us, duration_us)
+        self._send_frame_now(ts_us, message, msg_type)
 
-    def _send_frame_now(
-        self,
-        ts_us: int,
-        message: bytes,
-        msg_type: BinaryMessageType,
-        end_time_us: int,
-        duration_us: int,
-    ) -> None:
+    def _send_frame_now(self, ts_us: int, message: bytes, msg_type: BinaryMessageType) -> None:
         """Reserve the wire ts and enqueue a periodic binary frame for sending."""
         last = self._last_wire_emit_ts_us
         # Strict `<`: the periodic types of one extractor frame share a timestamp.
@@ -524,9 +499,9 @@ class VisualizerV1Role(Role):
             role_family=self.role_family,
             timestamp_us=ts_us,
             message_type=msg_type.value,
-            buffer_end_time_us=end_time_us,
+            buffer_end_time_us=ts_us,
             buffer_byte_count=len(message),
-            duration_us=duration_us,
+            duration_us=0,
         )
 
     def _holdback_should_be_active(self) -> bool:
@@ -579,9 +554,9 @@ class VisualizerV1Role(Role):
             return
         cutoff_us = self._warmup_cutoff_us()
         while self._pending_frames and self._pending_frames[0][0] <= cutoff_us:
-            ts_us, message, msg_type, end_time_us, duration_us = self._pending_frames.popleft()
+            ts_us, message, msg_type = self._pending_frames.popleft()
             self._drain_beats_up_to(ts_us)
-            self._send_frame_now(ts_us, message, msg_type, end_time_us, duration_us)
+            self._send_frame_now(ts_us, message, msg_type)
         # Beats past the last released frame but still within the cap.
         self._drain_beats_up_to(cutoff_us)
         self._arm_release_timer()
@@ -599,8 +574,8 @@ class VisualizerV1Role(Role):
         while self._pending_frames:
             frame_ts = self._pending_frames[0][0]
             self._drain_beats_up_to(frame_ts)
-            ts_us, message, msg_type, end_time_us, duration_us = self._pending_frames.popleft()
-            self._send_frame_now(ts_us, message, msg_type, end_time_us, duration_us)
+            ts_us, message, msg_type = self._pending_frames.popleft()
+            self._send_frame_now(ts_us, message, msg_type)
 
     def _reserve_wire_ts(self, ts_us: int) -> None:
         """Advance the wire-ts cursor; callers must not regress below it."""
@@ -913,7 +888,7 @@ class VisualizerV1Role(Role):
         self._holdback_active = self._holdback_should_be_active()
         # rate_max / types change rebuilds the extractor (new hop). The wire-ts
         # cursor is kept: the stream continues, so timestamps must not decrease.
-        # The new extractor's first frame lands at the next chunk's end.
+        # The new extractor's first periodic frame lands at least one hop after the last one.
         self._rebuild_extractor()
         self._ensure_buffer_tracker()
         self._send_stream_start()

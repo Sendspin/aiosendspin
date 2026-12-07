@@ -6403,8 +6403,10 @@ async def test_clear_from_cuts_the_visualizer_at_the_cut_itself(mock_loop: Any) 
     cut_us = starts[60] + 10_000
 
     assert await stream.clear_from(cut_us) is True
-    stream.prepare_audio(bytes(4800), _FORMAT_48K)
-    await stream.commit_audio()
+    # The first frame after the cut needs a full window, more than one chunk.
+    for _ in range(2):
+        stream.prepare_audio(bytes(4800), _FORMAT_48K)
+        await stream.commit_audio()
 
     clear = visualizer_client.send_role_message.call_args.args[1]
     assert clear.payload.from_timestamp == cut_us
