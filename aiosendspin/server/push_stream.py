@@ -903,7 +903,9 @@ def _trim_pcm_chunk_start(chunk: CachedPCMChunk, start_us: int) -> CachedPCMChun
 def _trim_pcm_chunk_end(chunk: CachedPCMChunk, end_us: int) -> CachedPCMChunk:
     """Drop the frames of `chunk` that start at or after `end_us`."""
     frame_stride = chunk.bit_depth // 8 * chunk.channels
-    keep_frames = -(-(end_us - chunk.timestamp_us) * chunk.sample_rate // 1_000_000)
+    # Timestamps are rounded down to whole µs, so a frame that seems to start less than
+    # 1 µs before `end_us` may start at it.
+    keep_frames = (end_us - chunk.timestamp_us - 1) * chunk.sample_rate // 1_000_000 + 1
     return CachedPCMChunk(
         timestamp_us=chunk.timestamp_us,
         duration_us=end_us - chunk.timestamp_us,

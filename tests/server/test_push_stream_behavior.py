@@ -6076,6 +6076,39 @@ async def test_clear_from_at_a_commit_resends_every_sample(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sample_rate", [48_000, 44_100])
+async def test_clear_from_on_a_frame_inside_a_commit_keeps_no_old_sample(
+    mock_loop: Any, sample_rate: int
+) -> None:
+    """A cut on a frame start inside a commit of fractional µs replaces that frame."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group, sample_rate=sample_rate)
+    stream = _group_stream(mock_loop, group)
+    pcm_format = AudioFormat(sample_rate=sample_rate, bit_depth=16, channels=2)
+
+    async def commit(signal: np.ndarray) -> list[int]:
+        starts = []
+        for chunk in signal.reshape(-1, 3200):
+            stream.prepare_audio(np.repeat(chunk, 2).tobytes(), pcm_format)
+            starts.append(await stream.commit_audio())
+        return starts
+
+    old = (np.arange(30 * 3200) % 30_000).astype(np.int16)
+    starts = await commit(old)
+    # 481 frames last less than the µs from chunk start to cut at 48 kHz, and more at 44.1 kHz.
+    cut_frames = 22 * 3200 + 481
+
+    assert await stream.clear_from(starts[0] + cut_frames * 1_000_000 // sample_rate) is True
+    new = -1 - np.arange(4 * 3200).astype(np.int16)
+    await commit(new)
+    await stream.flush_audio()
+
+    samples = np.frombuffer(b"".join(chunk.data for chunk in role.received), dtype="<i2")[::2]
+    expected = np.concatenate([old[:cut_frames], new])
+    assert samples[: len(expected)].tolist() == expected.tolist()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cut_index", [52, 53, 54, 55])
 async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
     mock_loop: Any, cut_index: int
