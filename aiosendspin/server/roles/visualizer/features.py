@@ -87,7 +87,7 @@ class ExtractedFrame:
 
 @dataclass(frozen=True)
 class _FftTables:
-    """Per-window-size constants for turning a Hann-windowed FFT into power."""
+    """Constants for turning a Hann-windowed FFT into power."""
 
     hann: np.ndarray
     hann_energy: float
@@ -99,6 +99,31 @@ class _FftTables:
     # FFT bin edges, half a bin spacing either side of each bin, kept between 0 Hz and Nyquist.
     bin_edges: np.ndarray
     a_gain: np.ndarray
+
+    @classmethod
+    def build(cls, n: int, sample_rate: int) -> _FftTables:
+        hann = np.hanning(n)
+        hann_energy = float(np.sum(np.square(hann)))
+        freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+        bin_scale = np.full(freqs.size, 2.0 / (n * hann_energy))
+        bin_scale[0] /= 2.0
+        if n % 2 == 0:
+            bin_scale[-1] /= 2.0
+        spacing = sample_rate / n
+        bin_edges = np.clip(
+            np.append(freqs - spacing / 2.0, freqs[-1] + spacing / 2.0),
+            0.0,
+            sample_rate / 2.0,
+        )
+        return cls(
+            hann=hann.astype(np.float32)[:, np.newaxis],
+            hann_energy=hann_energy,
+            bin_scale=bin_scale,
+            enbw=n * hann_energy / float(np.sum(hann)) ** 2,
+            freqs=freqs,
+            bin_edges=bin_edges,
+            a_gain=_a_weight_power_gain(freqs),
+        )
 
 
 def _hz_to_mel(hz: np.ndarray) -> np.ndarray:
@@ -174,7 +199,7 @@ class VisualizerFeatureExtractor:
         self._last_emit_ts_us = last_emit_ts_us
         self._next_onset_ts_us: int | None = None
 
-        self._fft_tables: dict[int, _FftTables] = {}
+        self._fft_tables = _FftTables.build(self._window_samples, sample_rate)
         self._k_responses: dict[int, np.ndarray] = {}
         self._spectrum_edges: np.ndarray | None = None
         if config.spectrum is not None:
@@ -331,7 +356,7 @@ class VisualizerFeatureExtractor:
         types = self._config.types
 
         window = self._window(emit_ts, self._window_samples)
-        tables = self._tables(self._window_samples)
+        tables = self._fft_tables
         power = self._power_spectrum(window) if self._has_power_types else None
 
         if "loudness" in types:
@@ -548,7 +573,7 @@ class VisualizerFeatureExtractor:
     def _detect_onset(self, timestamp_us: int) -> int | None:
         """Return a peak strength when the energy rises past its recent average, else None."""
         window = self._window(timestamp_us, self._window_samples)
-        tables = self._tables(self._window_samples)
+        tables = self._fft_tables
         energy = (
             float(np.mean(np.square(window * tables.hann, dtype=np.float64)))
             * self._window_samples
@@ -580,37 +605,9 @@ class VisualizerFeatureExtractor:
         frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
         return frames.astype(np.float32) / 32768.0
 
-    def _tables(self, n: int) -> _FftTables:
-        tables = self._fft_tables.get(n)
-        if tables is None:
-            hann = np.hanning(n)
-            hann_energy = float(np.sum(np.square(hann)))
-            freqs = np.fft.rfftfreq(n, d=1.0 / self._sample_rate)
-            bin_scale = np.full(freqs.size, 2.0 / (n * hann_energy))
-            bin_scale[0] /= 2.0
-            if n % 2 == 0:
-                bin_scale[-1] /= 2.0
-            spacing = self._sample_rate / n
-            bin_edges = np.clip(
-                np.append(freqs - spacing / 2.0, freqs[-1] + spacing / 2.0),
-                0.0,
-                self._sample_rate / 2.0,
-            )
-            tables = _FftTables(
-                hann=hann.astype(np.float32)[:, np.newaxis],
-                hann_energy=hann_energy,
-                bin_scale=bin_scale,
-                enbw=n * hann_energy / float(np.sum(hann)) ** 2,
-                freqs=freqs,
-                bin_edges=bin_edges,
-                a_gain=_a_weight_power_gain(freqs),
-            )
-            self._fft_tables[n] = tables
-        return tables
-
     def _power_spectrum(self, window: np.ndarray) -> np.ndarray:
         """Return the power per FFT bin of a Hann-windowed frame, averaged over channels."""
-        tables = self._tables(window.shape[0])
+        tables = self._fft_tables
         spectrum = np.fft.rfft(window * tables.hann, axis=0)
         power = np.mean(np.square(spectrum.real) + np.square(spectrum.imag), axis=1)
         result: np.ndarray = power * tables.bin_scale

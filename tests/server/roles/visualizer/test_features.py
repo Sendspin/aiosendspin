@@ -167,7 +167,7 @@ def test_spectrum_bins_span_requested_range_above_nyquist() -> None:
         ("spectrum",),
         spectrum=VisualizerSpectrum(n_disp_bins=2, scale="lin", f_min=0, f_max=48_000),
     )
-    tables = extractor._tables(2048)  # noqa: SLF001
+    tables = extractor._fft_tables  # noqa: SLF001
     power = np.zeros(tables.freqs.size)
     power[int(np.argmin(np.abs(tables.freqs - 16_000.0)))] = 0.5
 
@@ -183,7 +183,7 @@ def test_spectrum_collects_the_whole_dc_and_nyquist_bins() -> None:
         ("spectrum",),
         spectrum=VisualizerSpectrum(n_disp_bins=1, scale="lin", f_min=0, f_max=24_000),
     )
-    tables = extractor._tables(2048)  # noqa: SLF001
+    tables = extractor._fft_tables  # noqa: SLF001
 
     for edge in (0, -1):
         power = np.zeros(tables.freqs.size)
@@ -218,7 +218,7 @@ def test_f_peak_reads_a_bass_tone_at_its_frequency_and_a_weighted_level(
 def test_f_peak_stays_at_the_a_weighted_peak_of_a_falling_spectrum() -> None:
     """With power falling as 1/f, f_peak reads the A-weighted peak bin, not the lowest bin."""
     extractor = _extractor(("f_peak",))
-    tables = extractor._tables(2048)  # noqa: SLF001
+    tables = extractor._fft_tables  # noqa: SLF001
     power = np.zeros(tables.freqs.size)
     power[1:] = 1e-2 * tables.freqs[1] / tables.freqs[1:]
     power[0] = 2.0 * power[1]
@@ -677,16 +677,3 @@ def test_window_samples_scales_with_sample_rate() -> None:
     )
     assert extractor_48k._window_samples == 2048  # noqa: SLF001
     assert extractor_96k._window_samples == 4096  # noqa: SLF001
-
-
-def test_fft_size_caches_reused_across_frames() -> None:
-    """Per-window-size tables (Hann window, bin frequencies, weightings) are reused, not rebuilt."""
-    config = _spectrum_config(rate_max=60)
-    extractor = VisualizerFeatureExtractor(sample_rate=48_000, channels=2, config=config)
-    pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.1)
-
-    assert extractor.process_chunk(pcm, 1_000_000)
-    tables = extractor._fft_tables[2048]  # noqa: SLF001
-
-    assert extractor.process_chunk(pcm, 1_100_000)
-    assert extractor._fft_tables[2048] is tables  # noqa: SLF001
