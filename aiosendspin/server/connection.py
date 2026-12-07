@@ -3752,6 +3752,10 @@ class SendspinConnection:
                 return
             if self.is_encrypted:
                 self._subscribe_activity_events()
+                # Catch up on playback that started while the initial server/activate went
+                # out, keeping the playback a `for_playback` dial declares before its group starts.
+                if Activity.PLAYBACK in self._desired_activities:
+                    self._refresh_activities()
             self._start_message_loops()
             if self.is_encrypted and self._url is not None and self._client is not None:
                 self._server._run_queued_pairing(self._url, self._client.client_id, self)  # noqa: SLF001
