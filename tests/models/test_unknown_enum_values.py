@@ -10,7 +10,7 @@ from aiosendspin.models.core import (
     GroupUpdatePayload,
     ServerActivatePayload,
 )
-from aiosendspin.models.player import PlayerStatePayload
+from aiosendspin.models.player import ClientHelloPlayerSupport, PlayerStatePayload
 from aiosendspin.models.types import Activity, GoodbyeReason, MediaCommand, PlaybackStateType
 
 
@@ -91,3 +91,23 @@ def test_player_state_record_cannot_be_spoofed() -> None:
     )
     assert payload.ignored_commands is None
     assert "supported_commands" not in PlayerStatePayload.from_dict({}).to_dict()
+
+
+def test_player_support_with_only_unknown_codecs_is_accepted() -> None:
+    """Dropping every format still parses, while an empty list on the wire is rejected."""
+    dsd = {"codec": "dsd", "channels": 2, "sample_rate": 2822400, "bit_depth": 1}
+    support = ClientHelloPlayerSupport.from_dict(
+        {"supported_formats": [dsd], "buffer_capacity": 1, "ignored_codecs": ["spoofed"]}
+    )
+    assert support.supported_formats == []
+    assert support.ignored_codecs == ["dsd"]
+    with pytest.raises(ValueError, match="supported_formats"):
+        ClientHelloPlayerSupport.from_dict(
+            {"supported_formats": [], "buffer_capacity": 1, "ignored_codecs": ["spoofed"]}
+        )
+
+
+def test_player_state_format_with_unknown_codec_is_absent() -> None:
+    """A preferred format with an unknown codec parses as no preference."""
+    dsd = {"codec": "dsd", "channels": 2, "sample_rate": 2822400, "bit_depth": 1}
+    assert PlayerStatePayload.from_dict({"format": dsd}).format is None

@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 
 from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES
 
-from .base import SendspinConfig, SendspinModel, split_enum_values
+from .base import SendspinConfig, SendspinModel, is_unknown_enum_value, split_enum_values
 from .types import AudioCodec, BinaryMessageType, PlayerCommand
 
 # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
@@ -132,6 +132,12 @@ class SupportedAudioFormat(SendspinModel):
         )
 
 
+def _has_unknown_codec(raw_format: Any) -> bool:
+    return isinstance(raw_format, dict) and is_unknown_enum_value(
+        raw_format.get("codec"), AudioCodec
+    )
+
+
 @dataclass
 class ClientHelloPlayerSupport(SendspinModel):
     """Player support configuration - only if player role is set."""
@@ -147,13 +153,28 @@ class ClientHelloPlayerSupport(SendspinModel):
     Not part of the current wire schema: players declare commands in the
     client/state player object. Tolerated on input only; never sent.
     """
+    ignored_codecs: list[str] | None = None
+    """Codecs of `supported_formats` entries this implementation does not recognize, dropped
+    during parse and recorded. Not part of the wire schema (omitted when None)."""
+
+    @classmethod
+    def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
+        """Drop and record the supported formats whose codec this implementation lacks."""
+        normalized = dict(d)
+        formats = d.get("supported_formats")
+        ignored: list[str] = []
+        if isinstance(formats, list):
+            ignored = [f["codec"] for f in formats if _has_unknown_codec(f)]
+            normalized["supported_formats"] = [f for f in formats if not _has_unknown_codec(f)]
+        normalized["ignored_codecs"] = ignored or None
+        return super().__pre_deserialize__(normalized)
 
     def __post_init__(self) -> None:
         """Validate field values."""
         if self.buffer_capacity <= 0:
             raise ValueError(f"buffer_capacity must be positive, got {self.buffer_capacity}")
 
-        if not self.supported_formats:
+        if not self.supported_formats and not self.ignored_codecs:
             raise ValueError("supported_formats cannot be empty")
 
         valid_hello_commands = {PlayerCommand.VOLUME, PlayerCommand.MUTE}
@@ -270,7 +291,8 @@ class PlayerStatePayload(SendspinModel):
     def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
         """Accept the pre-rename `static_delay_ms` spelling, recording that it was used.
 
-        Supported commands this implementation does not recognize are dropped and recorded.
+        Supported commands this implementation does not recognize are dropped and recorded,
+        and a `format` with a codec it does not recognize is treated as absent.
         """
         # DEPRECATED(spec-pr-164): remove in aiosendspin <version>
         normalized = _rewrite_legacy_delay_key(d)
@@ -280,6 +302,8 @@ class PlayerStatePayload(SendspinModel):
         if "supported_commands" in d:
             normalized["supported_commands"] = commands
         normalized["ignored_commands"] = ignored or None
+        if _has_unknown_codec(d.get("format")):
+            del normalized["format"]
         return super().__pre_deserialize__(normalized)
 
     def __post_init__(self) -> None:
