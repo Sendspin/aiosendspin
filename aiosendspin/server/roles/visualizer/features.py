@@ -34,6 +34,8 @@ _K_WEIGHT_OFFSET_DB = -0.691
 _K_WEIGHT_SETTLE_SAMPLES = 2048
 # Divides the 25 ms chunk the role asks for, so each chunk filters in whole blocks.
 _K_WEIGHT_BLOCK_SAMPLES = 150
+_K_WEIGHT_STATE_DIM = 4
+_K_WEIGHT_GROUP_BLOCKS = 8
 # A Hann window reads a sine between two bins at most 1.42 dB low.
 _HANN_MAX_SCALLOPING_GAIN = 10.0 ** (1.42 / 10.0)
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
@@ -165,17 +167,19 @@ def _biquad_state_space(
 
 
 @functools.cache
-def _k_weight_block_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _k_weight_block_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return float32 tables that run the 48 kHz K-weighting filter on blocks of samples."""
     m = _K_WEIGHT_BLOCK_SAMPLES
+    d = _K_WEIGHT_STATE_DIM
+    g = _K_WEIGHT_GROUP_BLOCKS
     (a1, b1, c1, d1), (a2, b2, c2, d2) = (
         _biquad_state_space(b, a) for b, a in _K_WEIGHT_BIQUADS_48K
     )
     mat_a = np.block([[a1, np.zeros((2, 2))], [np.outer(b2, c1), a2]])
     vec_b = np.concatenate((b1, b2 * d1))
     vec_c = np.concatenate((d2 * c1, c2))
-    a_pows = np.empty((m + 1, 4, 4))
-    a_pows[0] = np.eye(4)
+    a_pows = np.empty((m + 1, d, d))
+    a_pows[0] = np.eye(d)
     for i in range(m):
         a_pows[i + 1] = mat_a @ a_pows[i]
     phi = vec_c @ a_pows[:m]
@@ -189,10 +193,20 @@ def _k_weight_block_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     _, sv, vt = np.linalg.svd(phi, full_matrices=False)
     basis = vt.T / sv
     basis_inv = sv[:, np.newaxis] * vt
+    a_t = (basis_inv @ a_pows @ basis).transpose(0, 2, 1)
+    prop_dim = (g + 1) * d
+    s_prop = np.zeros((prop_dim, prop_dim))
+    a_m_pows = [np.eye(d)]
+    for _ in range(g):
+        a_m_pows.append(a_m_pows[-1] @ a_t[m])
+    for r in range(g + 1):
+        for c in range(r, g + 1):
+            s_prop[r * d : (r + 1) * d, c * d : (c + 1) * d] = a_m_pows[c - r]
     return (
-        np.hstack((mat_h.T, (basis_inv @ psi).T)).astype(np.float32),
-        (phi @ basis).T.astype(np.float32),
-        (basis_inv @ a_pows @ basis).transpose(0, 2, 1).astype(np.float32),
+        np.ascontiguousarray(np.hstack((mat_h.T, (basis_inv @ psi).T)), dtype=np.float32),
+        np.ascontiguousarray((phi @ basis).T, dtype=np.float32),
+        np.ascontiguousarray(a_t, dtype=np.float32),
+        np.ascontiguousarray(s_prop, dtype=np.float32),
     )
 
 
@@ -248,9 +262,12 @@ class VisualizerFeatureExtractor:
         self._next_emit_ts_us: int | None = None
         self._last_emit_ts_us = last_emit_ts_us
         self._next_onset_ts_us: int | None = None
-        self._k_state = np.zeros((channels, 4), dtype=np.float32)
-        # K-weighted energy of each buffer frame, averaged over channels.
-        self._k_energy = np.zeros(0)
+        self._k_state = np.zeros((channels, _K_WEIGHT_STATE_DIM), dtype=np.float32)
+        self._k_prefix = (
+            np.zeros(capacity + 1, dtype=np.float64)
+            if self._stream_k_weight
+            else np.empty(0, dtype=np.float64)
+        )
 
         self._fft_tables = _FftTables.build(self._window_samples, sample_rate)
         self._k_responses: dict[int, np.ndarray] = {}
@@ -313,8 +330,9 @@ class VisualizerFeatureExtractor:
         self._next_emit_ts_us = None
         self._next_onset_ts_us = None
         self._onset_history.clear()
-        self._k_state.fill(0.0)
-        self._k_energy = np.zeros(0)
+        if self._stream_k_weight:
+            self._k_state.fill(0.0)
+            self._k_prefix[0] = 0.0
 
     def process_chunk(self, pcm: bytes, timestamp_us: int) -> list[ExtractedFrame]:
         """Append PCM and emit one frame per hop boundary that fits, plus detected onsets.
@@ -385,20 +403,27 @@ class VisualizerFeatureExtractor:
                 grown = np.empty((self._channels, new_cap), dtype=np.float32)
                 grown[:, : self._buf_len] = self._buffer[:, : self._buf_len]
                 self._buffer = grown
+                if self._stream_k_weight:
+                    grown_prefix = np.empty(new_cap + 1, dtype=np.float64)
+                    grown_prefix[: self._buf_len + 1] = self._k_prefix[: self._buf_len + 1]
+                    self._k_prefix = grown_prefix
         start = self._buf_len
         frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
         np.multiply(frames.T, _PCM16_SCALE, out=self._buffer[:, start:end])
         self._buf_len = end
         if self._stream_k_weight:
-            self._k_energy = np.concatenate(
-                [self._k_energy, self._k_weight_energy(self._buffer[:, start:end])]
-            )
+            energy = self._k_weight_energy(self._buffer[:, start:end])
+            prefix = self._k_prefix[start + 1 : end + 1]
+            energy.cumsum(dtype=np.float64, out=prefix)
+            prefix += self._k_prefix[start]
 
     def _shift_buffer(self, drop: int) -> None:
         keep = self._buf_len - drop
         self._buffer[:, :keep] = self._buffer[:, drop : self._buf_len]
         if self._stream_k_weight:
-            self._k_energy = self._k_energy[drop:]
+            self._k_prefix[: keep + 1] = (
+                self._k_prefix[drop : self._buf_len + 1] - self._k_prefix[drop]
+            )
         self._dropped_frames += drop
         self._buf_len = keep
 
@@ -483,7 +508,10 @@ class VisualizerFeatureExtractor:
         n = self._loudness_samples
         if self._stream_k_weight:
             start, end = self._window_bounds(emit_ts, n)
-            return self._loudness_to_uint16(float(np.sum(self._k_energy[max(start, 0) : end])) / n)
+            energy_sum = float(
+                self._k_prefix[min(end, self._buf_len)] - self._k_prefix[max(start, 0)]
+            )
+            return self._loudness_to_uint16(energy_sum / (n * self._channels))
         segment = self._window(emit_ts, n, history=_K_WEIGHT_SETTLE_SAMPLES)
         size = 1 << (segment.shape[1] - 1).bit_length()
         response = self._k_responses.get(size)
@@ -501,29 +529,42 @@ class VisualizerFeatureExtractor:
         return int(_power_to_uint16(np.asarray(mean_square * 10.0 ** (_K_WEIGHT_OFFSET_DB / 10.0))))
 
     def _k_weight_energy(self, samples: np.ndarray) -> np.ndarray:
-        """K-weight new 48 kHz samples and return their energy per frame, averaged over channels."""
-        h_psi_t, phi_t, a_t = _k_weight_block_tables()
+        """K-weight new 48 kHz samples and return their energy per frame, summed over channels."""
+        h_psi_t, phi_t, a_t, s_prop = _k_weight_block_tables()
         m = _K_WEIGHT_BLOCK_SAMPLES
-        x = np.ascontiguousarray(samples)
-        out = np.empty_like(x)
+        d = _K_WEIGHT_STATE_DIM
+        g = _K_WEIGHT_GROUP_BLOCKS
+        ch = self._channels
         state = self._k_state
-        n_blocks, rest = divmod(x.shape[1], m)
+        n_blocks, rest = divmod(samples.shape[1], m)
         full = n_blocks * m
+        energy = np.empty(samples.shape[1], dtype=np.float32)
         if n_blocks:
             # Zero-state outputs and end-state inputs of every full block in one product.
-            blocks = x[:, :full].reshape(self._channels * n_blocks, m) @ h_psi_t
-            blocks = blocks.reshape(self._channels, n_blocks, m + 4)
-            starts = np.empty((self._channels, n_blocks, 4), dtype=np.float32)
-            for k in range(n_blocks):
-                starts[:, k] = state
-                state = state @ a_t[m] + blocks[:, k, m:]
-            out[:, :full] = (blocks[:, :, :m] + starts @ phi_t).reshape(self._channels, full)
+            blocks = samples[:, :full].reshape(ch * n_blocks, m) @ h_psi_t
+            states = np.empty((ch, n_blocks + 1, d), dtype=np.float32)
+            states[:, 0] = state
+            states[:, 1:] = blocks[:, m:].reshape(ch, n_blocks, d)
+            for offset in range(0, n_blocks, g):
+                count = min(g, n_blocks - offset)
+                width = (count + 1) * d
+                group = states[:, offset : offset + count + 1]
+                group[...] = (group.reshape(ch, width) @ s_prop[:width, :width]).reshape(
+                    ch, count + 1, d
+                )
+            state = states[:, -1].copy()
+            y = states[:, :-1].reshape(ch * n_blocks, d) @ phi_t
+            y += blocks[:, :m]
+            np.square(y, out=y)
+            y.reshape(ch, full).sum(axis=0, out=energy[:full])
         if rest:
-            tail = x[:, full:]
-            out[:, full:] = tail @ h_psi_t[:rest, :rest] + state @ phi_t[:, :rest]
+            tail = samples[:, full:]
+            y_tail = tail @ h_psi_t[:rest, :rest] + state @ phi_t[:, :rest]
             state = state @ a_t[rest] + tail @ h_psi_t[m - rest : m, m:]
+            np.square(y_tail, out=y_tail)
+            y_tail.sum(axis=0, out=energy[full:])
         self._k_state = state
-        return np.mean(np.square(out, dtype=np.float64), axis=0)
+        return energy
 
     def _compute_f_peak(self, power: np.ndarray, tables: _FftTables) -> tuple[int, int]:
         """Return (freq_hz, amp_db_q16) for the dominant A-weighted FFT bin."""
