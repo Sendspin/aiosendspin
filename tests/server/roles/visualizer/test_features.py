@@ -255,16 +255,20 @@ def test_loudness_is_k_weighted_at_other_sample_rates() -> None:
     assert abs(np.mean([_to_db(f.loudness) for f in frames]) + 4.83) < 0.1
 
 
-def test_loudness_does_not_depend_on_chunk_length() -> None:
-    """Chunks that end mid filter block read the same loudness as 25 ms chunks."""
+def test_values_do_not_depend_on_chunk_length() -> None:
+    """Chunks of any length read the same loudness and peak as 25 ms chunks."""
     rng = np.random.default_rng(0)
-    samples = np.concatenate([rng.normal(0.0, 0.3, (_SAMPLE_RATE // 2, 2)), np.zeros((4_800, 2))])
+    samples = np.concatenate([rng.normal(0.0, 0.3, (100_000, 2)), np.zeros((4_800, 2))])
+    types = ("loudness", "f_peak")
 
-    whole = {f.timestamp_us: f.loudness for f in _feed(_extractor(("loudness",)), samples)}
-    odd = _feed(_extractor(("loudness",)), samples, chunk_frames=37)
-
-    assert len(odd) > 20
-    assert all(abs(f.loudness - whole[f.timestamp_us]) <= 1 for f in odd)
+    whole = {f.timestamp_us: f for f in _feed(_extractor(types), samples)}
+    for chunk_frames in (37, 4_800, 50_000):
+        frames = _feed(_extractor(types), samples, chunk_frames=chunk_frames)
+        assert len(frames) == len(whole)
+        for f in frames:
+            ref = whole[f.timestamp_us]
+            assert abs(f.loudness - ref.loudness) <= 1
+            assert (f.f_peak_freq, f.f_peak_amp) == (ref.f_peak_freq, ref.f_peak_amp)
 
 
 def test_spectrum_bin_sums_unweighted_power() -> None:
