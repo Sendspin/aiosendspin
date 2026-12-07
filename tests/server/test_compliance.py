@@ -491,6 +491,41 @@ async def test_strict_server_accepts_opus_only_player() -> None:
     assert server.get_client("dev") is not None
 
 
+@pytest.mark.asyncio
+async def test_strict_server_ignores_player_format_with_unknown_codec() -> None:
+    """A strict server accepts a player that lists an unknown codec and keeps the others."""
+    server = _make_server(allow_noncompliant_clients=False)
+    dsd = {"codec": "dsd", "channels": 2, "sample_rate": 2822400, "bit_depth": 1}
+    flac = {"codec": "flac", "channels": 2, "sample_rate": 48000, "bit_depth": 24}
+    payload = {
+        "name": "Kitchen",
+        "supported_roles": ["player@v1"],
+        "player@v1_support": {"supported_formats": [dsd, flac], "buffer_capacity": 1},
+        "supported_pair_methods": {"pairing_psk": {}},
+        "unpaired_access": {"enabled": False},
+    }
+    conn = SendspinConnection(server, wsock_client=AsyncMock())
+    psk = generate_psk()
+    conn._client_id = "dev"  # noqa: SLF001
+    conn._noise_psk = ResolvedPsk(  # noqa: SLF001
+        psk_id=psk_id_for(psk),
+        psk=psk,
+        category=PskCategory.LONG_TERM,
+        counterparty_id="dev",
+    )
+
+    raw = orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+    await conn._ingest_client_hello_checked(raw)  # noqa: SLF001
+    await server.close()
+
+    client = server.get_client("dev")
+    assert client is not None
+    support = client.info.player_support
+    assert support is not None
+    assert [fmt.to_dict() for fmt in support.supported_formats] == [flac]
+    assert support.ignored_codecs == ["dsd"]
+
+
 @pytest.mark.parametrize(
     ("pair_methods", "method", "strict"),
     [
