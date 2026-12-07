@@ -40,5 +40,35 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - run: uv sync --dev --extra server
+      - name: Check resampler
+        run: |
+          resampler=$(uv run python -c "from aiosendspin.server.push_stream import _supports_soxr_resampler as s; print('soxr' if s() else 'swr')")
+          echo "PushStream resampler: $resampler"
+          test "$resampler" = swr
+      - name: Pytest
+        run: uv run pytest --durations 10 --cov-report term-missing --cov=aiosendspin --cov-report=xml tests/
+
+  # Music Assistant's base image ships a PyAV wheel built against its FFmpeg with libsoxr.
+  test-soxr:
+    runs-on: ubuntu-latest
+    container: ghcr.io/music-assistant/base:latest
+    env:
+      # Keep uv run from replacing that PyAV build with the PyPI wheel.
+      UV_NO_SYNC: "1"
+    steps:
+      - name: Check out code from GitHub
+        uses: actions/checkout@v7.0.1
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --dev --extra server
+      - name: Install Music Assistant's PyAV build
+        run: uv pip install --force-reinstall --no-deps /usr/local/share/pyav-wheels/av-*.whl
+      - name: Check resampler
+        run: |
+          resampler=$(uv run python -c "from aiosendspin.server.push_stream import _supports_soxr_resampler as s; print('soxr' if s() else 'swr')")
+          echo "PushStream resampler: $resampler"
+          test "$resampler" = soxr
       - name: Pytest
         run: uv run pytest --durations 10 --cov-report term-missing --cov=aiosendspin --cov-report=xml tests/
