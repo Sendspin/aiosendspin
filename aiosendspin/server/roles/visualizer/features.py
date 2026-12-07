@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
@@ -30,6 +31,7 @@ _K_WEIGHT_BIQUADS_48K = (
     ),
 )
 _K_WEIGHT_OFFSET_DB = -0.691
+_K_WEIGHT_GAIN = 10.0 ** (_K_WEIGHT_OFFSET_DB / 10.0)
 # Earlier audio run through the K-weighting filter so it settles before a loudness window.
 _K_WEIGHT_SETTLE_SAMPLES = 2048
 # Divides the 25 ms chunk the role asks for, so each chunk filters in whole blocks.
@@ -143,9 +145,17 @@ def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
 
 def _power_to_uint16(power: np.ndarray) -> np.ndarray:
     """Map power relative to a full-scale square wave to the spec's dB scale in `[0, 65535]`."""
-    db = 10.0 * np.log10(np.maximum(power, 1e-12))
-    scaled: np.ndarray = np.clip((db + 60.0) / 60.0, 0.0, 1.0) * 65535.0
+    db = 10.0 * np.log10(np.clip(power, 1e-6, 1.0))
+    scaled: np.ndarray = ((db + 60.0) / 60.0) * 65535.0
     return scaled.astype(np.uint16)
+
+
+def _power_to_uint16_scalar(power: float) -> int:
+    if power <= 1e-6:
+        return 0
+    if power >= 1.0:
+        return 65535
+    return int(((10.0 * math.log10(power) + 60.0) / 60.0) * 65535.0)
 
 
 def _k_weight_response(freqs: np.ndarray) -> np.ndarray:
@@ -210,12 +220,12 @@ def _k_weight_block_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nda
     )
 
 
-def _a_weight_power_gain(freqs: np.ndarray) -> np.ndarray:
-    f2 = np.square(freqs)
-    r_a = (12194.0**2 * f2**2) / (
-        (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
+def _a_weight_power_gain[T: (float, np.ndarray)](freqs: T) -> T:
+    f2 = freqs * freqs
+    r_a = (12194.0**2 * f2 * f2) / (
+        (f2 + 20.6**2) * ((f2 + 107.7**2) * (f2 + 737.9**2)) ** 0.5 * (f2 + 12194.0**2)
     )
-    gain: np.ndarray = np.square(r_a) * 10.0 ** (2.0 / 10.0)
+    gain: T = r_a * r_a * 10.0 ** (2.0 / 10.0)
     return gain
 
 
@@ -511,7 +521,7 @@ class VisualizerFeatureExtractor:
             energy_sum = float(
                 self._k_prefix[min(end, self._buf_len)] - self._k_prefix[max(start, 0)]
             )
-            return self._loudness_to_uint16(energy_sum / (n * self._channels))
+            return _power_to_uint16_scalar((energy_sum / (n * self._channels)) * _K_WEIGHT_GAIN)
         segment = self._window(emit_ts, n, history=_K_WEIGHT_SETTLE_SAMPLES)
         size = 1 << (segment.shape[1] - 1).bit_length()
         response = self._k_responses.get(size)
@@ -522,11 +532,8 @@ class VisualizerFeatureExtractor:
         # Filtering by FFT wraps around, which only mixes in the filter's decayed tail.
         filtered = np.fft.irfft(np.fft.rfft(segment, n=size, axis=1) * response, n=size, axis=1)
         window = filtered[:, _K_WEIGHT_SETTLE_SAMPLES : _K_WEIGHT_SETTLE_SAMPLES + n]
-        return self._loudness_to_uint16(float(np.mean(np.square(window, dtype=np.float64))))
-
-    @staticmethod
-    def _loudness_to_uint16(mean_square: float) -> int:
-        return int(_power_to_uint16(np.asarray(mean_square * 10.0 ** (_K_WEIGHT_OFFSET_DB / 10.0))))
+        mean_square = float(np.mean(np.square(window, dtype=np.float64)))
+        return _power_to_uint16_scalar(mean_square * _K_WEIGHT_GAIN)
 
     def _k_weight_energy(self, samples: np.ndarray) -> np.ndarray:
         """K-weight new 48 kHz samples and return their energy per frame, summed over channels."""
@@ -568,32 +575,40 @@ class VisualizerFeatureExtractor:
 
     def _compute_f_peak(self, power: np.ndarray, tables: _FftTables) -> tuple[int, int]:
         """Return (freq_hz, amp_db_q16) for the dominant A-weighted FFT bin."""
-        idx = int(np.argmax(power * tables.a_gain))
-        if power[idx] * tables.a_gain[idx] <= 0.0:
+        weighted = power * tables.a_gain
+        idx = int(weighted.argmax())
+        if weighted[idx] <= 0.0:
             return 0, 0
         # The A-weighting slope can pick the bin next to a bass peak, so step onto the peak.
-        left = power[idx - 1] if idx > 0 else 0.0
-        right = power[idx + 1] if idx < power.size - 1 else 0.0
-        if max(left, right) > power[idx]:
-            idx += -1 if left > right else 1
-        peak_hz = float(tables.freqs[idx])
         peak_power = float(power[idx])
+        left = float(power[idx - 1]) if idx > 0 else 0.0
+        right = float(power[idx + 1]) if idx < power.size - 1 else 0.0
+        if left > peak_power or right > peak_power:
+            if left > right:
+                idx -= 1
+                peak_power = left
+            else:
+                idx += 1
+                peak_power = right
+        peak_hz = float(tables.freqs[idx])
         if 0 < idx < power.size - 1:
             # Parabolic interpolation on log power for the sub-bin frequency and level.
-            a, b, c = np.log(np.maximum(power[idx - 1 : idx + 2], 1e-30))
+            a = math.log(max(float(power[idx - 1]), 1e-30))
+            b = math.log(max(peak_power, 1e-30))
+            c = math.log(max(float(power[idx + 1]), 1e-30))
             denom = a - 2.0 * b + c
             if denom < 0.0:
-                delta = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+                delta = min(max(0.5 * (a - c) / denom, -0.5), 0.5)
                 peak_hz += delta * float(tables.freqs[1])
                 peak_power = min(
-                    float(np.exp(b - 0.25 * (a - c) * delta)),
+                    math.exp(b - 0.25 * (a - c) * delta),
                     peak_power * _HANN_MAX_SCALLOPING_GAIN,
                 )
-        freq = int(np.clip(round(peak_hz), 0, 65535))
-        if freq == 0:
+        freq = round(peak_hz)
+        if freq <= 0:
             return 0, 0
-        weighted_power = peak_power * float(_a_weight_power_gain(np.asarray(peak_hz)))
-        return freq, int(_power_to_uint16(np.asarray(weighted_power * tables.enbw)))
+        weighted_power = peak_power * _a_weight_power_gain(peak_hz)
+        return min(freq, 65535), _power_to_uint16_scalar(weighted_power * tables.enbw)
 
     # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
     def _compute_pitch_yinfft(
@@ -756,7 +771,9 @@ class VisualizerFeatureExtractor:
             return None
         self._last_peak_ts_us = timestamp_us
         excess = ratio - _ONSET_THRESHOLD_RATIO
-        return max(1, int(np.clip(excess / 6.0, 0.0, 1.0) * 255.0))
+        if excess >= 6.0:
+            return 255
+        return max(1, int((excess / 6.0) * 255.0))
 
     def _power_spectrum(self, window: np.ndarray) -> np.ndarray:
         """Return the power per FFT bin of a Hann-windowed frame, averaged over channels."""
