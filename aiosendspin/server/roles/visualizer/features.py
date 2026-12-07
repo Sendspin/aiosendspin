@@ -66,6 +66,8 @@ _ONSET_HOP_US = -(-1_000_000 // 60)
 _ONSET_BASELINE_US = 300_000
 _ONSET_MIN_GAP_US = 80_000
 _ONSET_THRESHOLD_RATIO = 1.6
+_BUFFER_SLACK = 16_384
+_PCM16_SCALE = np.float32(1.0 / 32768.0)
 _PERIODIC_TYPES = ("loudness", "f_peak", "spectrum", "pitch")
 _POWER_TYPES = ("f_peak", "spectrum")
 
@@ -119,7 +121,7 @@ class _FftTables:
             sample_rate / 2.0,
         )
         return cls(
-            hann=hann.astype(np.float32)[:, np.newaxis],
+            hann=hann.astype(np.float32),
             hann_energy=hann_energy,
             bin_scale=bin_scale,
             enbw=n * hann_energy / float(np.sum(hann)) ** 2,
@@ -236,9 +238,10 @@ class VisualizerFeatureExtractor:
         if "loudness" in config.types and not self._stream_k_weight:
             self._max_window_samples += _K_WEIGHT_SETTLE_SAMPLES
 
-        # Rolling (frames, channels) buffer. Its first frame is frame
-        # `_dropped_frames` counted from `_origin_ts_us`.
-        self._buffer: np.ndarray = np.zeros((0, channels), dtype=np.float32)
+        # Valid frames live in [:, :_buf_len], starting at `_dropped_frames` from `_origin_ts_us`.
+        capacity = self._max_window_samples + _BUFFER_SLACK
+        self._buffer: np.ndarray = np.empty((channels, capacity), dtype=np.float32)
+        self._buf_len = 0
         self._origin_ts_us: int | None = None
         self._dropped_frames = 0
         # Cursor: ts of the NEXT frame to emit. Set on first chunk.
@@ -304,13 +307,13 @@ class VisualizerFeatureExtractor:
         self._pitch_last_ts_us = None
 
     def _restart_buffer(self) -> None:
-        self._buffer = np.zeros((0, self._channels), dtype=np.float32)
+        self._buf_len = 0
         self._origin_ts_us = None
         self._dropped_frames = 0
         self._next_emit_ts_us = None
         self._next_onset_ts_us = None
         self._onset_history.clear()
-        self._k_state = np.zeros((self._channels, 4), dtype=np.float32)
+        self._k_state.fill(0.0)
         self._k_energy = np.zeros(0)
 
     def process_chunk(self, pcm: bytes, timestamp_us: int) -> list[ExtractedFrame]:
@@ -321,8 +324,9 @@ class VisualizerFeatureExtractor:
         non-decreasing timestamp order. May be empty if the chunk is too short
         to advance past the next hop boundary.
         """
-        samples = self._decode_pcm(pcm)
-        if samples.shape[0] == 0:
+        raw = np.frombuffer(pcm, dtype="<i2")
+        frame_count = raw.size // self._channels
+        if frame_count == 0:
             return []
 
         # Discontinuity in chunk timestamps (seek, codec restart, sparse
@@ -330,12 +334,11 @@ class VisualizerFeatureExtractor:
         # assumption. Reset and treat this chunk as a fresh start.
         if (
             self._origin_ts_us is not None
-            and abs(timestamp_us - self._frame_ts_us(self._buffer.shape[0])) > 1_000
+            and abs(timestamp_us - self._frame_ts_us(self._buf_len)) > 1_000
         ):
             self._restart_buffer()
 
         if self._origin_ts_us is None:
-            self._buffer = samples.copy()
             self._origin_ts_us = timestamp_us
             # The first full window, but at least one hop after the last frame.
             first_ts_us = timestamp_us + -(-self._lead_samples * 1_000_000 // self._sample_rate)
@@ -345,14 +348,12 @@ class VisualizerFeatureExtractor:
             self._next_onset_ts_us = timestamp_us + -(
                 -(self._window_samples // 2) * 1_000_000 // self._sample_rate
             )
-        else:
-            self._buffer = np.concatenate([self._buffer, samples])
-        if self._stream_k_weight:
-            self._k_energy = np.concatenate([self._k_energy, self._k_weight_energy(samples)])
+
+        self._append_pcm(raw, frame_count)
 
         # Periodic frames and onsets share one horizon so their timestamps
         # never interleave across calls.
-        horizon_ts_us = self._frame_ts_us(self._buffer.shape[0] - self._lookahead_samples)
+        horizon_ts_us = self._frame_ts_us(self._buf_len - self._lookahead_samples)
         frames: list[ExtractedFrame] = []
         assert self._next_emit_ts_us is not None
         while self._has_periodic_types and self._next_emit_ts_us <= horizon_ts_us:
@@ -371,8 +372,35 @@ class VisualizerFeatureExtractor:
             frames.sort(key=lambda frame: frame.timestamp_us)
             self._frame_energies.clear()
 
-        self._trim_buffer()
         return frames
+
+    def _append_pcm(self, raw: np.ndarray, frame_count: int) -> None:
+        end = self._buf_len + frame_count
+        if end > self._buffer.shape[1]:
+            if self._buf_len > self._max_window_samples:
+                self._shift_buffer(self._buf_len - self._max_window_samples)
+                end = self._buf_len + frame_count
+            if end > self._buffer.shape[1]:
+                new_cap = max(self._buffer.shape[1] * 2, end)
+                grown = np.empty((self._channels, new_cap), dtype=np.float32)
+                grown[:, : self._buf_len] = self._buffer[:, : self._buf_len]
+                self._buffer = grown
+        start = self._buf_len
+        frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
+        np.multiply(frames.T, _PCM16_SCALE, out=self._buffer[:, start:end])
+        self._buf_len = end
+        if self._stream_k_weight:
+            self._k_energy = np.concatenate(
+                [self._k_energy, self._k_weight_energy(self._buffer[:, start:end])]
+            )
+
+    def _shift_buffer(self, drop: int) -> None:
+        keep = self._buf_len - drop
+        self._buffer[:, :keep] = self._buffer[:, drop : self._buf_len]
+        if self._stream_k_weight:
+            self._k_energy = self._k_energy[drop:]
+        self._dropped_frames += drop
+        self._buf_len = keep
 
     def _frame_ts_us(self, buffer_index: int) -> int:
         """Return the timestamp of the buffer frame at `buffer_index`, rounded down."""
@@ -395,20 +423,11 @@ class VisualizerFeatureExtractor:
         """
         start, end = self._window_bounds(center_ts_us, n)
         start -= history
-        window = self._buffer[max(start, 0) : end]
+        window = self._buffer[:, max(start, 0) : min(end, self._buf_len)]
         if start < 0:
-            silence = np.zeros((-start, self._channels), dtype=np.float32)
-            window = np.concatenate([silence, window])
+            silence = np.zeros((self._channels, -start), dtype=np.float32)
+            window = np.concatenate((silence, window), axis=1)
         return window
-
-    def _trim_buffer(self) -> None:
-        """Bound buffer growth, keeping the longest window."""
-        keep = self._max_window_samples
-        if self._buffer.shape[0] > keep * 2:
-            drop = self._buffer.shape[0] - keep
-            self._dropped_frames += drop
-            self._buffer = self._buffer[-keep:]
-            self._k_energy = self._k_energy[drop:]
 
     def _compute_frame(self, emit_ts: int) -> ExtractedFrame:
         """Compute a single frame from the windows centered on `emit_ts`."""
@@ -439,8 +458,8 @@ class VisualizerFeatureExtractor:
 
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
         if "pitch" in types:
-            mono = np.mean(window, axis=1, dtype=np.float32)
-            magnitude = np.abs(np.fft.rfft(mono * tables.hann[:, 0])).astype(np.float32)
+            mono = np.mean(window, axis=0, dtype=np.float32)
+            magnitude = np.abs(np.fft.rfft(mono * tables.hann)).astype(np.float32)
             magnitude[0] = 0.0
             pitch_midi_q88, pitch_confidence = self._compute_pitch_yinfft(mono, magnitude)
             if pitch_midi_q88 is None:
@@ -466,15 +485,15 @@ class VisualizerFeatureExtractor:
             start, end = self._window_bounds(emit_ts, n)
             return self._loudness_to_uint16(float(np.sum(self._k_energy[max(start, 0) : end])) / n)
         segment = self._window(emit_ts, n, history=_K_WEIGHT_SETTLE_SAMPLES)
-        size = 1 << (segment.shape[0] - 1).bit_length()
+        size = 1 << (segment.shape[1] - 1).bit_length()
         response = self._k_responses.get(size)
         if response is None:
             freqs = np.fft.rfftfreq(size, d=1.0 / self._sample_rate)
-            response = _k_weight_response(freqs)[:, np.newaxis]
+            response = _k_weight_response(freqs)
             self._k_responses[size] = response
         # Filtering by FFT wraps around, which only mixes in the filter's decayed tail.
-        filtered = np.fft.irfft(np.fft.rfft(segment, n=size, axis=0) * response, n=size, axis=0)
-        window = filtered[_K_WEIGHT_SETTLE_SAMPLES : _K_WEIGHT_SETTLE_SAMPLES + n]
+        filtered = np.fft.irfft(np.fft.rfft(segment, n=size, axis=1) * response, n=size, axis=1)
+        window = filtered[:, _K_WEIGHT_SETTLE_SAMPLES : _K_WEIGHT_SETTLE_SAMPLES + n]
         return self._loudness_to_uint16(float(np.mean(np.square(window, dtype=np.float64))))
 
     @staticmethod
@@ -485,7 +504,7 @@ class VisualizerFeatureExtractor:
         """K-weight new 48 kHz samples and return their energy per frame, averaged over channels."""
         h_psi_t, phi_t, a_t = _k_weight_block_tables()
         m = _K_WEIGHT_BLOCK_SAMPLES
-        x = np.ascontiguousarray(samples.T)
+        x = np.ascontiguousarray(samples)
         out = np.empty_like(x)
         state = self._k_state
         n_blocks, rest = divmod(x.shape[1], m)
@@ -698,18 +717,11 @@ class VisualizerFeatureExtractor:
         excess = ratio - _ONSET_THRESHOLD_RATIO
         return max(1, int(np.clip(excess / 6.0, 0.0, 1.0) * 255.0))
 
-    def _decode_pcm(self, pcm: bytes) -> np.ndarray:
-        """Decode little-endian signed PCM16 to (frames, channels) float32 in [-1, 1)."""
-        raw = np.frombuffer(pcm, dtype="<i2")
-        frame_count = raw.size // self._channels
-        frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
-        return frames.astype(np.float32) / 32768.0
-
     def _power_spectrum(self, window: np.ndarray) -> np.ndarray:
         """Return the power per FFT bin of a Hann-windowed frame, averaged over channels."""
         tables = self._fft_tables
-        spectrum = np.fft.rfft(window * tables.hann, axis=0)
-        power = np.mean(np.square(spectrum.real) + np.square(spectrum.imag), axis=1)
+        spectrum = np.fft.rfft(window * tables.hann, axis=1)
+        power = np.mean(np.square(spectrum.real) + np.square(spectrum.imag), axis=0)
         result: np.ndarray = power * tables.bin_scale
         return result
 
