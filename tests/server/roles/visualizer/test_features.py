@@ -35,15 +35,20 @@ def _tone(hz: float, duration_s: float, amplitude: float = 1.0) -> np.ndarray:
     return amplitude * np.sin(2.0 * np.pi * hz * t)
 
 
-def _feed(extractor: VisualizerFeatureExtractor, samples: np.ndarray, start_ts_us: int = 0) -> list:
-    """Feed mono or (frames, channels) float samples in 25 ms chunks and return all frames."""
+def _feed(
+    extractor: VisualizerFeatureExtractor,
+    samples: np.ndarray,
+    start_ts_us: int = 0,
+    chunk_frames: int = 1_200,
+) -> list:
+    """Feed mono or (frames, channels) float samples in chunks and return all frames."""
     if samples.ndim == 1:
         samples = np.stack([samples, samples], axis=1)
     pcm = (np.clip(samples, -1.0, 32767 / 32768) * 32768).astype("<i2")
     frames: list = []
-    for start in range(0, pcm.shape[0], 1_200):
+    for start in range(0, pcm.shape[0], chunk_frames):
         ts = start_ts_us + start * 1_000_000 // _SAMPLE_RATE
-        frames.extend(extractor.process_chunk(pcm[start : start + 1_200].tobytes(), ts))
+        frames.extend(extractor.process_chunk(pcm[start : start + chunk_frames].tobytes(), ts))
     return frames
 
 
@@ -237,6 +242,33 @@ def test_loudness_is_k_weighted() -> None:
 
     # A 40 ms window holds a partial cycle of 100 Hz, so single frames ripple around the level.
     assert abs(np.mean([_to_db(f.loudness) for f in frames]) + 4.83) < 0.1
+
+
+def test_loudness_is_k_weighted_at_other_sample_rates() -> None:
+    """At 44.1 kHz loudness also lowers a full-scale 100 Hz sine to about -4.8 dB."""
+    config = StreamStartVisualizer(types=("loudness",), rate_max=60)
+    extractor = VisualizerFeatureExtractor(sample_rate=44_100, channels=2, config=config)
+    pcm = sine_pcm_16bit(sample_rate=44_100, channels=2, hz=100.0, duration_s=0.3)
+
+    frames = extractor.process_chunk(pcm, 0)[-6:]
+
+    assert abs(np.mean([_to_db(f.loudness) for f in frames]) + 4.83) < 0.1
+
+
+def test_values_do_not_depend_on_chunk_length() -> None:
+    """Chunks of any length read the same loudness and peak as 25 ms chunks."""
+    rng = np.random.default_rng(0)
+    samples = np.concatenate([rng.normal(0.0, 0.3, (100_000, 2)), np.zeros((4_800, 2))])
+    types = ("loudness", "f_peak")
+
+    whole = {f.timestamp_us: f for f in _feed(_extractor(types), samples)}
+    for chunk_frames in (37, 4_800, 50_000):
+        frames = _feed(_extractor(types), samples, chunk_frames=chunk_frames)
+        assert len(frames) == len(whole)
+        for f in frames:
+            ref = whole[f.timestamp_us]
+            assert abs(f.loudness - ref.loudness) <= 1
+            assert (f.f_peak_freq, f.f_peak_amp) == (ref.f_peak_freq, ref.f_peak_amp)
 
 
 def test_spectrum_bin_sums_unweighted_power() -> None:
