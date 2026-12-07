@@ -70,6 +70,9 @@ _TRANSFORMER_DRIFT_THRESHOLD_US = 500_000  # 500ms
 # Input timestamp jumps up to this size are rounding and stay contiguous. Larger jumps
 # (timeline rebases, skipped commits) are followed by every resampler and transformer.
 _TIMELINE_JUMP_TOLERANCE_US = 1_000
+# A resampler fed again after a cut starts from cached PCM timestamps, which are rounded down
+# to whole µs, so the chunk at a role's resume point can be stamped up to this much before it.
+_RESUME_ROUNDING_US = 1
 
 
 class _AudioFilterGraph(Protocol):
@@ -859,14 +862,8 @@ class CachedPCMChunk:
     sample_type: Literal["int", "float"] = "int"
 
 
-# A resampler that is seeded again after a cut counts its timestamps from the cached
-# PCM, without the fraction of a microsecond the stream carried there. Its first chunk
-# can so be stamped this much before the chunk it replaces, and still is that chunk.
-_RESUME_ROUNDING_US = 1
-
-
 def _starting_at_resume_point(chunk: CachedChunk, resume_at_us: int) -> CachedChunk:
-    """Return the chunk, moved to start at the resume point when it is stamped just before it."""
+    """Move `chunk` to `resume_at_us` when it starts at most `_RESUME_ROUNDING_US` earlier."""
     early_us = resume_at_us - chunk.timestamp_us
     if not 0 < early_us <= _RESUME_ROUNDING_US:
         return chunk
