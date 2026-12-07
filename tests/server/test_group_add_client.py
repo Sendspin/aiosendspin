@@ -79,6 +79,9 @@ class _DummyConnection:
     def send_binary(self, data: bytes, **kwargs: object) -> bool:  # noqa: ARG002
         return True
 
+    def drop_queued_in_place_stream_start(self, role: str) -> int:  # noqa: ARG002
+        return 0
+
 
 def _hello(client_id: str) -> ClientHelloPayload:
     return ClientHelloPayload(

@@ -145,6 +145,8 @@ class PlayerV1Role(Role):
         self._pending_stream_start = False
         # Last format announced to the client via stream/start.
         self._last_sent_format: tuple[AudioCodec, int, int, int, str | None] | None = None
+        # Format announced by the stream/start before the last one.
+        self._previous_sent_format: tuple[AudioCodec, int, int, int, str | None] | None = None
         # End timestamp of the last audio chunk sent in the current stream.
         self._sent_end_us: int | None = None
 
@@ -380,6 +382,7 @@ class PlayerV1Role(Role):
         )
         self.send_message(stream_start)
         self._stream_started = True
+        self._previous_sent_format = self._last_sent_format
         self._last_sent_format = current_format
 
     def on_audio_chunk(self, chunk: AudioChunk) -> None:
@@ -421,10 +424,17 @@ class PlayerV1Role(Role):
 
     def on_stream_clear(self) -> None:
         """Send stream/clear for an active stream and reset buffer-tracking state."""
-        if not self.has_connection():
+        connection = self._client.connection
+        if connection is None:
             return
 
         if self._stream_started:
+            dropped = connection.drop_queued_in_place_stream_start(self.role_family)
+            # The client keeps the format of the stream/start it received last.
+            if dropped == 1:
+                self._last_sent_format = self._previous_sent_format
+            elif dropped > 1:
+                self._last_sent_format = None
             self.send_message(StreamClearMessage(payload=StreamClearPayload(roles=["player"])))
         self._pending_stream_start = False
         self._sent_end_us = None

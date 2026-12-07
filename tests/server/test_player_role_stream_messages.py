@@ -18,6 +18,7 @@ def test_player_role_on_stream_clear_uses_role_family() -> None:
 
     role = PlayerV1Role(client=client)
     role._client.connection = MagicMock()  # noqa: SLF001
+    role._client.connection.drop_queued_in_place_stream_start.return_value = 0  # noqa: SLF001
     role._buffer_tracker = None  # noqa: SLF001
     role._stream_started = True  # noqa: SLF001
     role.on_stream_clear()
@@ -252,6 +253,7 @@ def test_player_role_skips_redundant_stream_start_when_format_unchanged() -> Non
     )
     role = PlayerV1Role(client=client, audio_requirements=audio_req)
     role._client.connection = MagicMock()  # noqa: SLF001
+    role._client.connection.drop_queued_in_place_stream_start.return_value = 0  # noqa: SLF001
 
     # First cycle: initial stream/start.
     role.on_stream_start()
