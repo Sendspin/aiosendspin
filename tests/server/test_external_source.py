@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import secrets
 from dataclasses import dataclass
 
 import pytest
@@ -21,9 +22,15 @@ from aiosendspin.models.core import (
     GroupUpdateMessage,
     StreamEndMessage,
 )
-from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
+from aiosendspin.models.player import (
+    ClientHelloPlayerSupport,
+    MultichannelGroup,
+    MultichannelSpeaker,
+    SupportedAudioFormat,
+)
 from aiosendspin.models.types import (
     AudioCodec,
+    GoodbyeReason,
     MediaCommand,
     PlaybackStateType,
     PlayerCommand,
@@ -38,6 +45,7 @@ from aiosendspin.server.events import (
 )
 from aiosendspin.server.group import SendspinGroup
 from aiosendspin.server.roles.controller.v1 import ControllerV1Role
+from aiosendspin.server.roles.player.v1 import PlayerPersistentState
 
 
 @dataclass(slots=True)
@@ -461,6 +469,7 @@ async def test_switch_cycle_for_player_client_ends_with_solo_option() -> None:
         client._get_all_groups(),  # noqa: SLF001
         client.group,
         has_player_role=True,
+        unit=[client],
     )
 
     # current_group is solo+stopped, so the cycle ends with that same group as
@@ -494,6 +503,7 @@ async def test_switch_cycle_from_active_solo_uses_none_solo_marker() -> None:
         client._get_all_groups(),  # noqa: SLF001
         client.group,
         has_player_role=True,
+        unit=[client],
     )
 
     # Only one group exists now (multi_group with all three clients).
@@ -537,9 +547,161 @@ async def test_switch_cycle_for_non_player_client_omits_solo_option() -> None:
         client._get_all_groups(),  # noqa: SLF001
         client.group,
         has_player_role=False,
+        unit=[client],
     )
 
     assert cycle == [multi_group, gamma_group]
+
+
+async def _make_pair(server: _DummyServer) -> tuple[SendspinClient, SendspinClient]:
+    left, _ = _make_client(server, "left", supported_roles=[Roles.PLAYER.value])
+    right, _ = _make_client(server, "right", supported_roles=[Roles.PLAYER.value])
+    multichannel_group = MultichannelGroup(
+        id=secrets.token_urlsafe(32), speakers=[MultichannelSpeaker(channel="left")]
+    )
+    for client in (left, right):
+        state = client.get_or_create_role_state("player", PlayerPersistentState)
+        state.multichannel_group = multichannel_group
+    await left.group.add_client(right)
+    return left, right
+
+
+@pytest.mark.asyncio
+async def test_switch_keeps_multichannel_group_out_of_its_own_targets() -> None:
+    """A group of only set members is the set's solo step, after the playing groups."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    set_group = left.group
+    set_group.start_stream()
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    cycle = left._build_group_cycle(  # noqa: SLF001
+        left._get_all_groups(),  # noqa: SLF001
+        set_group,
+        has_player_role=True,
+        unit=[left, right],
+    )
+
+    assert cycle == [other.group, set_group]
+
+
+@pytest.mark.asyncio
+async def test_switch_solo_option_for_multichannel_group_keeps_members_together() -> None:
+    """The solo step moves the set's members into one new group without the others."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    shared_group = left.group
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    await shared_group.add_client(other)
+    shared_group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert left.group is right.group
+    assert left.group is not shared_group
+    assert set(left.group.clients) == {left, right}
+    assert shared_group.clients == [other]
+
+
+@pytest.mark.asyncio
+async def test_switch_reunites_split_multichannel_group_in_its_playing_group() -> None:
+    """A member outside the set's playing group switches into it and the set keeps playing."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    set_group = left.group
+    await set_group.remove_client(right)
+    set_group.start_stream()
+
+    await right.handle_switch_command()
+
+    assert set(set_group.clients) == {left, right}
+    assert set_group.playback_state == PlaybackStateType.PLAYING
+
+
+@pytest.mark.asyncio
+async def test_switch_rejoins_previous_group_with_whole_multichannel_group() -> None:
+    """A switch moves the set back to the first previous group of any member that still exists."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    shared_group = left.group
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    await shared_group.add_client(other)
+    await right.handle_leave()
+    gone, _ = _make_client(server, "gone", supported_roles=[Roles.PLAYER.value])
+    gone_group = gone.group
+    await shared_group.remove_client(left)
+    await gone_group.add_client(left)
+    await left.handle_leave()
+    await gone_group.remove_client(gone)
+
+    await left.handle_switch_command()
+
+    assert left.group is shared_group
+    assert right.group is shared_group
+
+
+@pytest.mark.asyncio
+async def test_switch_leaves_unavailable_multichannel_member_in_place() -> None:
+    """An unavailable member of the set stays where it is."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    await right.handle_availability_change(available=False)
+    right_group = right.group
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert left.group is other.group
+    assert right.group is right_group
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("goodbye_reason", "moves"), [(None, True), (GoodbyeReason.ANOTHER_SERVER, False)]
+)
+async def test_switch_moves_offline_multichannel_member_unless_another_server_holds_it(
+    goodbye_reason: GoodbyeReason | None,
+    moves: bool,  # noqa: FBT001
+) -> None:
+    """An offline member moves with the set unless it left for another server."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    right.detach_connection(goodbye_reason)
+    await asyncio.sleep(0)
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert left.group is other.group
+    assert (right.group is other.group) is moves
+
+
+@pytest.mark.asyncio
+async def test_switch_moves_assigned_multichannel_members_with_the_set() -> None:
+    """A client the app assigns to the set moves with it."""
+    loop = asyncio.get_running_loop()
+    server = _DummyServer(loop=loop, clock=LoopClock(loop))
+    left, right = await _make_pair(server)
+    bridge, _ = _make_client(server, "bridge", supported_roles=[Roles.METADATA.value])
+    bridge.assigned_multichannel_group_id = left._multichannel_group_id()  # noqa: SLF001
+    set_group = left.group
+    await set_group.add_client(bridge)
+    set_group.start_stream()
+    other, _ = _make_client(server, "other", supported_roles=[Roles.PLAYER.value])
+    other.group.start_stream()
+
+    await left.handle_switch_command()
+
+    assert set(other.group.clients) == {other, left, right, bridge}
 
 
 @pytest.mark.asyncio

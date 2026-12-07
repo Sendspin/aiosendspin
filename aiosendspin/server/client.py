@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, TypeVar
@@ -51,6 +51,7 @@ from .events import (
 from .roles import Role
 from .roles.base import BinaryHandling
 from .roles.negotiation import negotiate_roles, sort_role_ids
+from .roles.player.v1 import PlayerPersistentState
 from .roles.registry import create_role
 
 if TYPE_CHECKING:
@@ -142,6 +143,13 @@ class SendspinClient:
         self._roles_awaiting_state: set[str] = set()
 
         self.disconnect_behaviour = DisconnectBehaviour.UNGROUP
+        self.assigned_multichannel_group_id: str | None = None
+        """Multichannel group the application assigns this client to, used only by switch.
+
+        A switch on any client moves every available client with the same group along with it.
+        Overrides the group the player reports. Set it on the clients that can't report the
+        group, and again on a client re-created after cleanup.
+        """
 
         self._event_cbs: list[Callable[[SendspinClient, ClientEvent], None]] = []
         self._logger = PrefixLoggerAdapter(logger, client_id)
@@ -402,27 +410,30 @@ class SendspinClient:
         self._signal_event(ClientLeftGroupEvent(previous_group_id))
 
     async def handle_switch_command(self) -> None:
-        """Cycle this client through available groups."""
-        if self._switch_lock.locked():
+        """Cycle this client and the available members of its multichannel group through groups."""
+        unit = self._switch_unit()
+        if any(member._switch_lock.locked() for member in unit):  # noqa: SLF001
             self._logger.debug("Ignoring switch command; switch already in progress")
             return
-        async with self._switch_lock:
-            await self._handle_switch_command_locked()
+        async with AsyncExitStack() as stack:
+            for member in unit:
+                await stack.enter_async_context(member._switch_lock)  # noqa: SLF001
+            await self._handle_switch_command_locked(unit)
 
-    async def _handle_switch_command_locked(self) -> None:
+    async def _handle_switch_command_locked(self, unit: list[SendspinClient]) -> None:
         # Clients in external_source can't participate in playback.
         if not self._available:
             self._logger.debug("Ignoring switch command while client is in external_source state")
             return
 
         # Previous-group recovery takes priority over the normal cycle.
-        if await self._try_rejoin_previous_group():
+        if await self._try_rejoin_previous_group(unit):
             return
 
         current_group = self.group
         all_groups = self._get_all_groups()
         has_player_role = has_role_family("player", self._negotiated_role_ids)
-        cycle_groups = self._build_group_cycle(all_groups, current_group, has_player_role)
+        cycle_groups = self._build_group_cycle(all_groups, current_group, has_player_role, unit)
 
         if not cycle_groups:
             self._logger.debug("No groups available to switch to")
@@ -437,14 +448,54 @@ class SendspinClient:
         next_group = cycle_groups[next_index]
 
         if next_group is None:
-            self._logger.info("Switching client %s to solo group", self._client_id)
-            await current_group.remove_client(self)
-        elif next_group != current_group:
+            self._logger.info("Switching %s to a new group", [m.client_id for m in unit])
+            await self._move_unit(unit, None)
+        elif any(member.group != next_group for member in unit):
             self._logger.info(
-                "Switching client %s to group %s", self._client_id, next_group.group_id
+                "Switching %s to group %s", [m.client_id for m in unit], next_group.group_id
             )
-            await current_group.remove_client(self)
-            await next_group.add_client(self)
+            await self._move_unit(unit, next_group)
+
+    async def _move_unit(self, unit: list[SendspinClient], target: SendspinGroup | None) -> None:
+        """Move every member of `unit` into `target`, or into a new group this client founds."""
+        if target is None:
+            await self.group.remove_client(self)
+            target = self.group
+        for member in unit:
+            if member.group != target:
+                await member.group.remove_client(member)
+                await target.add_client(member)
+
+    def _multichannel_group_id(self) -> str | None:
+        if self.assigned_multichannel_group_id is not None:
+            return self.assigned_multichannel_group_id
+        if not has_role_family("player", self._negotiated_role_ids):
+            return None
+        state = self.get_role_state("player", PlayerPersistentState)
+        if state is None or state.multichannel_group is None:
+            return None
+        return state.multichannel_group.id
+
+    def _shares_multichannel_group(self, client: SendspinClient) -> bool:
+        if client is self:
+            return True
+        multichannel_group_id = self._multichannel_group_id()
+        return (
+            multichannel_group_id is not None
+            and client._multichannel_group_id() == multichannel_group_id
+        )
+
+    def _switch_unit(self) -> list[SendspinClient]:
+        """Return this client and the available clients in its multichannel group."""
+        return [self] + [
+            client
+            for client in self._server.clients
+            if client is not self
+            and client.available
+            # Skip clients that left for another server or lost their pairing.
+            and client._last_goodbye_reason not in _RETAINED_GOODBYE_REASONS  # noqa: SLF001
+            and self._shares_multichannel_group(client)
+        ]
 
     def _get_all_groups(self) -> list[SendspinGroup]:
         """Return all unique groups of connected clients and external players."""
@@ -462,16 +513,21 @@ class SendspinClient:
         all_groups: list[SendspinGroup],
         current_group: SendspinGroup,
         has_player_role: bool,  # noqa: FBT001
+        unit: list[SendspinClient],
     ) -> list[SendspinGroup | None]:
-        """Build the switch cycle list.
+        """Build the switch cycle list for the clients in `unit`.
 
-        ``None`` in the list represents "switch to a new solo group" for clients
-        that hold the player role.
+        Groups of only this client's multichannel group are left out, except one holding a member
+        of `unit` as the last step for clients that hold the player role. That step prefers the
+        playing one, then the current one, and ``None`` there represents "switch to a new group
+        of just `unit`".
         """
         multi_client_playing: list[SendspinGroup] = []
         single_client: list[SendspinGroup] = []
 
         for group in all_groups:
+            if all(self._shares_multichannel_group(client) for client in group.clients):
+                continue
             client_count = len(group.clients)
             is_playing = group.playback_state == PlaybackStateType.PLAYING
             if client_count > 1 and is_playing:
@@ -479,48 +535,58 @@ class SendspinClient:
                     multi_client_playing.append(group)
             elif client_count == 1 and is_playing:
                 single_client_obj = group.clients[0]
-                if group != current_group and has_role_family(
-                    "player", single_client_obj.negotiated_role_ids
-                ):
+                if has_role_family("player", single_client_obj.negotiated_role_ids):
                     single_client.append(group)
 
         multi_client_playing.sort(key=lambda g: g.group_id)
         single_client.sort(key=lambda g: g.group_id)
 
         if has_player_role:
-            current_is_solo = len(current_group.clients) == 1
-            solo_option: list[SendspinGroup | None] = [current_group] if current_is_solo else [None]
-            return multi_client_playing + single_client + solo_option
+            unit_groups = [
+                group
+                for group in all_groups
+                if any(member in group.clients for member in unit)
+                and all(self._shares_multichannel_group(client) for client in group.clients)
+            ]
+            solo_option = next(
+                (g for g in unit_groups if g.playback_state == PlaybackStateType.PLAYING),
+                current_group if current_group in unit_groups else None,
+            )
+            return [*multi_client_playing, *single_client, solo_option]
         return [*multi_client_playing, *single_client]
 
-    def _should_rejoin_previous_group(self) -> bool:
-        """Return True when switch should rejoin the group the client was moved out of.
+    async def _try_rejoin_previous_group(self, unit: list[SendspinClient]) -> bool:
+        """Move `unit` back into the group a member left, when one is recorded.
 
         Per spec: if the client is still in the solo group it was moved to on becoming
         unavailable or on ``client/leave``, switch prioritizes rejoining that group.
         """
-        return self.previous_group_id is not None and self._available
-
-    async def _try_rejoin_previous_group(self) -> bool:
-        if not self._should_rejoin_previous_group():
+        previous_group_ids = [m.previous_group_id for m in unit if m.previous_group_id]
+        if not previous_group_ids:
             return False
 
-        previous_group_id = self._previous_group_id
         # Clear previous-group tracking after attempt, regardless of outcome.
-        self._previous_group_id = None
-        self._leave_solo_group_id = None
+        for member in unit:
+            member._previous_group_id = None  # noqa: SLF001
+            member._leave_solo_group_id = None  # noqa: SLF001
 
-        previous_group = self._find_group_by_id(previous_group_id)
-        if previous_group is not None and previous_group != self.group:
-            self._logger.info("Rejoining previous group %s", previous_group_id)
-            await self.group.remove_client(self)
-            await previous_group.add_client(self)
+        previous_group = next(
+            (
+                group
+                for group_id in previous_group_ids
+                if (group := self._find_group_by_id(group_id)) is not None
+            ),
+            None,
+        )
+        if previous_group is not None and any(member.group != previous_group for member in unit):
+            self._logger.info("Rejoining previous group %s", previous_group.group_id)
+            await self._move_unit(unit, previous_group)
             return True
 
         self._logger.debug(
-            "Previous group %s no longer exists or is current group, "
+            "Previous groups %s no longer exist or are the current group, "
             "falling back to normal switch cycle",
-            previous_group_id,
+            previous_group_ids,
         )
         return False
 
