@@ -280,7 +280,14 @@ class VisualizerFeatureExtractor:
         )
 
         self._fft_tables = _FftTables.build(self._window_samples, sample_rate)
+        self._channel_bin_scale = self._fft_tables.bin_scale / channels
+        self._onset_weights = (
+            np.square(self._fft_tables.hann, dtype=np.float64)
+            / (channels * self._fft_tables.hann_energy)
+        ).astype(np.float32)
+        self._fft_win_buf = np.empty((channels, self._window_samples), dtype=np.float32)
         self._k_responses: dict[int, np.ndarray] = {}
+        self._spec_cum = np.zeros(self._fft_tables.freqs.size + 1, dtype=np.float64)
         self._spectrum_edges: np.ndarray | None = None
         if config.spectrum is not None:
             self._spectrum_edges = self._frequency_bin_edges(
@@ -748,12 +755,8 @@ class VisualizerFeatureExtractor:
         energy = self._frame_energies.get(timestamp_us)
         if energy is None:
             window = self._window(timestamp_us, self._window_samples)
-            tables = self._fft_tables
-            energy = (
-                float(np.mean(np.square(window * tables.hann, dtype=np.float64)))
-                * self._window_samples
-                / tables.hann_energy
-            )
+            np.multiply(window, window, out=self._fft_win_buf)
+            energy = float((self._fft_win_buf @ self._onset_weights).sum())
         history = self._onset_history
         while history and history[0][0] < timestamp_us - _ONSET_BASELINE_US:
             history.popleft()
@@ -777,18 +780,18 @@ class VisualizerFeatureExtractor:
 
     def _power_spectrum(self, window: np.ndarray) -> np.ndarray:
         """Return the power per FFT bin of a Hann-windowed frame, averaged over channels."""
-        tables = self._fft_tables
-        spectrum = np.fft.rfft(window * tables.hann, axis=1)
-        power = np.mean(np.square(spectrum.real) + np.square(spectrum.imag), axis=0)
-        result: np.ndarray = power * tables.bin_scale
+        np.multiply(window, self._fft_tables.hann, out=self._fft_win_buf)
+        spectrum = np.fft.rfft(self._fft_win_buf, axis=1)
+        power = np.square(spectrum.real) + np.square(spectrum.imag)
+        result: np.ndarray = power.sum(axis=0) * self._channel_bin_scale
         return result
 
     def _compute_spectrum(self, power: np.ndarray, tables: _FftTables) -> np.ndarray:
         """Sum the power in each display bin, splitting FFT bins by overlap in Hz."""
         assert self._spectrum_edges is not None
-        cumulative = np.concatenate(([0.0], np.cumsum(power)))
-        at_edges = np.interp(self._spectrum_edges, tables.bin_edges, cumulative)
-        return _power_to_uint16(np.diff(at_edges))
+        np.add.accumulate(power, out=self._spec_cum[1:])
+        at_edges = np.interp(self._spectrum_edges, tables.bin_edges, self._spec_cum)
+        return _power_to_uint16(at_edges[1:] - at_edges[:-1])
 
     def _frequency_bin_edges(
         self, *, n_bins: int, f_min: int, f_max: int, scale: Literal["lin", "log", "mel"]
