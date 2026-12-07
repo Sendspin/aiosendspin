@@ -38,8 +38,10 @@ from aiosendspin.models.metadata import MetadataStatePayload
 from aiosendspin.models.player import (
     PLAYER_AUDIO_HEADER_SIZE,
     SEND_AHEAD_MAX,
+    ClientHelloPlayerSupport,
     PlayerCommandPayload,
     StreamStartPlayer,
+    SupportedAudioFormat,
     pack_player_audio_frame,
     unpack_player_audio_header,
 )
@@ -51,7 +53,8 @@ from aiosendspin.noise.constants import (
 )
 from aiosendspin.noise.wire import EncryptedWebSocket
 from aiosendspin.server import connection as connection_module
-from aiosendspin.server.audio import BufferTracker
+from aiosendspin.server.audio import AudioFormat, BufferTracker
+from aiosendspin.server.client import SendspinClient
 from aiosendspin.server.clock import LoopClock, ManualClock
 from aiosendspin.server.connection import (
     MAX_PENDING_MSG,
@@ -59,8 +62,10 @@ from aiosendspin.server.connection import (
     _BinaryData,
     _RoleQueueEntry,
 )
+from aiosendspin.server.group import SendspinGroup
 from aiosendspin.server.roles.base import AudioChunk, BinaryHandling
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
+from tests.integration.sync_harness import DummyServer
 from tests.noise.conftest import FakeWebSocket, make_paired_sessions
 
 
@@ -1001,6 +1006,86 @@ async def test_stream_end_for_an_unsent_stream_start_sends_neither() -> None:
     await _drain_role_queues(conn, wsock)
 
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_queued_stream_start_after_a_priority_stream_end_is_kept() -> None:
+    """A stream/start queued behind a stream/end that skipped ahead opens a new stream."""
+    conn, _wsock, _sent = _json_recording_connection()
+    conn._streaming_roles.add("player")  # noqa: SLF001
+    conn.send_priority_message(StreamEndMessage(payload=StreamEndPayload(roles=["player"])))
+    conn.send_role_message("player", _player_stream_start())
+
+    assert conn.drop_queued_in_place_stream_start("player") == 0
+
+
+@pytest.mark.parametrize(
+    ("next_rate", "expected_after_clear"),
+    [(48_000, [("stream/start", 48_000)]), (44_100, [])],
+    ids=["new-format", "client-format"],
+)
+@pytest.mark.asyncio
+async def test_stream_clear_drops_a_queued_format_change(
+    next_rate: int, expected_after_clear: list[tuple[str, int]]
+) -> None:
+    """A full clear drops a queued in-place stream/start, and the next stream starts its format."""
+    loop = asyncio.get_running_loop()
+    server = DummyServer(loop=loop, clock=ManualClock(now_us_value=1_000_000))
+    conn, wsock, sent = _json_recording_connection()
+    conn._server = server  # type: ignore[assignment]  # noqa: SLF001
+    client = SendspinClient(server, client_id="p1")  # type: ignore[arg-type]
+    SendspinGroup(server, client)  # type: ignore[arg-type]
+    conn._client = client  # noqa: SLF001
+    hello = MagicMock()
+    hello.client_id = "p1"
+    hello.name = "p1"
+    hello.device_info = None
+    hello.player_support = ClientHelloPlayerSupport(
+        supported_formats=[
+            SupportedAudioFormat(codec=AudioCodec.PCM, sample_rate=rate, bit_depth=16, channels=2)
+            for rate in (44_100, 48_000)
+        ],
+        buffer_capacity=50_000_000,
+    )
+    hello.artwork_support = None
+    hello.visualizer_support = None
+    client.attach_connection(
+        conn, client_info=hello, negotiated_roles=["player@v1"], active_roles=["player@v1"]
+    )
+    client.mark_connected()
+    role = client.role("player@v1")
+    assert isinstance(role, PlayerV1Role)
+    role.get_join_delay_s = lambda: 0.0  # type: ignore[method-assign]
+    stream = client.group.start_stream()
+    pcm_44k = AudioFormat(sample_rate=44_100, bit_depth=16, channels=2)
+
+    async def play_100ms() -> None:
+        stream.prepare_audio(bytes(4 * 4_410), pcm_44k)
+        await stream.commit_audio()
+
+    await play_100ms()
+    await _drain_role_queues(conn, wsock)
+    assert role.set_preferred_format(
+        AudioFormat(sample_rate=48_000, bit_depth=16, channels=2), AudioCodec.PCM
+    )
+    await play_100ms()
+    stream.clear()
+    assert role.set_preferred_format(
+        AudioFormat(sample_rate=next_rate, bit_depth=16, channels=2), AudioCodec.PCM
+    )
+    await play_100ms()
+    await _drain_role_queues(conn, wsock)
+
+    starts_and_clears = [
+        (message["type"], message["payload"].get("player", {}).get("sample_rate"))
+        for message in map(json.loads, sent)
+        if message["type"] in {"stream/start", "stream/clear"}
+    ]
+    assert starts_and_clears == [
+        ("stream/start", 44_100),
+        ("stream/clear", None),
+        *expected_after_clear,
+    ]
 
 
 # DEPRECATED(spec-pr-175): remove in aiosendspin <version>

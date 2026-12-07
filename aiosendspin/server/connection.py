@@ -949,6 +949,15 @@ class SendspinConnection:
             return False
         return role in self._streaming_roles
 
+    def drop_queued_in_place_stream_start(self, role: str) -> int:
+        """Drop the role's unsent stream/starts for its running stream and return how many."""
+        queued = [item[2].json_message for item in self._role_queues.get(role, ())]
+        if role not in self._streaming_roles or any(
+            isinstance(message, StreamEndMessage) for message in (*queued, *self._priority_messages)
+        ):
+            return 0
+        return len(self._take_queued_messages(role, (StreamStartMessage,)))
+
     def _take_queued_messages(
         self, role: str, message_types: tuple[type[ServerMessage], ...]
     ) -> list[ServerMessage]:

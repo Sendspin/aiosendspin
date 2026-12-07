@@ -728,6 +728,7 @@ def test_player_role_on_stream_clear_sends_message() -> None:
 
     role = PlayerV1Role(client=client)
     role._client.connection = MagicMock()  # noqa: SLF001
+    role._client.connection.drop_queued_in_place_stream_start.return_value = 0  # noqa: SLF001
     role._buffer_tracker = None  # noqa: SLF001
     role._stream_started = True  # noqa: SLF001
 
@@ -751,6 +752,7 @@ def test_player_role_on_stream_clear_keeps_stream_started() -> None:
 
     role = PlayerV1Role(client=client)
     role._client.connection = MagicMock()  # noqa: SLF001
+    role._client.connection.drop_queued_in_place_stream_start.return_value = 0  # noqa: SLF001
     role._stream_started = True  # noqa: SLF001
     role._buffer_tracker = None  # noqa: SLF001
 

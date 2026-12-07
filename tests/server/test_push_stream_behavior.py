@@ -131,6 +131,9 @@ class _FakeConnection:
     def drop_pending_binary(self, roles: list[str] | None) -> None:
         self.dropped_pending_binary.append(roles)
 
+    def drop_queued_in_place_stream_start(self, role: str) -> int:  # noqa: ARG002
+        return 0
+
     def send_message(self, message: object) -> None:
         self.sent_json.append(message)
 
