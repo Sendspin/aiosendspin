@@ -105,6 +105,7 @@ from tests.noise.conftest import non_canonical_peer_id
 if TYPE_CHECKING:
     from aiosendspin.noise.models import PairingMessage
     from aiosendspin.noise.trust_store import ClientPairingStore
+    from aiosendspin.server.push_stream import PushStream
 
 
 def _make_server(
@@ -4057,6 +4058,74 @@ async def test_stream_started_during_pairing_waits_for_playback(trigger: str) ->
             await _await_paired_session(client)
             await _wait_until(lambda: bool(player_starts_with_playback))
             assert all(player_starts_with_playback)
+        finally:
+            await client.disconnect()
+            await other.disconnect()
+
+
+@pytest.mark.parametrize("trigger", ["start_group", "join_playing_group"])
+async def test_playback_starting_during_initial_activation_reaches_the_player(
+    trigger: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A group playing once the initial server/activate is sent declares playback for it."""
+    server = _make_server(InMemoryServerPairingStore())
+    identity = Identity.generate()
+    other_identity = Identity.generate()
+    await server.approve_unpaired(identity.peer_id)
+    await server.approve_unpaired(other_identity.peer_id)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+
+    async with _serve(server) as url:
+        client = make_sdk_client(
+            identity=identity,
+            pairing_store=await _unpaired_enabled_store(),
+            client_name="c",
+            roles=[Roles.PLAYER],
+            player_support=_player_support(),
+        )
+        other = make_sdk_client(
+            identity=other_identity,
+            pairing_store=await _unpaired_enabled_store(),
+            client_name="d",
+            roles=[Roles.PLAYER],
+            player_support=_player_support(),
+        )
+        player_starts: list[StreamStartMessage] = []
+        client.add_stream_start_listener(
+            lambda message: player_starts.append(message) if message.payload.player else None
+        )
+        streams: list[PushStream] = []
+        process_priority_messages = SendspinConnection._process_priority_messages  # noqa: SLF001
+
+        async def play_during_activation(conn: SendspinConnection, transport: Any) -> bool:
+            server_client = conn._client  # noqa: SLF001
+            if (
+                not streams
+                and server_client is not None
+                and server_client.client_id == identity.peer_id
+            ):
+                assert conn._declared_activities == []  # noqa: SLF001
+                if trigger == "join_playing_group":
+                    other_client = server.get_client(other_identity.peer_id)
+                    assert other_client is not None
+                    streams.append(other_client.group.start_stream())
+                    await other_client.group.add_client(server_client)
+                else:
+                    streams.append(server_client.group.start_stream())
+            return await process_priority_messages(conn, transport)
+
+        try:
+            await other.connect(url)
+            monkeypatch.setattr(
+                SendspinConnection, "_process_priority_messages", play_during_activation
+            )
+            await client.connect(url)
+            assert streams
+            await _wait_until(lambda: Activity.PLAYBACK in client.activities)
+            for _ in range(10):
+                streams[0].prepare_audio(bytes(4800), fmt)
+                await streams[0].commit_audio()
+            await _wait_until(lambda: bool(player_starts))
         finally:
             await client.disconnect()
             await other.disconnect()
