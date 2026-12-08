@@ -460,6 +460,7 @@ class AsrcSourceBridge(SourceBridge):
         self._window_late_feeds = 0
         self._window_slopes: deque[float] = deque(maxlen=_RATE_TREND_WINDOWS)
         self._window_error_range: tuple[int, int] | None = None
+        self._window_occupancy: list[int] = []
         self._level_ref: tuple[int, int] | None = None
 
     def feed(self, pcm: bytes, capture_timestamp_us: int) -> None:
@@ -561,6 +562,7 @@ class AsrcSourceBridge(SourceBridge):
             error_us = self.occupancy_us + in_flight_us - self._target_us
             weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
             self._trim_error_us += weight * (error_us - self._trim_error_us)
+            self._window_occupancy.append(self.occupancy_us)
             low_us, high_us = self._window_error_range or (error_us, error_us)
             self._window_error_range = (min(low_us, error_us), max(high_us, error_us))
         # The trim covers what drift can explain, while larger steps are cut or filled per window.
@@ -589,17 +591,22 @@ class AsrcSourceBridge(SourceBridge):
         """Correct a latency step, then update rate skew from the lead's trend across windows."""
         error_range, self._window_error_range = self._window_error_range, None
         late_feeds, self._window_late_feeds = self._window_late_feeds, 0
+        occupancy, self._window_occupancy = self._window_occupancy, []
+        recent = occupancy[len(occupancy) * 3 // 4 :]
+        recent_us = round(statistics.fmean(recent)) if recent else self._target_us
         # A latency error held for a whole window is a step, not drift, so it is cut or filled.
         # Priming and catch-up set the latency themselves, so their windows are left alone.
+        # A step corrects only what the buffer still shows over the window's last quarter.
         if error_range is not None and self._primed and not late_feeds:
             if error_range[0] > _WATERMARK_US:
-                del self._buffer[: self._us_to_bytes(error_range[0])]
-                logger.debug("Latency held %d us over target, skipped it", error_range[0])
+                cut_us = max(0, min(error_range[0], recent_us - self._target_us))
+                del self._buffer[: self._us_to_bytes(cut_us)]
+                logger.debug(
+                    "Latency held %d us over target, skipped %d us", error_range[0], cut_us
+                )
             elif error_range[1] < -_WATERMARK_US:
-                # A buffer that stayed above target lacked nothing, even if audio counts as late.
-                lacked_us = self._target_us - (self._window_min_us or 0)
                 headroom_us = self._max_us - self.occupancy_us
-                fill_us = max(0, min(-error_range[1], lacked_us, headroom_us))
+                fill_us = max(0, min(-error_range[1], self._target_us - recent_us, headroom_us))
                 self._append_silence(fill_us)
                 logger.debug(
                     "Latency held %d us under target, filled %d us", -error_range[1], fill_us
@@ -684,6 +691,7 @@ class AsrcSourceBridge(SourceBridge):
         self._catch_up_check = None
         self._window_late_feeds = 0
         self._window_error_range = None
+        self._window_occupancy = []
         self._level_ref = None
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False

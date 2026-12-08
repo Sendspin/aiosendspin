@@ -527,18 +527,19 @@ def test_asrc_fills_no_silence_after_overflow(caplog: pytest.LogCaptureFixture) 
     assert all(m.endswith("filled 0 us") for m in fills)
 
 
-def test_asrc_short_delivery_delay_needs_no_latency_step(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(("delay_start_s", "delay_end_s"), [(45, 48), (41, 55)])
+def test_asrc_cleared_delivery_delay_needs_no_latency_step(
+    caplog: pytest.LogCaptureFixture, delay_start_s: int, delay_end_s: int
 ) -> None:
-    """A delivery delay that clears within seconds is neither filled nor cut afterwards."""
+    """A delivery delay that clears again is neither filled nor cut afterwards."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
     events: list[tuple[float, int]] = []
     arrival_us = 0.0
     for i in range(6000):
         produced_us = i * 20_000
-        # Delivery runs 300ms late from 45s to 48s.
-        sent_us = produced_us + (300_000 if 45_000_000 <= produced_us < 48_000_000 else 0)
+        late = delay_start_s * 1_000_000 <= produced_us < delay_end_s * 1_000_000
+        sent_us = produced_us + (300_000 if late else 0)
         arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
         events.append((arrival_us, produced_us))
     events += [(float(k * 25_000), -1) for k in range(4800)]
@@ -548,7 +549,8 @@ def test_asrc_short_delivery_delay_needs_no_latency_step(
                 bridge.read(1200)
             else:
                 bridge.feed(_pattern(960), capture_us)
-    assert not any(r.getMessage().startswith("Latency held") for r in caplog.records)
+    steps = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Latency held")]
+    assert all(m.endswith(" 0 us") for m in steps)
 
 
 def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -> None:
