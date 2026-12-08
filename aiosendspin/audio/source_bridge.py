@@ -588,14 +588,19 @@ class AsrcSourceBridge(SourceBridge):
     def _apply_window_correction(self) -> None:
         """Correct a latency step, then update rate skew from the lead's trend across windows."""
         error_range, self._window_error_range = self._window_error_range, None
-        # A latency error held for a whole window is a step, not drift, so it is cut or filled.
-        if error_range is not None and error_range[0] > _WATERMARK_US:
-            del self._buffer[: self._us_to_bytes(error_range[0])]
-            logger.debug("Latency held %d us over target, skipped it", error_range[0])
-        elif error_range is not None and error_range[1] < -_WATERMARK_US:
-            self._append_silence(-error_range[1])
-            logger.debug("Latency held %d us under target, filled it", -error_range[1])
         late_feeds, self._window_late_feeds = self._window_late_feeds, 0
+        # A latency error held for a whole window is a step, not drift, so it is cut or filled.
+        # Priming and catch-up set the latency themselves, so their windows are left alone.
+        if error_range is not None and self._primed and not late_feeds:
+            if error_range[0] > _WATERMARK_US:
+                del self._buffer[: self._us_to_bytes(error_range[0])]
+                logger.debug("Latency held %d us over target, skipped it", error_range[0])
+            elif error_range[1] < -_WATERMARK_US:
+                fill_us = max(0, min(-error_range[1], self._max_us - self.occupancy_us))
+                self._append_silence(fill_us)
+                logger.debug(
+                    "Latency held %d us under target, filled %d us", -error_range[1], fill_us
+                )
         # A window mostly spent catching up after a stall keeps the earlier reference.
         if not self._primed or len(self._window_leads) <= late_feeds:
             return

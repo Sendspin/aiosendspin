@@ -501,6 +501,56 @@ def test_asrc_holds_pitch_when_timing_bunches(bunched: str) -> None:
     assert abs(sum(late_occupancy) / len(late_occupancy) - 500_000) <= 60_000
 
 
+def test_asrc_long_target_primes_without_silence() -> None:
+    """A target longer than a correction window is not filled with silence while priming."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=20_000)
+    for i in range(750):
+        bridge.feed(_pattern(960), i * 20_000)
+    assert bridge.occupancy_us <= 15_000_000
+
+
+def test_asrc_latency_fill_stays_within_max() -> None:
+    """A consumer pause that overflowed the buffer is never followed by a fill past max latency."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    peak_us = 0
+    for i in range(4000):
+        bridge.feed(_pattern(960), i * 20_000)
+        peak_us = max(peak_us, bridge.occupancy_us)
+        # The consumer pauses for 2s and then resumes without catching up.
+        if not 45_000_000 <= i * 20_000 < 47_000_000:
+            bridge.read(960)
+    assert peak_us <= 1_001_000
+
+
+def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -> None:
+    """A stall in a window that held a latency step leaves the cut to the catch-up."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(6000):
+        produced_us = i * 20_000
+        # Delivery runs 300ms late from 45s to 53s, then stalls for 2s at 64s.
+        sent_us = produced_us + (300_000 if 45_000_000 <= produced_us < 53_000_000 else 0)
+        if 64_000_000 <= produced_us < 66_000_000:
+            sent_us = 66_000_000
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(4800)]
+    with caplog.at_level(logging.DEBUG, logger="aiosendspin.audio.source_bridge"):
+        for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+            if capture_us < 0:
+                bridge.read(1200)
+            else:
+                bridge.feed(_pattern(960), capture_us)
+    messages = [r.getMessage() for r in caplog.records]
+    stalled = next(i for i, m in enumerate(messages) if m.startswith("Delivery stalled"))
+    caught_up = next(i for i, m in enumerate(messages) if m.startswith("Caught up"))
+    assert not any(m.startswith("Latency held") for m in messages[stalled:caught_up])
+
+
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
     """A stalled or slow consumer must not corrupt the measured rate estimate."""
     pytest.importorskip("soxr")
