@@ -577,6 +577,45 @@ def test_asrc_cleared_delivery_delay_needs_no_latency_step(
     assert all(m.endswith(" 0 us") for m in steps)
 
 
+def test_asrc_holds_pitch_after_a_delivery_delay_clears() -> None:
+    """A delay that outlasts a correction window and then clears is not read as early audio."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(6000):
+        produced_us = i * 20_000
+        sent_us = produced_us + (300_000 if 35_000_000 <= produced_us < 49_000_000 else 0)
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(4800)]
+    ratios = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+    assert all(abs(r) <= 0.0005 for r in ratios)
+
+
+def test_asrc_holds_pitch_after_a_consumer_pause() -> None:
+    """A consumer pause followed by back-to-back pulls leaves the pitch alone."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = [(i * 20_000 + 5_000.0, i * 20_000) for i in range(6000)]
+    # The consumer pauses for 2s at 45s, then pulls what it missed at once.
+    events += [(47_000_000.0 if 1800 <= k < 1880 else float(k * 25_000), -1) for k in range(4800)]
+    ratios = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+    assert all(abs(r) <= 0.0005 for r in ratios)
+
+
 def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -> None:
     """A stall in a window that held a latency step leaves the cut to the catch-up."""
     pytest.importorskip("soxr")

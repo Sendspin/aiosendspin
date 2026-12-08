@@ -461,7 +461,7 @@ class AsrcSourceBridge(SourceBridge):
         self._window_slopes: deque[float] = deque(maxlen=_RATE_TREND_WINDOWS)
         self._window_error_range: tuple[int, int] | None = None
         self._window_occupancy: list[int] = []
-        self._level_ref: tuple[int, int] | None = None
+        self._level_ref: tuple[int, int, int] | None = None
 
     def feed(self, pcm: bytes, capture_timestamp_us: int) -> None:
         """Add PCM, skipping a slow catch-up's surplus in one cut before it would overflow."""
@@ -484,7 +484,7 @@ class AsrcSourceBridge(SourceBridge):
             self._feed_at_us = self._consumed_us
             # Playback starts at target with nothing in flight, which sets the first level.
             if self._primed:
-                self._level_ref = (0, 0)
+                self._level_ref = (0, 0, 0)
             return out
         gap_us = self._consumed_us - self._feed_at_us
         # A gap well past the usual delivery cadence is a stall whose audio will arrive late.
@@ -525,8 +525,8 @@ class AsrcSourceBridge(SourceBridge):
                         ref_lead_us, ref_at_us = self._rate_ref
                         self._rate_ref = (ref_lead_us - deficit_us, ref_at_us)
                     if self._level_ref is not None:
-                        level_us, level_at_us = self._level_ref
-                        self._level_ref = (level_us - deficit_us, level_at_us)
+                        level_us, level_at_us, above_us = self._level_ref
+                        self._level_ref = (level_us - deficit_us, level_at_us, above_us)
                     refill_us = max(0, self._target_us - self.occupancy_us)
                     self._append_silence(refill_us)
                     logger.debug(
@@ -556,9 +556,11 @@ class AsrcSourceBridge(SourceBridge):
         self._trim_at_us = self._consumed_us
         in_flight_us = 0
         if self._level_ref is not None:
-            level_us, level_at_us = self._level_ref
+            level_us, level_at_us, above_us = self._level_ref
             expected_lead_us = level_us + self._rate_estimate * (self._consumed_us - level_at_us)
-            in_flight_us = round(expected_lead_us) - self._lead_us
+            # Audio arrives early only by the jitter its level saw. A lead further above the level
+            # is audio the buffer already counts, not audio in flight.
+            in_flight_us = max(-above_us, round(expected_lead_us) - self._lead_us)
         # The trim holds while catching up, since catch-up ends at target latency.
         if not late:
             # Audio running late counts as buffered, so delivery and pull timing leave it alone.
@@ -638,7 +640,7 @@ class AsrcSourceBridge(SourceBridge):
             if abs(moved_us - drift_us) <= _WATERMARK_US:
                 # The trim measures lateness from the middle half, which jitter leaves centered.
                 level_us = round(statistics.fmean(leads[count // 4 : count - count // 4]))
-                self._level_ref = (level_us, at_us)
+                self._level_ref = (level_us, at_us, leads[count - count // 10 - 1] - level_us)
         ref = self._rate_ref
         self._rate_ref = (lead_us, at_us)
         if ref is None:
