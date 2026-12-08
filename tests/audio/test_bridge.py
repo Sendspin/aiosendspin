@@ -580,6 +580,29 @@ def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -
     assert not any(m.startswith("Latency held") for m in messages[stalled:caught_up])
 
 
+@pytest.mark.parametrize(("delay_before_us", "delay_after_us"), [(0, 300_000), (200_000, 0)])
+def test_asrc_early_delivery_step_is_not_drift(delay_before_us: int, delay_after_us: int) -> None:
+    """A lasting delivery step before the rate history fills leaves the rate estimate alone."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(4000):
+        produced_us = i * 20_000
+        sent_us = produced_us + (delay_before_us if produced_us < 12_000_000 else delay_after_us)
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(3200)]
+    estimates = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            estimates.append(bridge._rate_estimate)  # noqa: SLF001
+    assert all(abs(e) <= 0.001 for e in estimates)
+
+
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
     """A stalled or slow consumer must not corrupt the measured rate estimate."""
     pytest.importorskip("soxr")

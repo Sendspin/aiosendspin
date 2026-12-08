@@ -648,6 +648,18 @@ class AsrcSourceBridge(SourceBridge):
         skew = (lead_us - ref_lead_us) / elapsed_us
         if abs(skew) > self._max_ratio_adjust:
             return
+        # Drift moves the lead along the slope within the window too, while a delivery step
+        # jumps between its quarters. The next window becomes the new reference.
+        quarter = count // 4
+        if quarter:
+            quarters = [slice(k * quarter, (k + 1) * quarter) for k in range(4)]
+            residuals = [
+                statistics.median(self._window_leads[q]) - skew * statistics.median(times[q])
+                for q in quarters
+            ]
+            if max(residuals) - min(residuals) > _WATERMARK_US:
+                self._rate_ref = None
+                return
         self._window_slopes.append(skew)
         trend = statistics.median(self._window_slopes)
         corroborated = (self._window_underruns > 0 and trend < self._rate_estimate) or (
