@@ -166,10 +166,8 @@ class SourceBridge:
             self._window_overflow_us += overflow_us
             del self._buffer[: self._us_to_bytes(overflow_us)]
         self._lead_us += duration_us
-        self._window_leads.append(self._lead_us)
-        self._window_lead_times.append(self._consumed_us)
-        self._sample_occupancy()
         self._correct_drift()
+        self._sample_occupancy()
         self._window_fed_us += duration_us
         if self._window_fed_us >= _CORRECTION_WINDOW_US:
             self._apply_window_correction()
@@ -448,10 +446,97 @@ class AsrcSourceBridge(SourceBridge):
         self._trim_at_us = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
+        self._feed_lead_us = 0
+        self._feed_at_us = 0
+        self._feed_interval_us = 0
+        self._catch_up_lead_us: int | None = None
+        self._catch_up_check: tuple[int, int] | None = None
+        self._catch_up_started_us = 0
+        self._window_late_feeds = 0
+
+    def feed(self, pcm: bytes, capture_timestamp_us: int) -> None:
+        """Add PCM, skipping a slow catch-up's surplus in one cut before it would overflow."""
+        duration_us = len(pcm) // self._in_stride * 1_000_000 // self._in.sample_rate
+        if self._catch_up_lead_us is not None and self.occupancy_us + duration_us > self._max_us:
+            logger.debug("Catch-up reached max latency, skipped %d us", self._skip_to_target())
+        super().feed(pcm, capture_timestamp_us)
+
+    def _skip_to_target(self) -> int:
+        surplus_us = max(0, self.occupancy_us - self._target_us)
+        del self._buffer[: self._us_to_bytes(surplus_us)]
+        return surplus_us
+
+    def read(self, frames: int) -> bytes:
+        """Return one consumer pull, noting when a delivery stall has emptied the buffer."""
+        was_primed = self._primed
+        out = super().read(frames)
+        if not was_primed:
+            self._feed_lead_us = self._lead_us
+            self._feed_at_us = self._consumed_us
+            return out
+        gap_us = self._consumed_us - self._feed_at_us
+        # A gap well past the usual delivery cadence is a stall whose audio will arrive late.
+        if (
+            self._catch_up_lead_us is None
+            and not self._buffer
+            and gap_us >= max(self._target_us // 2, 2 * self._feed_interval_us)
+        ):
+            self._catch_up_lead_us = self._feed_lead_us
+            self._catch_up_check = None
+            self._catch_up_started_us = self._consumed_us
+            logger.debug("Delivery stalled %d us, playing the backlog as it arrives", gap_us)
+        return out
+
+    def _advance_catch_up(self) -> None:
+        """End a catch-up with one skip once the backlog has arrived, or give up on no progress."""
+        if self._catch_up_lead_us is not None:
+            if self._lead_us >= self._catch_up_lead_us:
+                # The backlog has arrived, so the latency the stall added is cut in one skip.
+                logger.debug(
+                    "Caught up after %d us, skipped %d us to hold latency",
+                    self._consumed_us - self._catch_up_started_us,
+                    self._skip_to_target(),
+                )
+                self._catch_up_lead_us = None
+            elif self._catch_up_check is None:
+                self._catch_up_check = (self._lead_us, self._consumed_us)
+            elif self._consumed_us - self._catch_up_check[1] > _CORRECTION_WINDOW_US:
+                check_lead_us, check_at_us = self._catch_up_check
+                self._catch_up_check = (self._lead_us, self._consumed_us)
+                # A lead rising faster than any clock skew means the backlog is still arriving.
+                if self._lead_us - check_lead_us <= self._max_ratio_adjust * (
+                    self._consumed_us - check_at_us
+                ):
+                    # Delivery stays late, so its delay becomes normal and the buffer refills.
+                    deficit_us = self._catch_up_lead_us - self._lead_us
+                    if self._rate_ref is not None:
+                        ref_lead_us, ref_at_us = self._rate_ref
+                        self._rate_ref = (ref_lead_us - deficit_us, ref_at_us)
+                    refill_us = max(0, self._target_us - self.occupancy_us)
+                    self._append_silence(refill_us)
+                    logger.debug(
+                        "Delivery stays %d us late, refilled %d us of silence",
+                        deficit_us,
+                        refill_us,
+                    )
+                    self._catch_up_lead_us = None
 
     def _correct_drift(self) -> None:
-        """Apply the measured rate estimate plus a slow occupancy trim, clamped."""
+        """Recover latency after a stall, then apply the rate estimate plus a slow trim."""
         cap = self._max_ratio_adjust
+        self._advance_catch_up()
+        late = self._catch_up_lead_us is not None
+        # Audio arriving while catching up after a stall is late, so it stays out of the rate.
+        if late:
+            self._window_late_feeds += 1
+        else:
+            self._window_leads.append(self._lead_us)
+            self._window_lead_times.append(self._consumed_us)
+        self._feed_lead_us = self._lead_us
+        # Chunks delivered together count as one arrival, so the interval is the delivery cadence.
+        if self._consumed_us > self._feed_at_us:
+            self._feed_interval_us = self._consumed_us - self._feed_at_us
+        self._feed_at_us = self._consumed_us
         elapsed_us = self._consumed_us - self._trim_at_us
         self._trim_at_us = self._consumed_us
         in_flight_us = 0
@@ -459,10 +544,12 @@ class AsrcSourceBridge(SourceBridge):
             ref_lead_us, ref_at_us = self._rate_ref
             expected_lead_us = ref_lead_us + self._rate_estimate * (self._consumed_us - ref_at_us)
             in_flight_us = round(expected_lead_us) - self._lead_us
-        # Audio running late counts as buffered, so delivery and pull timing leave the trim alone.
-        error_us = self.occupancy_us + in_flight_us - self._target_us
-        weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
-        self._trim_error_us += weight * (error_us - self._trim_error_us)
+        # The trim holds while catching up, since catch-up ends at target latency.
+        if not late:
+            # Audio running late counts as buffered, so delivery and pull timing leave it alone.
+            error_us = self.occupancy_us + in_flight_us - self._target_us
+            weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
+            self._trim_error_us += weight * (error_us - self._trim_error_us)
         raw = self._rate_estimate + self._trim_error_us / _RATIO_TIME_CONSTANT_US
         adjust = max(-cap, min(cap, raw))
         self._last_ratio_adjust = adjust
@@ -484,7 +571,9 @@ class AsrcSourceBridge(SourceBridge):
 
     def _apply_window_correction(self) -> None:
         """Update measured rate skew from the lead's trend across successive windows."""
-        if not self._window_leads or not self._primed:
+        late_feeds, self._window_late_feeds = self._window_late_feeds, 0
+        # A window mostly spent catching up after a stall keeps the earlier reference.
+        if not self._primed or len(self._window_leads) <= late_feeds:
             return
         # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
         count = len(self._window_leads)
@@ -540,6 +629,12 @@ class AsrcSourceBridge(SourceBridge):
         super()._reset()
         self._trim_error_us = 0.0
         self._trim_at_us = 0
+        self._feed_lead_us = 0
+        self._feed_at_us = 0
+        self._feed_interval_us = 0
+        self._catch_up_lead_us = None
+        self._catch_up_check = None
+        self._window_late_feeds = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
         self._soxr_stream.clear()
