@@ -35,7 +35,7 @@ from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.types import GoodbyeReason, PairMethod
 from aiosendspin.noise.driver import HandshakeAbortedError
-from aiosendspin.noise.keys import Identity
+from aiosendspin.noise.keys import X25519_KEY_SIZE, Identity, b64url_decode, b64url_encode
 from aiosendspin.noise.pairing import (
     InvalidPairingCodeError,
     PairingAbortError,
@@ -352,6 +352,8 @@ class SendspinServer:
         self._dial_owners: set[int] = set()
         self._client_urls: dict[str, str] = {}  # client_id → url
         self._external_stream_start_cbs: dict[str, ExternalStreamStartCallback] = {}
+        self._external_player_keys: dict[str, str] = {}  # client_id → key_id
+        self._external_players_by_key: dict[str, str] = {}  # key_id → client_id
         self._external_registration_timeouts: dict[str, asyncio.Handle] = {}
         self._reclaim_timeouts: dict[str, asyncio.Handle] = {}
         # Clients whose unregister a one-shot timer deferred to an in-flight reconnect.
@@ -490,6 +492,7 @@ class SendspinServer:
         self._cancel_external_registration_timeout(client_id)
         self._cancel_reclaim_timeout(client_id)
         self._external_stream_start_cbs.pop(client_id, None)
+        self._unbind_external_player_key(client_id)
         self._client_urls.pop(client_id, None)
 
         client = self._clients.pop(client_id, None)
@@ -553,10 +556,69 @@ class SendspinServer:
         """Remove external stream-start callback for a registered client."""
         self._cancel_external_registration_timeout(client_id)
         self._external_stream_start_cbs.pop(client_id, None)
+        self._unbind_external_player_key(client_id)
 
     def is_external_player(self, client_id: str) -> bool:
         """Whether this client is externally managed for playback connects."""
         return client_id in self._external_stream_start_cbs
+
+    def bind_external_player_key(self, client_id: str, key_id: str | None) -> None:
+        """Attach connections authenticated as ``key_id`` to the external player ``client_id``.
+
+        Pairing records, staged tokens and unpaired approvals stay stored under ``key_id``.
+        ``None`` removes the binding, and unregistering or removing the external player ends it.
+        A key is bound to one external player at a time, so binding it again moves it. A
+        connection the key has open as another client closes, so its reconnect attaches here.
+        Binding a key raises ``ValueError`` when ``client_id`` is not a registered external
+        player or ``key_id`` is not a client id in key form.
+        """
+        if key_id is not None:
+            if not self.is_external_player(client_id):
+                raise ValueError(f"{client_id!r} is not a registered external player")
+            try:
+                decoded = b64url_decode(key_id)
+            except ValueError:
+                decoded = b""
+            if len(decoded) != X25519_KEY_SIZE or b64url_encode(decoded) != key_id:
+                raise ValueError(f"{key_id!r} is not a client id in key form")
+        self._unbind_external_player_key(client_id)
+        if key_id is None:
+            return
+        if (previous := self._external_players_by_key.get(key_id)) is not None:
+            self._unbind_external_player_key(previous)
+        self._external_player_keys[client_id] = key_id
+        self._external_players_by_key[key_id] = client_id
+        for client in self._clients.values():
+            connection = client.connection
+            if (
+                client.client_id != client_id
+                and connection is not None
+                and connection.is_encrypted
+                and connection._client_id == key_id  # noqa: SLF001
+            ):
+                create_task(connection.disconnect())
+
+    def external_player_key(self, client_id: str) -> str | None:
+        """Return the key bound to the external player ``client_id``."""
+        return self._external_player_keys.get(client_id)
+
+    def _unbind_external_player_key(self, client_id: str) -> None:
+        key_id = self._external_player_keys.pop(client_id, None)
+        if key_id is not None:
+            del self._external_players_by_key[key_id]
+
+    def _client_id_for_key(self, key_id: str) -> str:
+        """Return the client a connection authenticated as ``key_id`` attaches to."""
+        return self._external_players_by_key.get(key_id, key_id)
+
+    def _pairing_id(self, client_id: str) -> str:
+        """Return the id ``client_id``'s pairing records, staged tokens and approvals are under."""
+        client = self._clients.get(client_id)
+        if client is not None and client.connection is not None:
+            connection_id = client.connection._client_id  # noqa: SLF001
+            if connection_id is not None:
+                return connection_id
+        return self._external_player_keys.get(client_id, client_id)
 
     def on_client_transport_attached(self, client_id: str) -> None:
         """Cancel pending connection-deadline timeouts once transport is attached."""
@@ -850,7 +912,9 @@ class SendspinServer:
         url = self._client_urls.get(client_id)
         if url is None:
             raise ValueError(f"client {client_id} is not connected and has no known address")
-        if attempt.method is PairMethod.PAIRING_PSK and attempt.client_id != client_id:
+        if attempt.method is PairMethod.PAIRING_PSK and attempt.client_id != self._pairing_id(
+            client_id
+        ):
             raise InvalidPairingCodeError("pairing token is for another client")
         waiter: asyncio.Future[SendspinConnection | None] = self._loop.create_future()
         self._pairing_waiters[id(attempt)] = (client_id, waiter)
@@ -951,8 +1015,9 @@ class SendspinServer:
         Raises ``ValueError`` if the client is not currently connected.
         """
         connection = self._connection_for(client_id)
-        await self.pairing_store.remove_record(client_id)
-        await self.pairing_store.unstage_pairing_psk(client_id)
+        pairing_id = self._pairing_id(client_id)
+        await self.pairing_store.remove_record(pairing_id)
+        await self.pairing_store.unstage_pairing_psk(pairing_id)
         connection.forget_credential_mismatch()
         # A Sentinel session ignores server/unpair and stays up, so re-announce what it may
         # now do; a long-term one closes on the message and never sees the activation.
@@ -966,17 +1031,18 @@ class SendspinServer:
 
         ``approved_roles`` replaces the approved pairing-required families. ``None`` keeps them.
         """
+        pairing_id = self._pairing_id(client_id)
         if approved_roles is None:
-            existing = await self.pairing_store.unpaired_approval(client_id)
+            existing = await self.pairing_store.unpaired_approval(pairing_id)
             approved_roles = existing.approved_roles if existing is not None else frozenset()
         await self.pairing_store.add_unpaired_approval(
-            UnpairedApproval(client_id=client_id, approved_roles=frozenset(approved_roles))
+            UnpairedApproval(client_id=pairing_id, approved_roles=frozenset(approved_roles))
         )
         await self._refresh_unpaired_approval(client_id)
 
     async def revoke_unpaired(self, client_id: str) -> None:
         """Revoke ``client_id``'s unpaired-playback approval, re-activating it if connected."""
-        await self.pairing_store.remove_unpaired_approval(client_id)
+        await self.pairing_store.remove_unpaired_approval(self._pairing_id(client_id))
         await self._refresh_unpaired_approval(client_id)
 
     async def _refresh_unpaired_approval(self, client_id: str) -> None:
