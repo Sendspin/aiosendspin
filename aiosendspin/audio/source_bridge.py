@@ -39,6 +39,9 @@ _MAX_RATIO_ADJUST = 0.05
 # Scales occupancy error to the ratio trim that regulates buffer level.
 _RATIO_TIME_CONSTANT_US = 50_000_000
 
+# Consumer time over which the trim averages occupancy error, so a delivery stall barely moves it.
+_TRIM_SMOOTHING_US = 10_000_000
+
 # Smoothing and per-window step bound for the measured supply/consumption rate.
 _RATE_EST_ALPHA = 0.5
 _RATE_EST_MAX_STEP = 0.01
@@ -113,8 +116,11 @@ class SourceBridge:
         self._window_fed_us = 0
         self._window_min_us: int | None = None
         self._window_max_us: int | None = None
-        self._window_supplied_us = 0
-        self._window_consumed_us = 0
+        self._lead_us = 0
+        self._consumed_us = 0
+        self._window_leads: list[int] = []
+        self._window_lead_times: list[int] = []
+        self._rate_ref: tuple[int, int] | None = None
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler_rate = output_format.sample_rate
@@ -159,18 +165,20 @@ class SourceBridge:
                 logger.debug("Occupancy over max by %d us, dropping oldest audio", overflow_us)
             self._window_overflow_us += overflow_us
             del self._buffer[: self._us_to_bytes(overflow_us)]
+        self._lead_us += duration_us
+        self._window_leads.append(self._lead_us)
+        self._window_lead_times.append(self._consumed_us)
         self._sample_occupancy()
         self._correct_drift()
         self._window_fed_us += duration_us
-        self._window_supplied_us += duration_us
         if self._window_fed_us >= _CORRECTION_WINDOW_US:
             self._apply_window_correction()
             self._log_drift_heartbeat()
             self._window_fed_us = 0
             self._window_min_us = None
             self._window_max_us = None
-            self._window_supplied_us = 0
-            self._window_consumed_us = 0
+            self._window_leads.clear()
+            self._window_lead_times.clear()
             self._window_underruns = 0
             self._window_overflow_us = 0
 
@@ -182,8 +190,11 @@ class SourceBridge:
                 return bytes(wanted)
             self._primed = True
             # Rate measurement starts with playback, so the priming fill is not counted as surplus.
-            self._window_supplied_us = 0
-            self._window_consumed_us = 0
+            self._lead_us = 0
+            self._consumed_us = 0
+            self._window_leads.clear()
+            self._window_lead_times.clear()
+            self._rate_ref = None
             # Trim inaudible startup surplus before playback begins.
             surplus_us = self.occupancy_us - self._target_us
             if surplus_us > 0:
@@ -192,7 +203,9 @@ class SourceBridge:
                 "Bridge primed, trimmed %d us startup surplus to start at target", surplus_us
             )
         # Count every consumer pull, including silence padding.
-        self._window_consumed_us += frames * 1_000_000 // self._out.sample_rate
+        pulled_us = frames * 1_000_000 // self._out.sample_rate
+        self._consumed_us += pulled_us
+        self._lead_us -= pulled_us
         take = min(wanted, len(self._buffer))
         out = bytes(self._buffer[:take])
         del self._buffer[:take]
@@ -219,7 +232,7 @@ class SourceBridge:
             logger.debug("Capture gap of %d us, inserting silence to hold latency", offset_us)
             self._append_silence(offset_us)
             self._frames_since_anchor += offset_us * self._in.sample_rate // 1_000_000
-            self._window_supplied_us += offset_us
+            self._lead_us += offset_us
         else:
             # Follow timestamp clock skew at up to the plausible rate; jitter stays within its band.
             step_us = int(duration_us * self._max_ratio_adjust)
@@ -361,8 +374,11 @@ class SourceBridge:
         self._window_fed_us = 0
         self._window_min_us = None
         self._window_max_us = None
-        self._window_supplied_us = 0
-        self._window_consumed_us = 0
+        self._lead_us = 0
+        self._consumed_us = 0
+        self._window_leads.clear()
+        self._window_lead_times.clear()
+        self._rate_ref = None
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler = self._build_resampler(rate=self._resampler_rate)
@@ -428,14 +444,26 @@ class AsrcSourceBridge(SourceBridge):
         )
         self._soxr_stream.set_io_ratio(input_format.sample_rate, output_format.sample_rate)
         self._rate_estimate = 0.0
+        self._trim_error_us = 0.0
+        self._trim_at_us = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
 
     def _correct_drift(self) -> None:
         """Apply the measured rate estimate plus a slow occupancy trim, clamped."""
         cap = self._max_ratio_adjust
-        error_us = self.occupancy_us - self._target_us
-        raw = self._rate_estimate + error_us / _RATIO_TIME_CONSTANT_US
+        elapsed_us = self._consumed_us - self._trim_at_us
+        self._trim_at_us = self._consumed_us
+        in_flight_us = 0
+        if self._rate_ref is not None:
+            ref_lead_us, ref_at_us = self._rate_ref
+            expected_lead_us = ref_lead_us + self._rate_estimate * (self._consumed_us - ref_at_us)
+            in_flight_us = round(expected_lead_us) - self._lead_us
+        # Audio running late counts as buffered, so delivery and pull timing leave the trim alone.
+        error_us = self.occupancy_us + in_flight_us - self._target_us
+        weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
+        self._trim_error_us += weight * (error_us - self._trim_error_us)
+        raw = self._rate_estimate + self._trim_error_us / _RATIO_TIME_CONSTANT_US
         adjust = max(-cap, min(cap, raw))
         self._last_ratio_adjust = adjust
         clamped = abs(raw) >= cap
@@ -455,10 +483,24 @@ class AsrcSourceBridge(SourceBridge):
         )
 
     def _apply_window_correction(self) -> None:
-        """Update measured rate skew from the latest window."""
-        if self._window_consumed_us <= 0:
+        """Update measured rate skew from the lead's trend across successive windows."""
+        if not self._window_leads or not self._primed:
             return
-        skew = self._window_supplied_us / self._window_consumed_us - 1.0
+        # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
+        count = len(self._window_leads)
+        upper_middle = sorted(self._window_leads)[count // 2 : count - count // 10]
+        lead_us = round(sum(upper_middle) / len(upper_middle))
+        at_us = self._window_lead_times[count // 2]
+        ref = self._rate_ref
+        self._rate_ref = (lead_us, at_us)
+        if ref is None:
+            return
+        ref_lead_us, ref_at_us = ref
+        elapsed_us = at_us - ref_at_us
+        # Window centers close together give a noisy slope.
+        if elapsed_us < _CORRECTION_WINDOW_US // 2:
+            return
+        skew = (lead_us - ref_lead_us) / elapsed_us
         if abs(skew) > self._max_ratio_adjust:
             return
         corroborated = (self._window_underruns > 0 and skew < self._rate_estimate) or (
@@ -496,6 +538,8 @@ class AsrcSourceBridge(SourceBridge):
     def _reset(self) -> None:
         # The rate estimate survives resets: the hardware's clock skew does too.
         super()._reset()
+        self._trim_error_us = 0.0
+        self._trim_at_us = 0
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
         self._soxr_stream.clear()
