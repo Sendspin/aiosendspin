@@ -452,6 +452,30 @@ def test_asrc_recovers_from_a_stall_that_empties_the_buffer(catch_up: float) -> 
     assert not overflowed
 
 
+def test_asrc_waits_out_a_slow_catch_up() -> None:
+    """A backlog delivered just above real time is played as it arrives, not refilled."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(7500):
+        produced_us = i * 20_000
+        # Delivery stalls for 2s at 30s, then catches up at 1.02 times real time.
+        sent_us = 32_000_000 if 30_000_000 <= produced_us < 32_000_000 else produced_us
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.02)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(int(arrival_us // 25_000))]
+    ratios = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+    assert all(abs(r) <= 0.0005 for r in ratios)
+    assert abs(bridge.occupancy_us - 500_000) <= 50_000
+
+
 def test_asrc_starved_buffer_keeps_steady_arrivals() -> None:
     """Audio arriving at its usual cadence into a starved buffer is not taken for a stall."""
     pytest.importorskip("soxr")

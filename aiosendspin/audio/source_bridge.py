@@ -515,8 +515,8 @@ class AsrcSourceBridge(SourceBridge):
             elif self._consumed_us - self._catch_up_check[1] > _CORRECTION_WINDOW_US:
                 check_lead_us, check_at_us = self._catch_up_check
                 self._catch_up_check = (self._lead_us, self._consumed_us)
-                # A lead rising faster than any clock skew means the backlog is still arriving.
-                if self._lead_us - check_lead_us <= self._max_ratio_adjust * (
+                # A lead rising more than drift and jitter explain means the backlog still arrives.
+                if self._lead_us - check_lead_us <= _WATERMARK_US + self._rate_estimate * (
                     self._consumed_us - check_at_us
                 ):
                     # Delivery stays late, so its delay becomes normal and the buffer refills.
