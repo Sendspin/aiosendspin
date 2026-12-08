@@ -1587,7 +1587,12 @@ class SendspinConnection:
         await self._reload_unpaired_approval()
 
         if self._client is None:
-            if self._url is not None and self._expected_client_id not in (None, client_id):
+            attach_id = (
+                self._server._client_id_for_key(client_id)  # noqa: SLF001
+                if self.is_encrypted
+                else client_id
+            )
+            if self._url is not None and self._expected_client_id not in (None, attach_id):
                 self._logger.info(
                     "Client at %s changed identity from %s", self._url, self._expected_client_id
                 )
@@ -1598,7 +1603,7 @@ class SendspinConnection:
                         PairingError("a different client answered at this address")
                     )
                     self._pairing_attempt = None
-            self._attach_new_client(client_id, client_info)
+            self._attach_new_client(attach_id, client_info)
         else:
             # DEPRECATED(spec-pr-287): remove in aiosendspin <version>
             # Hello re-sent over the same connection after an in-band re-handshake.
@@ -1789,10 +1794,12 @@ class SendspinConnection:
         """Whether an unauthenticated (legacy) hello may claim ``client_id``."""
         # A paired, pairing-staged, or approved unpaired client has proven it can
         # connect encrypted (its static key authenticated the Noise handshake);
-        # never admit it unencrypted (downgrade protection).
+        # never admit it unencrypted (downgrade protection). An external player with a
+        # bound key admits only connections authenticated as that key.
         store = self._server.pairing_store
         if (
-            await store.record_by_client_id(client_id) is not None
+            self._server.external_player_key(client_id) is not None
+            or await store.record_by_client_id(client_id) is not None
             or await store.staged_pairing_psk(client_id) is not None
             or await store.unpaired_approval(client_id) is not None
         ):

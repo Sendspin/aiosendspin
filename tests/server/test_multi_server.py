@@ -101,6 +101,12 @@ class _MockServer:
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
         return False
 
+    def external_player_key(self, client_id: str) -> str | None:  # noqa: ARG002
+        return None
+
+    def _client_id_for_key(self, key_id: str) -> str:
+        return key_id
+
     def on_client_first_connect(self, client_id: str) -> None:  # noqa: ARG002
         return
 
