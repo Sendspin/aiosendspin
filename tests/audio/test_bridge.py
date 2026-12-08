@@ -524,6 +524,30 @@ def test_asrc_latency_fill_stays_within_max() -> None:
     assert peak_us <= 1_001_000
 
 
+def test_asrc_short_delivery_delay_needs_no_latency_step(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A delivery delay that clears within seconds is neither filled nor cut afterwards."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(6000):
+        produced_us = i * 20_000
+        # Delivery runs 300ms late from 45s to 48s.
+        sent_us = produced_us + (300_000 if 45_000_000 <= produced_us < 48_000_000 else 0)
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(4800)]
+    with caplog.at_level(logging.DEBUG, logger="aiosendspin.audio.source_bridge"):
+        for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+            if capture_us < 0:
+                bridge.read(1200)
+            else:
+                bridge.feed(_pattern(960), capture_us)
+    assert not any(r.getMessage().startswith("Latency held") for r in caplog.records)
+
+
 def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -> None:
     """A stall in a window that held a latency step leaves the cut to the catch-up."""
     pytest.importorskip("soxr")

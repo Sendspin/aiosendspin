@@ -609,8 +609,20 @@ class AsrcSourceBridge(SourceBridge):
         # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
         lead_us = round(statistics.fmean(leads[count // 2 : count - count // 10]))
         at_us = self._window_lead_times[count // 2]
-        # The trim measures lateness from the middle half, which symmetric jitter leaves centered.
-        self._level_ref = (round(statistics.fmean(leads[count // 4 : count - count // 4])), at_us)
+        half = count // 2
+        times = self._window_lead_times
+        if half:
+            moved_us = statistics.median(self._window_leads[half:]) - statistics.median(
+                self._window_leads[:half]
+            )
+            drift_us = self._rate_estimate * (
+                statistics.median(times[half:]) - statistics.median(times[:half])
+            )
+            # A delay starting or ending within the window moves the lead, so the level holds.
+            if abs(moved_us - drift_us) <= _WATERMARK_US:
+                # The trim measures lateness from the middle half, which jitter leaves centered.
+                level_us = round(statistics.fmean(leads[count // 4 : count - count // 4]))
+                self._level_ref = (level_us, at_us)
         ref = self._rate_ref
         self._rate_ref = (lead_us, at_us)
         if ref is None:
