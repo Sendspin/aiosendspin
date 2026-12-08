@@ -629,6 +629,11 @@ class AsrcSourceBridge(SourceBridge):
         at_us = self._window_lead_times[count // 2]
         half = count // 2
         times = self._window_lead_times
+        # Chunks delivered with no pull between them count as one arrival, at the lead the last
+        # of them left.
+        arrivals = dict(zip(times, self._window_leads, strict=True))
+        arrival_times = list(arrivals)
+        arrival_leads = list(arrivals.values())
         if half:
             moved_us = statistics.median(self._window_leads[half:]) - statistics.median(
                 self._window_leads[:half]
@@ -640,7 +645,9 @@ class AsrcSourceBridge(SourceBridge):
             if abs(moved_us - drift_us) <= _WATERMARK_US:
                 # The trim measures lateness from the middle half, which jitter leaves centered.
                 level_us = round(statistics.fmean(leads[count // 4 : count - count // 4]))
-                self._level_ref = (level_us, at_us, leads[count - count // 10 - 1] - level_us)
+                tops = sorted(arrival_leads)
+                above_us = tops[len(tops) - len(tops) // 10 - 1] - level_us
+                self._level_ref = (level_us, at_us, above_us)
         ref = self._rate_ref
         self._rate_ref = (lead_us, at_us)
         if ref is None:
@@ -655,11 +662,11 @@ class AsrcSourceBridge(SourceBridge):
             return
         # Drift moves the lead along the slope within the window too, while a delivery step
         # jumps between its quarters. The next window becomes the new reference.
-        quarter = count // 4
+        quarter = len(arrival_times) // 4
         if quarter:
             quarters = [slice(k * quarter, (k + 1) * quarter) for k in range(4)]
             residuals = [
-                statistics.median(self._window_leads[q]) - skew * statistics.median(times[q])
+                statistics.median(arrival_leads[q]) - skew * statistics.median(arrival_times[q])
                 for q in quarters
             ]
             if max(residuals) - min(residuals) > _WATERMARK_US:

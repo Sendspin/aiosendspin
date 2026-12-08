@@ -525,6 +525,29 @@ def test_asrc_holds_pitch_when_timing_bunches(bunched: str) -> None:
     assert abs(sum(late_occupancy) / len(late_occupancy) - 500_000) <= 60_000
 
 
+def test_asrc_holds_pitch_when_arrivals_come_a_second_apart() -> None:
+    """Audio arriving in one bunch per second keeps the pitch on a +300 ppm source."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(
+        input_format=FMT, output_format=FMT, target_latency_ms=1500, max_latency_ms=3000
+    )
+    period_us = 20_000 / 1.0003
+    events: list[tuple[float, int]] = [
+        ((i * period_us + 5_000) // 1_000_000 * 1_000_000 + 1_000_000, i * 20_000)
+        for i in range(6000)
+    ]
+    events += [(float(k * 25_000), -1) for k in range(4800)]
+    ratios = []
+    for at_us, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            if at_us > 30_000_000:
+                ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+    assert all(abs(r - 0.0003) <= 0.0011 for r in ratios)
+
+
 def test_asrc_long_target_primes_without_silence() -> None:
     """A target longer than a correction window is not filled with silence while priming."""
     pytest.importorskip("soxr")
