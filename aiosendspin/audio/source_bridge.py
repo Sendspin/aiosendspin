@@ -587,10 +587,8 @@ class AsrcSourceBridge(SourceBridge):
             f" (rate estimate {round(self._rate_estimate * 1_000_000):+d} ppm)"
         )
 
-    def _apply_window_correction(self) -> None:
-        """Correct a latency step, then update rate skew from the lead's trend across windows."""
+    def _correct_latency_step(self, late_feeds: int) -> None:
         error_range, self._window_error_range = self._window_error_range, None
-        late_feeds, self._window_late_feeds = self._window_late_feeds, 0
         occupancy, self._window_occupancy = self._window_occupancy, []
         recent = occupancy[len(occupancy) * 3 // 4 :]
         recent_us = round(statistics.fmean(recent)) if recent else self._target_us
@@ -611,6 +609,11 @@ class AsrcSourceBridge(SourceBridge):
                 logger.debug(
                     "Latency held %d us under target, filled %d us", -error_range[1], fill_us
                 )
+
+    def _apply_window_correction(self) -> None:
+        """Correct a latency step, then update rate skew from the lead's trend across windows."""
+        late_feeds, self._window_late_feeds = self._window_late_feeds, 0
+        self._correct_latency_step(late_feeds)
         # A window mostly spent catching up after a stall keeps the earlier reference.
         if not self._primed or len(self._window_leads) <= late_feeds:
             return
