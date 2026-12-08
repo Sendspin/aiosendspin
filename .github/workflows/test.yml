@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-      - run: uv sync --dev --extra server
+      - run: uv sync --dev --extra server --extra asrc
       - name: Check resampler
         run: |
           resampler=$(uv run python -c "from aiosendspin.server.push_stream import _supports_soxr_resampler as s; print('soxr' if s() else 'swr')")
@@ -62,7 +62,7 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: uv sync --dev --extra server
+      - run: uv sync --dev --extra server --extra asrc
       - name: Install Music Assistant's PyAV build
         run: uv pip install --force-reinstall --no-deps /usr/local/share/pyav-wheels/av-*.whl
       - name: Check resampler
