@@ -603,6 +603,29 @@ def test_asrc_early_delivery_step_is_not_drift(delay_before_us: int, delay_after
     assert all(abs(e) <= 0.001 for e in estimates)
 
 
+def test_asrc_holds_pitch_through_a_stall_in_the_first_window() -> None:
+    """A stall before the first correction window ends counts as late audio, not surplus."""
+    pytest.importorskip("soxr")
+    bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
+    events: list[tuple[float, int]] = []
+    arrival_us = 0.0
+    for i in range(4000):
+        produced_us = i * 20_000
+        # Delivery stalls for 450ms at 5s, then catches up at 1.05 times real time.
+        sent_us = 5_450_000 if 5_000_000 <= produced_us < 5_450_000 else produced_us
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.05)
+        events.append((arrival_us, produced_us))
+    events += [(float(k * 25_000), -1) for k in range(3200)]
+    ratios = []
+    for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+        if capture_us < 0:
+            bridge.read(1200)
+        else:
+            bridge.feed(_pattern(960), capture_us)
+            ratios.append(bridge._last_ratio_adjust)  # noqa: SLF001
+    assert all(abs(r) <= 0.0005 for r in ratios)
+
+
 def test_asrc_rate_estimate_skips_implausible_window() -> None:
     """A stalled or slow consumer must not corrupt the measured rate estimate."""
     pytest.importorskip("soxr")

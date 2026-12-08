@@ -482,6 +482,9 @@ class AsrcSourceBridge(SourceBridge):
         if not was_primed:
             self._feed_lead_us = self._lead_us
             self._feed_at_us = self._consumed_us
+            # Playback starts at target with nothing in flight, which sets the first level.
+            if self._primed:
+                self._level_ref = (0, 0)
             return out
         gap_us = self._consumed_us - self._feed_at_us
         # A gap well past the usual delivery cadence is a stall whose audio will arrive late.
