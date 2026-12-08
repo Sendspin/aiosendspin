@@ -125,7 +125,8 @@ class SourceBridge:
         self._consumed_us = 0
         self._window_leads: list[int] = []
         self._window_lead_times: list[int] = []
-        self._rate_ref: tuple[int, int] | None = None
+        self._rate_ref: tuple[int, int, list[tuple[float, float]]] | None = None
+        self._skip_rate_ref = False
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler_rate = output_format.sample_rate
@@ -198,6 +199,7 @@ class SourceBridge:
             self._window_leads.clear()
             self._window_lead_times.clear()
             self._rate_ref = None
+            self._skip_rate_ref = False
             # Trim inaudible startup surplus before playback begins.
             surplus_us = self.occupancy_us - self._target_us
             if surplus_us > 0:
@@ -382,6 +384,7 @@ class SourceBridge:
         self._window_leads.clear()
         self._window_lead_times.clear()
         self._rate_ref = None
+        self._skip_rate_ref = False
         self._window_underruns = 0
         self._window_overflow_us = 0
         self._resampler = self._build_resampler(rate=self._resampler_rate)
@@ -522,8 +525,8 @@ class AsrcSourceBridge(SourceBridge):
                     # Delivery stays late, so its delay becomes normal and the buffer refills.
                     deficit_us = self._catch_up_lead_us - self._lead_us
                     if self._rate_ref is not None:
-                        ref_lead_us, ref_at_us = self._rate_ref
-                        self._rate_ref = (ref_lead_us - deficit_us, ref_at_us)
+                        ref_lead_us, ref_at_us, ref_points = self._rate_ref
+                        self._rate_ref = (ref_lead_us - deficit_us, ref_at_us, ref_points)
                     if self._level_ref is not None:
                         level_us, level_at_us, above_us = self._level_ref
                         self._level_ref = (level_us - deficit_us, level_at_us, above_us)
@@ -615,7 +618,7 @@ class AsrcSourceBridge(SourceBridge):
                     "Latency held %d us under target, filled %d us", -error_range[1], fill_us
                 )
 
-    def _apply_window_correction(self) -> None:
+    def _apply_window_correction(self) -> None:  # noqa: PLR0915
         """Correct a latency step, then update rate skew from the lead's trend across windows."""
         late_feeds, self._window_late_feeds = self._window_late_feeds, 0
         self._correct_latency_step(late_feeds)
@@ -648,11 +651,35 @@ class AsrcSourceBridge(SourceBridge):
                 tops = sorted(arrival_leads)
                 above_us = tops[len(tops) - len(tops) // 10 - 1] - level_us
                 self._level_ref = (level_us, at_us, above_us)
+        quarter = len(arrival_times) // 4
+        quarters = [slice(k * quarter, (k + 1) * quarter) for k in range(4)] if quarter else []
+        quarter_leads = [statistics.median(arrival_leads[q]) for q in quarters]
+        quarter_times = [statistics.median(arrival_times[q]) for q in quarters]
+        if quarters:
+            # Drift moves the lead at one rate across the window, while a delivery step bends it
+            # between two quarters. A bent window can neither become the reference nor give a slope.
+            chord = (quarter_leads[3] - quarter_leads[0]) / (quarter_times[3] - quarter_times[0])
+            bends = [
+                quarter_leads[k + 1]
+                - quarter_leads[k]
+                - chord * (quarter_times[k + 1] - quarter_times[k])
+                for k in range(3)
+            ]
+            if max(bends) - min(bends) > _WATERMARK_US:
+                self._rate_ref = None
+                self._skip_rate_ref = True
+                return
+        # The window after a bent one stays out of the reference, since a slow catch-up can raise
+        # the lead linearly through it.
+        if self._skip_rate_ref:
+            self._skip_rate_ref = False
+            return
         ref = self._rate_ref
-        self._rate_ref = (lead_us, at_us)
+        points = list(zip(quarter_leads, quarter_times, strict=True))
+        self._rate_ref = (lead_us, at_us, points)
         if ref is None:
             return
-        ref_lead_us, ref_at_us = ref
+        ref_lead_us, ref_at_us, ref_points = ref
         elapsed_us = at_us - ref_at_us
         # Window centers close together give a noisy slope.
         if elapsed_us < _CORRECTION_WINDOW_US // 2:
@@ -660,16 +687,11 @@ class AsrcSourceBridge(SourceBridge):
         skew = (lead_us - ref_lead_us) / elapsed_us
         if abs(skew) > self._max_ratio_adjust:
             return
-        # Drift moves the lead along the slope within the window too, while a delivery step
-        # jumps between its quarters. The next window becomes the new reference.
-        quarter = len(arrival_times) // 4
-        if quarter:
-            quarters = [slice(k * quarter, (k + 1) * quarter) for k in range(4)]
-            residuals = [
-                statistics.median(arrival_leads[q]) - skew * statistics.median(arrival_times[q])
-                for q in quarters
-            ]
-            if max(residuals) - min(residuals) > _WATERMARK_US:
+        # Drift moves the lead along the slope within both windows, while a delivery step or a
+        # catch-up that ends between them does not. The next window becomes the new reference.
+        for window_points in (ref_points, points):
+            residuals = [lead - skew * at for lead, at in window_points]
+            if residuals and max(residuals) - min(residuals) > _WATERMARK_US:
                 self._rate_ref = None
                 return
         self._window_slopes.append(skew)

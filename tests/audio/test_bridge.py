@@ -666,16 +666,27 @@ def test_asrc_catch_up_skips_no_latency_step(caplog: pytest.LogCaptureFixture) -
     assert not any(m.startswith("Latency held") for m in messages[stalled:caught_up])
 
 
-@pytest.mark.parametrize(("delay_before_us", "delay_after_us"), [(0, 300_000), (200_000, 0)])
-def test_asrc_early_delivery_step_is_not_drift(delay_before_us: int, delay_after_us: int) -> None:
-    """A lasting delivery step before the rate history fills leaves the rate estimate alone."""
+@pytest.mark.parametrize(
+    ("delay_us", "start_us", "end_us"),
+    [
+        (300_000, 12_000_000, None),
+        (200_000, 0, 12_000_000),
+        (60_000, 8_000_000, None),
+        (300_000, 15_000_000, 25_000_000),
+    ],
+)
+def test_asrc_early_delivery_step_is_not_drift(
+    delay_us: int, start_us: int, end_us: int | None
+) -> None:
+    """A delivery delay that starts or clears before the rate history fills is not drift."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
     events: list[tuple[float, int]] = []
     arrival_us = 0.0
     for i in range(4000):
         produced_us = i * 20_000
-        sent_us = produced_us + (delay_before_us if produced_us < 12_000_000 else delay_after_us)
+        delayed = start_us <= produced_us and (end_us is None or produced_us < end_us)
+        sent_us = produced_us + (delay_us if delayed else 0)
         arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.3)
         events.append((arrival_us, produced_us))
     events += [(float(k * 25_000), -1) for k in range(3200)]
@@ -689,7 +700,13 @@ def test_asrc_early_delivery_step_is_not_drift(delay_before_us: int, delay_after
     assert all(abs(e) <= 0.001 for e in estimates)
 
 
-def test_asrc_holds_pitch_through_a_stall_in_the_first_window() -> None:
+@pytest.mark.parametrize(
+    ("stall_us", "stall_len_us", "catch_up"),
+    [(5_000_000, 450_000, 1.05), (3_000_000, 300_000, 1.02), (8_000_000, 400_000, 1.02)],
+)
+def test_asrc_holds_pitch_through_a_stall_in_the_first_window(
+    stall_us: int, stall_len_us: int, catch_up: float
+) -> None:
     """A stall before the first correction window ends counts as late audio, not surplus."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
@@ -697,9 +714,10 @@ def test_asrc_holds_pitch_through_a_stall_in_the_first_window() -> None:
     arrival_us = 0.0
     for i in range(4000):
         produced_us = i * 20_000
-        # Delivery stalls for 450ms at 5s, then catches up at 1.05 times real time.
-        sent_us = 5_450_000 if 5_000_000 <= produced_us < 5_450_000 else produced_us
-        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / 1.05)
+        # Delivery stalls early, then catches up a little faster than real time.
+        stalled = stall_us <= produced_us < stall_us + stall_len_us
+        sent_us = stall_us + stall_len_us if stalled else produced_us
+        arrival_us = max(sent_us + 5_000, arrival_us + 20_000 / catch_up)
         events.append((arrival_us, produced_us))
     events += [(float(k * 25_000), -1) for k in range(3200)]
     ratios = []
