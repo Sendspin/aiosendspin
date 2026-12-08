@@ -510,18 +510,21 @@ def test_asrc_long_target_primes_without_silence() -> None:
     assert bridge.occupancy_us <= 15_000_000
 
 
-def test_asrc_latency_fill_stays_within_max() -> None:
-    """A consumer pause that overflowed the buffer is never followed by a fill past max latency."""
+def test_asrc_fills_no_silence_after_overflow(caplog: pytest.LogCaptureFixture) -> None:
+    """A consumer pause that overflowed the buffer is not followed by a silence fill."""
     pytest.importorskip("soxr")
     bridge = AsrcSourceBridge(input_format=FMT, output_format=FMT, target_latency_ms=500)
-    peak_us = 0
-    for i in range(4000):
-        bridge.feed(_pattern(960), i * 20_000)
-        peak_us = max(peak_us, bridge.occupancy_us)
-        # The consumer pauses for 2s and then resumes without catching up.
-        if not 45_000_000 <= i * 20_000 < 47_000_000:
-            bridge.read(960)
-    assert peak_us <= 1_001_000
+    events: list[tuple[float, int]] = [(i * 20_000 + 5_000.0, i * 20_000) for i in range(6000)]
+    # The consumer pauses for 2s at 45s and then resumes without catching up.
+    events += [(float(k * 25_000), -1) for k in range(4800) if not 1800 <= k < 1880]
+    with caplog.at_level(logging.DEBUG, logger="aiosendspin.audio.source_bridge"):
+        for _, capture_us in sorted(events, key=lambda e: (e[0], e[1] < 0)):
+            if capture_us < 0:
+                bridge.read(1200)
+            else:
+                bridge.feed(_pattern(960), capture_us)
+    fills = [r.getMessage() for r in caplog.records if "under target" in r.getMessage()]
+    assert all(m.endswith("filled 0 us") for m in fills)
 
 
 def test_asrc_short_delivery_delay_needs_no_latency_step(

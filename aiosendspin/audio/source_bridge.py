@@ -596,7 +596,10 @@ class AsrcSourceBridge(SourceBridge):
                 del self._buffer[: self._us_to_bytes(error_range[0])]
                 logger.debug("Latency held %d us over target, skipped it", error_range[0])
             elif error_range[1] < -_WATERMARK_US:
-                fill_us = max(0, min(-error_range[1], self._max_us - self.occupancy_us))
+                # A buffer that stayed above target lacked nothing, even if audio counts as late.
+                lacked_us = self._target_us - (self._window_min_us or 0)
+                headroom_us = self._max_us - self.occupancy_us
+                fill_us = max(0, min(-error_range[1], lacked_us, headroom_us))
                 self._append_silence(fill_us)
                 logger.debug(
                     "Latency held %d us under target, filled %d us", -error_range[1], fill_us
