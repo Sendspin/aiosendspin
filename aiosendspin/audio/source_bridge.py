@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib
 import logging
+import statistics
 import types
+from collections import deque
 from typing import TYPE_CHECKING, cast
 
 from aiosendspin.audio.format import (
@@ -23,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Timestamp lead over the sample-derived position beyond which a capture gap is filled.
 _GAP_THRESHOLD_US = 15_000
 
-# Persistent occupancy deviation from target before the simple tier drops or inserts.
+# Persistent occupancy deviation from target before a tier drops or inserts.
 _WATERMARK_US = 50_000
 
 # Fed-audio duration over which occupancy extremes are observed before correcting.
@@ -45,6 +47,9 @@ _TRIM_SMOOTHING_US = 10_000_000
 # Smoothing and per-window step bound for the measured supply/consumption rate.
 _RATE_EST_ALPHA = 0.5
 _RATE_EST_MAX_STEP = 0.01
+
+# Window slopes whose median is the rate trend, so a one-off lead step cannot pass for drift.
+_RATE_TREND_WINDOWS = 5
 
 
 def _require_av() -> types.ModuleType:
@@ -453,6 +458,10 @@ class AsrcSourceBridge(SourceBridge):
         self._catch_up_check: tuple[int, int] | None = None
         self._catch_up_started_us = 0
         self._window_late_feeds = 0
+        self._window_slopes: deque[float] = deque(maxlen=_RATE_TREND_WINDOWS)
+        self._window_error_range: tuple[int, int] | None = None
+        self._window_occupancy: list[int] = []
+        self._level_ref: tuple[int, int] | None = None
 
     def feed(self, pcm: bytes, capture_timestamp_us: int) -> None:
         """Add PCM, skipping a slow catch-up's surplus in one cut before it would overflow."""
@@ -512,6 +521,9 @@ class AsrcSourceBridge(SourceBridge):
                     if self._rate_ref is not None:
                         ref_lead_us, ref_at_us = self._rate_ref
                         self._rate_ref = (ref_lead_us - deficit_us, ref_at_us)
+                    if self._level_ref is not None:
+                        level_us, level_at_us = self._level_ref
+                        self._level_ref = (level_us - deficit_us, level_at_us)
                     refill_us = max(0, self._target_us - self.occupancy_us)
                     self._append_silence(refill_us)
                     logger.debug(
@@ -540,9 +552,9 @@ class AsrcSourceBridge(SourceBridge):
         elapsed_us = self._consumed_us - self._trim_at_us
         self._trim_at_us = self._consumed_us
         in_flight_us = 0
-        if self._rate_ref is not None:
-            ref_lead_us, ref_at_us = self._rate_ref
-            expected_lead_us = ref_lead_us + self._rate_estimate * (self._consumed_us - ref_at_us)
+        if self._level_ref is not None:
+            level_us, level_at_us = self._level_ref
+            expected_lead_us = level_us + self._rate_estimate * (self._consumed_us - level_at_us)
             in_flight_us = round(expected_lead_us) - self._lead_us
         # The trim holds while catching up, since catch-up ends at target latency.
         if not late:
@@ -550,7 +562,13 @@ class AsrcSourceBridge(SourceBridge):
             error_us = self.occupancy_us + in_flight_us - self._target_us
             weight = min(1.0, elapsed_us / _TRIM_SMOOTHING_US)
             self._trim_error_us += weight * (error_us - self._trim_error_us)
-        raw = self._rate_estimate + self._trim_error_us / _RATIO_TIME_CONSTANT_US
+            self._window_occupancy.append(self.occupancy_us)
+            low_us, high_us = self._window_error_range or (error_us, error_us)
+            self._window_error_range = (min(low_us, error_us), max(high_us, error_us))
+        # The trim covers what drift can explain, while larger steps are cut or filled per window.
+        trim_cap = _WATERMARK_US / _RATIO_TIME_CONSTANT_US
+        trim = max(-trim_cap, min(trim_cap, self._trim_error_us / _RATIO_TIME_CONSTANT_US))
+        raw = self._rate_estimate + trim
         adjust = max(-cap, min(cap, raw))
         self._last_ratio_adjust = adjust
         clamped = abs(raw) >= cap
@@ -570,16 +588,51 @@ class AsrcSourceBridge(SourceBridge):
         )
 
     def _apply_window_correction(self) -> None:
-        """Update measured rate skew from the lead's trend across successive windows."""
+        """Correct a latency step, then update rate skew from the lead's trend across windows."""
+        error_range, self._window_error_range = self._window_error_range, None
         late_feeds, self._window_late_feeds = self._window_late_feeds, 0
+        occupancy, self._window_occupancy = self._window_occupancy, []
+        recent = occupancy[len(occupancy) * 3 // 4 :]
+        recent_us = round(statistics.fmean(recent)) if recent else self._target_us
+        # A latency error held for a whole window is a step, not drift, so it is cut or filled.
+        # Priming and catch-up set the latency themselves, so their windows are left alone.
+        # A step corrects only what the buffer still shows over the window's last quarter.
+        if error_range is not None and self._primed and not late_feeds:
+            if error_range[0] > _WATERMARK_US:
+                cut_us = max(0, min(error_range[0], recent_us - self._target_us))
+                del self._buffer[: self._us_to_bytes(cut_us)]
+                logger.debug(
+                    "Latency held %d us over target, skipped %d us", error_range[0], cut_us
+                )
+            elif error_range[1] < -_WATERMARK_US:
+                headroom_us = self._max_us - self.occupancy_us
+                fill_us = max(0, min(-error_range[1], self._target_us - recent_us, headroom_us))
+                self._append_silence(fill_us)
+                logger.debug(
+                    "Latency held %d us under target, filled %d us", -error_range[1], fill_us
+                )
         # A window mostly spent catching up after a stall keeps the earlier reference.
         if not self._primed or len(self._window_leads) <= late_feeds:
             return
-        # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
         count = len(self._window_leads)
-        upper_middle = sorted(self._window_leads)[count // 2 : count - count // 10]
-        lead_us = round(sum(upper_middle) / len(upper_middle))
+        leads = sorted(self._window_leads)
+        # Delivery stalls only lower the lead, so the upper middle of its spread follows the source.
+        lead_us = round(statistics.fmean(leads[count // 2 : count - count // 10]))
         at_us = self._window_lead_times[count // 2]
+        half = count // 2
+        times = self._window_lead_times
+        if half:
+            moved_us = statistics.median(self._window_leads[half:]) - statistics.median(
+                self._window_leads[:half]
+            )
+            drift_us = self._rate_estimate * (
+                statistics.median(times[half:]) - statistics.median(times[:half])
+            )
+            # A delay starting or ending within the window moves the lead, so the level holds.
+            if abs(moved_us - drift_us) <= _WATERMARK_US:
+                # The trim measures lateness from the middle half, which jitter leaves centered.
+                level_us = round(statistics.fmean(leads[count // 4 : count - count // 4]))
+                self._level_ref = (level_us, at_us)
         ref = self._rate_ref
         self._rate_ref = (lead_us, at_us)
         if ref is None:
@@ -592,13 +645,15 @@ class AsrcSourceBridge(SourceBridge):
         skew = (lead_us - ref_lead_us) / elapsed_us
         if abs(skew) > self._max_ratio_adjust:
             return
-        corroborated = (self._window_underruns > 0 and skew < self._rate_estimate) or (
-            self._window_overflow_us > 0 and skew > self._rate_estimate
+        self._window_slopes.append(skew)
+        trend = statistics.median(self._window_slopes)
+        corroborated = (self._window_underruns > 0 and trend < self._rate_estimate) or (
+            self._window_overflow_us > 0 and trend > self._rate_estimate
         )
         if corroborated:
-            self._rate_estimate = skew
+            self._rate_estimate = trend
             return
-        step = _RATE_EST_ALPHA * (skew - self._rate_estimate)
+        step = _RATE_EST_ALPHA * (trend - self._rate_estimate)
         step = max(-_RATE_EST_MAX_STEP, min(_RATE_EST_MAX_STEP, step))
         self._rate_estimate += step
 
@@ -635,6 +690,9 @@ class AsrcSourceBridge(SourceBridge):
         self._catch_up_lead_us = None
         self._catch_up_check = None
         self._window_late_feeds = 0
+        self._window_error_range = None
+        self._window_occupancy = []
+        self._level_ref = None
         self._last_ratio_adjust = 0.0
         self._ratio_clamped = False
         self._soxr_stream.clear()
