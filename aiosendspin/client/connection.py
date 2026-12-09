@@ -136,7 +136,7 @@ from aiosendspin.util import (
     truncate_utf8,
 )
 
-from .models import AudioFormat, PCMFormat, ServerInfo
+from .models import AudioFormat, ConnectionRejectedError, PCMFormat, ServerInfo
 from .time_sync import SendspinTimeFilter
 
 if TYPE_CHECKING:
@@ -409,6 +409,7 @@ class SendspinConnection:
         self._time_filter = SendspinTimeFilter()
         self._output_delay_us = client.output_delay_us
         self._closed = asyncio.Event()
+        self._goodbye_reason: GoodbyeReason | None = None
         self._artwork_pending = {}
         self._artwork_shown = set()
         self._pending_state = {}
@@ -581,7 +582,7 @@ class SendspinConnection:
         activate = await self._exchange_hellos()
         if (reason := await self._apply_activation(activate)) is not None:
             await self.goodbye_and_disconnect(reason)
-            raise RuntimeError(f"server activation rejected ({reason.value})")
+            raise ConnectionRejectedError(reason)
 
     async def _exchange_hellos(self) -> ServerActivatePayload:
         """Exchange hellos with the server and return its server/activate."""
@@ -1046,6 +1047,7 @@ class SendspinConnection:
         message = ClientGoodbyeMessage(
             payload=ClientGoodbyePayload(reason=reason),
         )
+        self._goodbye_reason = reason
         # A goodbye precedes disconnect, so it must reach the wire even mid-exchange.
         await self._send_message(message.to_json(), force=True)
 
@@ -1072,6 +1074,11 @@ class SendspinConnection:
         message = PairAbortMessage(payload=PairAbortPayload(reason=reason))
         # A displaced connection's own exchange flag is still set; send regardless (spec).
         await self._send_message(message.to_json(), force=True)
+
+    @property
+    def goodbye_reason(self) -> GoodbyeReason | None:
+        """The ``client/goodbye`` reason sent on this connection, or None when none was sent."""
+        return self._goodbye_reason
 
     @property
     def is_pairing(self) -> bool:

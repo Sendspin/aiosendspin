@@ -6,6 +6,7 @@ from aiosendspin.noise.pairing_code import format_pairing_code
 from .client import (
     AudioChunkCallback,
     ClientNameCallback,
+    ConnectionEndedCallback,
     DisconnectCallback,
     GroupUpdateCallback,
     MetadataCallback,
@@ -22,6 +23,7 @@ from .client import (
 from .listener import ClientListener
 from .models import (
     AudioFormat,
+    ConnectionRejectedError,
     PairingCodeDisplay,
     PairingCodeSpeaker,
     PairingSupport,
@@ -38,6 +40,8 @@ __all__ = [
     "AudioFormat",
     "ClientListener",
     "ClientNameCallback",
+    "ConnectionEndedCallback",
+    "ConnectionRejectedError",
     "DisconnectCallback",
     "GroupUpdateCallback",
     "MetadataCallback",

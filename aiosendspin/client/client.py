@@ -54,6 +54,7 @@ from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task
 from .connection import DECODABLE_CODECS, UNSYNCED_PLAY_LEAD_US, SendspinConnection
 from .models import (
     AudioFormat,
+    ConnectionRejectedError,
     PairingCodeDisplay,
     PairingCodeSpeaker,
     PairingSupport,
@@ -141,6 +142,9 @@ AudioChunkCallback = Callable[[int, bytes, AudioFormat, int], None]
 
 # Callback invoked when the client disconnects from the server.
 DisconnectCallback = Callable[[], None]
+
+# Callback invoked with the client/goodbye reason sent, or None, when the connection ends.
+ConnectionEndedCallback = Callable[[GoodbyeReason | None], None]
 
 # Callback invoked with the abort reason when a non-closing pairing attempt ends.
 PairingAbortCallback = Callable[[PairAbortReason], None]
@@ -287,6 +291,8 @@ class SendspinClient:
     """Callbacks invoked when audio chunks are received."""
     _disconnect_callbacks: list[DisconnectCallback]
     """Callbacks invoked when the client disconnects."""
+    _connection_ended_callbacks: list[ConnectionEndedCallback]
+    """Callbacks invoked with the goodbye reason when the client disconnects."""
     _pairing_abort_callbacks: list[PairingAbortCallback]
     """Callbacks invoked when a non-closing pairing attempt ends with an abort reason."""
     _server_command_callbacks: list[ServerCommandCallback]
@@ -447,6 +453,7 @@ class SendspinClient:
         self._stream_clear_callbacks = []
         self._audio_chunk_callbacks = []
         self._disconnect_callbacks = []
+        self._connection_ended_callbacks = []
         self._pairing_abort_callbacks = []
         self._server_command_callbacks = []
         self._visualizer_callbacks = []
@@ -989,10 +996,11 @@ class SendspinClient:
 
         The user explicitly chose this server, so the new connection is admitted
         unconditionally — an explicit switch — unless it relies on unpaired access the
-        client no longer admits, which raises ``RuntimeError``. Also raises ``RuntimeError``,
-        before dialing, when the open connections already fill every slot below the pairing
-        store's record capacity. Returns once admitted; the reader and time-sync loops, and
-        any pairing attempt the server requests, then run in the background.
+        client no longer admits, which raises ``ConnectionRejectedError``, as does a refused
+        ``server/activate``. Also raises ``RuntimeError``, before dialing, when the open
+        connections already fill every slot below the pairing store's record capacity. Returns
+        once admitted; the reader and time-sync loops, and any pairing attempt the server
+        requests, then run in the background.
         """
         connection = SendspinConnection(self)
         if not self._claim_connection_slot(connection):
@@ -1015,7 +1023,7 @@ class SendspinClient:
             finally:
                 self._end_admission(connection)
             if refused:
-                raise RuntimeError("server activation rejected (pairing_required)")  # noqa: TRY301
+                raise ConnectionRejectedError(GoodbyeReason.PAIRING_REQUIRED)  # noqa: TRY301
             if not admitted:
                 raise RuntimeError("connection closed before admission")  # noqa: TRY301
             await connection.start()
@@ -1085,7 +1093,7 @@ class SendspinClient:
             await admitted.send_goodbye(reason)
             await admitted.disconnect()  # _on_connection_closed fires the disconnect callback
         else:
-            self._notify_disconnect_callback()
+            self._notify_disconnect_callback(None)
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
@@ -1229,7 +1237,7 @@ class SendspinClient:
             self.close_pairing_window()
         if self._admitted_connection is connection:
             self._admitted_connection = None
-            self._notify_disconnect_callback()
+            self._notify_disconnect_callback(connection.goodbye_reason)
 
     # --- Outbound protocol ---
 
@@ -1539,6 +1547,25 @@ class SendspinClient:
             else None
         )
 
+    def add_connection_ended_listener(
+        self, callback: ConnectionEndedCallback
+    ) -> Callable[[], None]:
+        """Add a listener for disconnect events that receives the goodbye reason.
+
+        It fires whenever the disconnect listeners fire, with the ``client/goodbye`` reason
+        this client sent, or None when the connection ended without one. A dial that
+        ``connect`` refuses raises ``ConnectionRejectedError`` instead.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._connection_ended_callbacks.append(callback)
+        return lambda: (
+            self._connection_ended_callbacks.remove(callback)
+            if callback in self._connection_ended_callbacks
+            else None
+        )
+
     def add_pairing_abort_listener(self, callback: PairingAbortCallback) -> Callable[[], None]:
         """Add a listener for non-closing pairing aborts.
 
@@ -1752,13 +1779,18 @@ class SendspinClient:
             except Exception:
                 logger.exception("Error in stream clear callback %s", callback)
 
-    def _notify_disconnect_callback(self) -> None:
+    def _notify_disconnect_callback(self, goodbye_reason: GoodbyeReason | None) -> None:
         """Dispatch a disconnect to the registered listeners."""
         for callback in list(self._disconnect_callbacks):
             try:
                 callback()
             except Exception:
                 logger.exception("Error in disconnect callback %s", callback)
+        for ended_callback in list(self._connection_ended_callbacks):
+            try:
+                ended_callback(goodbye_reason)
+            except Exception:
+                logger.exception("Error in connection ended callback %s", ended_callback)
 
     def _notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
         """Dispatch a non-closing pairing abort to the registered listeners."""
