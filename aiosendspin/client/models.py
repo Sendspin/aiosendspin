@@ -5,10 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from aiosendspin.models.types import SECRET_LOCATIONS, AudioCodec
+from aiosendspin.models.types import SECRET_LOCATIONS, AudioCodec, GoodbyeReason
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+
+class ConnectionRejectedError(RuntimeError):
+    """The client refused a server's activation and closed with ``client/goodbye`` ``reason``."""
+
+    def __init__(self, reason: GoodbyeReason) -> None:
+        """Create the error for the goodbye ``reason`` the client sent."""
+        super().__init__(f"server activation rejected ({reason.value})")
+        self.reason = reason
+
 
 # Longest operator message a client/pair-pending may carry.
 _PAIR_PENDING_MESSAGE_MAX_BYTES = 200
