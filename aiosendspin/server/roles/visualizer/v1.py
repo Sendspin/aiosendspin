@@ -61,6 +61,7 @@ from aiosendspin.server.roles.visualizer.features import (
     ExtractedFrame,
     VisualizerFeatureExtractor,
 )
+from aiosendspin.server.roles.visualizer.group import VisualizerGroupRole
 from aiosendspin.server.roles.visualizer.packing import (
     FLAG_DOWNBEAT,
     pack_extracted_frame,
@@ -69,6 +70,7 @@ from aiosendspin.server.roles.visualizer.packing import (
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
+    from aiosendspin.server.roles.visualizer.group import SharedAnalysisFeed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +153,8 @@ class VisualizerV1Role(Role):
         self._request: VisualizerStatePayload | None = None
         self._stream_config: StreamStartVisualizer | None = None
         self._extractor: VisualizerFeatureExtractor | None = None
+        # Set instead of `_extractor` while the group's roles with this config share one.
+        self._shared_feed: SharedAnalysisFeed | None = None
         # Beats queued for delivery on the next audio chunk's drain.
         self._pending_beats: deque[BeatTiming] = deque()
         # True once `append_beats` has delivered a non-empty schedule for
@@ -327,6 +331,7 @@ class VisualizerV1Role(Role):
         self._unsubscribe_from_group_role()
         self._stream_started = False
         self._extractor = None
+        self._shared_feed = None
         self._pending_beats.clear()
         self._has_beats_landed = False
         self._last_wire_emit_ts_us = None
@@ -382,19 +387,47 @@ class VisualizerV1Role(Role):
         Beat-only configurations have no use for the extractor; leaving
         it None lets `on_audio_chunk` early-return after the beat drain.
         """
+        last_emit_ts_us = None
+        if self._shared_feed is not None:
+            last_emit_ts_us = self._shared_feed.last_emit_ts_us
+        elif self._extractor is not None:
+            last_emit_ts_us = self._extractor.last_emit_ts_us
+        self._extractor = None
+        self._shared_feed = None
         if self._stream_config is None:
-            self._extractor = None
             return
         if not any(t in self._stream_config.types for t in _FFT_DRIVEN_TYPES):
-            self._extractor = None
             return
+        self._start_extractor(self._stream_config, last_emit_ts_us)
+
+    def _start_extractor(self, config: StreamStartVisualizer, last_emit_ts_us: int | None) -> None:
+        """Join the group's shared analysis for `config`, or create this role's own extractor."""
         req = self.get_audio_requirements()
+        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
+        # Beats landing can drop `pitch` from the stream's types without a rebuild,
+        # so a pitch extractor's frames are packed per role.
+        if isinstance(self._group_role, VisualizerGroupRole) and "pitch" not in config.types:
+            self._shared_feed = self._group_role._join_shared_analysis(  # noqa: SLF001
+                config,
+                sample_rate=req.sample_rate,
+                channels=req.channels,
+                last_emit_ts_us=last_emit_ts_us,
+            )
+            return
+        self._shared_feed = None
         self._extractor = VisualizerFeatureExtractor(
             sample_rate=req.sample_rate,
             channels=req.channels,
-            config=self._stream_config,
-            last_emit_ts_us=None if self._extractor is None else self._extractor.last_emit_ts_us,
+            config=config,
+            last_emit_ts_us=last_emit_ts_us,
         )
+
+    def _reset_extractor(self) -> None:
+        if self._shared_feed is not None:
+            # A reset extractor equals a new one, so the roles cleared together share again.
+            self._start_extractor(self._shared_feed.config, None)
+        elif self._extractor is not None:
+            self._extractor.reset()
 
     def on_audio_chunk(self, chunk: AudioChunk) -> None:
         """Extract per-chunk features and emit one binary per enabled type.
@@ -406,6 +439,22 @@ class VisualizerV1Role(Role):
         """
         if not self.has_connection() or self._stream_config is None:
             return
+        shared_feed = self._shared_feed
+        if shared_feed is not None:
+            packed_frames = shared_feed.process_chunk(chunk)
+            if packed_frames is not None:
+                for ts_us, messages in packed_frames:
+                    if self._clear_from_us is not None and ts_us < self._clear_from_us:
+                        continue
+                    self._drain_beats_up_to(ts_us)
+                    for msg_type, message in messages:
+                        self._dispatch_frame(message, ts_us=ts_us, msg_type=msg_type)
+                self._drain_beats_up_to(
+                    chunk.timestamp_us + chunk.duration_us - shared_feed.lookahead_us
+                )
+                return
+            self._extractor = shared_feed.take_extractor()
+            self._shared_feed = None
         if self._extractor is None:
             self._drain_beats_up_to(chunk.timestamp_us)
             return
@@ -642,8 +691,7 @@ class VisualizerV1Role(Role):
 
         `stream/clear` is sent only for a stream this role announced.
         """
-        if self._extractor is not None:
-            self._extractor.reset()
+        self._reset_extractor()
         self._pending_beats.clear()
         had_beats = self._has_beats_landed
         self._has_beats_landed = False
@@ -677,8 +725,7 @@ class VisualizerV1Role(Role):
         Frames and beats before the cut that are still held back are sent after
         the clear, so it starts right after the last timestamp sent when that is earlier.
         """
-        if self._extractor is not None:
-            self._extractor.reset()
+        self._reset_extractor()
         self._pending_beats = deque(b for b in self._pending_beats if b.timestamp_us < cut_us)
         self._pending_frames = deque(f for f in self._pending_frames if f[0] < cut_us)
         self._clear_from_us = cut_us
@@ -703,6 +750,7 @@ class VisualizerV1Role(Role):
         """
         announced = self._stream_started
         self._extractor = None
+        self._shared_feed = None
         self._stream_started = False
         self._pending_beats.clear()
         self._has_beats_landed = False
