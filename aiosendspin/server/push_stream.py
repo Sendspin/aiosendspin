@@ -2050,6 +2050,44 @@ class PushStream:
                 )
         return transformed
 
+    async def _quantize_for_roles(
+        self,
+        roles_by_pcm: dict[
+            tuple[UUID, int, int, int], list[tuple[SendspinClient, Role, AudioRequirements]]
+        ],
+        resampled_pcm: dict[tuple[UUID, int, int, int], _ResampledPCM],
+        *,
+        commit_generation: int | None,
+    ) -> dict[tuple[UUID, int, int, int], _ResampledPCM]:
+        """Return `resampled_pcm` with float PCM quantized to each key's integer format."""
+        # Quantize float PCM once per pcm_key — all TransformKeys sharing this
+        # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
+        # output_start_ts and sample_count ensures downstream timestamps reflect
+        # any buffering or trimming introduced by the quantizer graph.
+        quantized = dict(resampled_pcm)
+        for pcm_key in roles_by_pcm:
+            resampled = resampled_pcm[pcm_key]
+            if resampled.sample_type != "float":
+                continue
+            channel_id, rate, depth, channels = pcm_key
+            quantizer = _quantizer_state(
+                channel_id=channel_id,
+                sample_rate=rate,
+                channels=channels,
+                target_bit_depth=depth,
+                resampler_cache=self._resamplers,
+            )
+            quantized[pcm_key] = await _run_off_loop(
+                _resample_pcm_standalone,
+                quantizer,
+                resampled.pcm_data,
+                quantizer.key.source_format,
+                resampled.output_start_ts,
+            )
+            if not self._is_generation_active(commit_generation):
+                break
+        return quantized
+
     async def _transform_and_deliver(
         self,
         roles_by_pcm: dict[
@@ -2063,6 +2101,12 @@ class PushStream:
 
         Quantization and encoding run on a worker thread; delivery stays on the loop.
         """
+        resampled_pcm = await self._quantize_for_roles(
+            roles_by_pcm, resampled_pcm, commit_generation=commit_generation
+        )
+        if not self._is_generation_active(commit_generation):
+            return {}
+
         # Collect unique encoding tasks: tkey -> (transformer, pcm_data, output_ts, duration_us)
         encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]] = {}
         roles_by_transform: defaultdict[TransformKey, list[Role]] = defaultdict(list)
@@ -2075,33 +2119,6 @@ class PushStream:
             duration_us = int(resampled.sample_count * 1_000_000 / rate) if rate > 0 else 0
             sample_count = resampled.sample_count
             needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
-
-            # Quantize float PCM once per pcm_key — all TransformKeys sharing this
-            # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
-            # output_start_ts and sample_count ensures downstream timestamps reflect
-            # any buffering or trimming introduced by the quantizer graph.
-            if resampled.sample_type == "float":
-                quantizer = _quantizer_state(
-                    channel_id=channel_id,
-                    sample_rate=rate,
-                    channels=_channels,
-                    target_bit_depth=depth,
-                    resampler_cache=self._resamplers,
-                )
-                edge_quantized = await _run_off_loop(
-                    _resample_pcm_standalone,
-                    quantizer,
-                    pcm_data,
-                    quantizer.key.source_format,
-                    output_ts,
-                )
-                if not self._is_generation_active(commit_generation):
-                    return {}
-                pcm_data = edge_quantized.pcm_data
-                output_ts = edge_quantized.output_start_ts
-                duration_us = int(edge_quantized.sample_count * 1_000_000 / rate) if rate > 0 else 0
-                sample_count = edge_quantized.sample_count
-                needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
 
             grouped_by_key: defaultdict[
                 TransformKey, list[tuple[SendspinClient, Role, AudioRequirements]]
