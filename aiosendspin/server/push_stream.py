@@ -1121,16 +1121,21 @@ class PushStream:
 
     def _get_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
         """Get all roles that need audio from connected/warm/cold-opted-in clients."""
-        result: list[tuple[SendspinClient, Role]] = []
+        return [(client, role) for client, role, _req in self._scan_audio_roles()]
+
+    def _scan_audio_roles(self) -> list[tuple[SendspinClient, Role, AudioRequirements]]:
+        """Return `_get_audio_roles()` with each role's requirements, valid until the next await."""
+        result: list[tuple[SendspinClient, Role, AudioRequirements]] = []
         for client in self._group.clients:
             for role in client.active_roles:
-                if role.get_audio_requirements() is None:
+                req = role.get_audio_requirements()
+                if req is None:
                     continue
                 if role in self._pending_join_roles:
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
-                result.append((client, role))
+                result.append((client, role, req))
         return result
 
     def _get_warm_reattached_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
@@ -1830,11 +1835,12 @@ class PushStream:
         ] = defaultdict(list)
 
         # Encode reattached roles without delivering to them, so their late-join replay has no hole.
-        for client, role in [*self._get_audio_roles(), *self._get_warm_reattached_audio_roles()]:
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-
+        reattached = [
+            (client, role, req)
+            for client, role in self._get_warm_reattached_audio_roles()
+            if (req := role.get_audio_requirements()) is not None
+        ]
+        for client, role, req in [*self._scan_audio_roles(), *reattached]:
             channel_id = req.channel_id or MAIN_CHANNEL
             if channel_id not in prepared:
                 continue
@@ -1846,13 +1852,7 @@ class PushStream:
 
     def _get_active_audio_channels(self) -> set[UUID]:
         """Return channels currently used by connected audio roles."""
-        channels: set[UUID] = set()
-        for _client, role in self._get_audio_roles():
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-            channels.add(req.channel_id or MAIN_CHANNEL)
-        return channels
+        return {req.channel_id or MAIN_CHANNEL for _client, _role, req in self._scan_audio_roles()}
 
     async def _resample_for_roles(
         self,
@@ -2218,7 +2218,7 @@ class PushStream:
     ) -> dict[TransformKey, list[CachedChunk]]:
         """Deliver encoded frames to their roles and return them for the late-join cache."""
         cache_results: defaultdict[TransformKey, list[CachedChunk]] = defaultdict(list)
-        active_roles = {role for _client, role in self._get_audio_roles()}
+        active_roles = {role for _client, role, _req in self._scan_audio_roles()}
         joining_keys = {
             self._build_transform_key(join_req, join_req.channel_id or MAIN_CHANNEL, role)
             for role in [
