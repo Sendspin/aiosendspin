@@ -621,6 +621,19 @@ class TestFlacEncoder:
         assert encoder._initialized is False  # noqa: SLF001
         assert encoder._codec_header is None  # noqa: SLF001
 
+    def test_flac_encoder_opens_on_first_use(self) -> None:
+        """A new FlacEncoder is closed and reports the block size it opens with."""
+        # FFmpeg may pick another block size per compression level.
+        for options in (None, {"compression_level": "0"}):
+            encoder = FlacEncoder(sample_rate=48000, bit_depth=16, channels=2, options=options)
+            assert encoder._encoder is None  # noqa: SLF001
+            frame_samples = encoder.frame_samples
+
+            encoder.process(bytes(4800), timestamp_us=0, duration_us=25_000)
+
+            assert encoder._encoder is not None  # noqa: SLF001
+            assert frame_samples == encoder._encoder.frame_size  # noqa: SLF001
+
     def test_flac_encoder_returns_list_of_frames(self) -> None:
         """FlacEncoder returns list of frames after codec internal buffering fills."""
         encoder = FlacEncoder(sample_rate=48000, bit_depth=16, channels=2)

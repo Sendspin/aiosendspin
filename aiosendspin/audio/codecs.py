@@ -162,6 +162,29 @@ class PcmPassthrough:
         self._last_input_timestamp_us = None
 
 
+def _open_flac_encoder(
+    sample_rate: int, av_format: str, av_layout: str, compression_level: str
+) -> av.AudioCodecContext:
+    av_module = _require_av()
+    encoder: av.AudioCodecContext = av_module.AudioCodecContext.create("flac", "w")
+    encoder.sample_rate = sample_rate
+    encoder.layout = av_layout
+    encoder.format = av_format
+    encoder.options = {"compression_level": compression_level}
+
+    with av_module.logging.Capture():
+        encoder.open()
+    return encoder
+
+
+@functools.lru_cache
+def _flac_block_samples(
+    sample_rate: int, av_format: str, av_layout: str, compression_level: str
+) -> int:
+    """Return the block size FFmpeg picks, read from an encoder opened only for that."""
+    return _open_flac_encoder(sample_rate, av_format, av_layout, compression_level).frame_size
+
+
 class FlacEncoder:
     """FLAC audio encoder transformer."""
 
@@ -191,9 +214,10 @@ class FlacEncoder:
         self._options = options or {}
         self._encoder: av.AudioCodecContext | None = None
         self._codec_header: bytes | None = None
-        self._av_format: str | None = None
-        self._av_layout: str | None = None
-        self._frame_stride: int = (bit_depth // 8) * channels
+        _, self._av_format, self._av_layout, av_bytes_per_sample = AudioFormat(
+            sample_rate=sample_rate, bit_depth=bit_depth, channels=channels
+        ).resolve_av_format()
+        self._frame_stride: int = av_bytes_per_sample * channels
         self._chunk_samples = int(sample_rate * chunk_duration_us / 1_000_000)
         self._buffer = bytearray()
         self._initialized = False
@@ -204,8 +228,16 @@ class FlacEncoder:
         self._chunks_encoded_total: int = 0
         self._last_input_timestamp_us: int | None = None
         self._dur_residue: int = 0
-        # Open now so frame_duration_us reports the block size FFmpeg picks.
-        self._ensure_initialized()
+        # FLAC selects its own block size.
+        # The encoder opens on first use, so an idle one holds no FFmpeg state.
+        if block_samples := _flac_block_samples(
+            sample_rate,
+            self._av_format,
+            self._av_layout,
+            self._options.get("compression_level", "5"),
+        ):
+            self._chunk_samples = block_samples
+            self._chunk_duration_us = block_samples * 1_000_000 // sample_rate
 
     @property
     def frame_duration_us(self) -> int:
@@ -237,23 +269,12 @@ class FlacEncoder:
         if self._initialized:
             return
 
-        av = _require_av()
-        audio_format = AudioFormat(
-            sample_rate=self._sample_rate,
-            bit_depth=self._bit_depth,
-            channels=self._channels,
+        self._encoder = _open_flac_encoder(
+            self._sample_rate,
+            self._av_format,
+            self._av_layout,
+            self._options.get("compression_level", "5"),
         )
-        _, self._av_format, self._av_layout, av_bytes_per_sample = audio_format.resolve_av_format()
-        self._frame_stride = av_bytes_per_sample * self._channels
-
-        self._encoder = av.AudioCodecContext.create("flac", "w")
-        self._encoder.sample_rate = self._sample_rate
-        self._encoder.layout = self._av_layout
-        self._encoder.format = self._av_format
-        self._encoder.options = {"compression_level": self._options.get("compression_level", "5")}
-
-        with av.logging.Capture():
-            self._encoder.open()
 
         # FLAC selects its own block size.
         if self._encoder.frame_size:
