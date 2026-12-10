@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import struct
 from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -64,6 +63,7 @@ from aiosendspin.server.roles.visualizer.features import (
 )
 from aiosendspin.server.roles.visualizer.packing import (
     FLAG_DOWNBEAT,
+    pack_extracted_frame,
     pack_visualizer_frame,
 )
 
@@ -132,9 +132,6 @@ _AUDIO_REQUIREMENTS = AudioRequirements(
     channels=2,
     frame_duration_us=25_000,
 )
-_U16 = struct.Struct(">H")
-_U16_PAIR = struct.Struct(">HH")
-_U16_U8 = struct.Struct(">HB")
 
 
 class VisualizerV1Role(Role):
@@ -426,54 +423,8 @@ class VisualizerV1Role(Role):
         """Pack and send all configured binaries for a single extractor frame."""
         if self._stream_config is None:
             return
-        types = self._stream_config.types
-        ts = frame.timestamp_us
-        if "loudness" in types and frame.loudness is not None:
-            payload = _U16.pack(min(max(frame.loudness, 0), 65535))
-            self._dispatch_frame(
-                pack_visualizer_frame(BinaryMessageType.VISUALIZATION_LOUDNESS, ts, payload),
-                ts_us=ts,
-                msg_type=BinaryMessageType.VISUALIZATION_LOUDNESS,
-            )
-        if "f_peak" in types and frame.f_peak_freq is not None and frame.f_peak_amp is not None:
-            # Wire invariant: `freq == 0 implies amp == 0` so a misbehaving
-            # extractor cannot emit "no peak with non-zero amp".
-            freq = min(max(frame.f_peak_freq, 0), 65535)
-            amp = min(max(frame.f_peak_amp, 0), 65535) if freq != 0 else 0
-            payload = _U16_PAIR.pack(freq, amp)
-            self._dispatch_frame(
-                pack_visualizer_frame(BinaryMessageType.VISUALIZATION_F_PEAK, ts, payload),
-                ts_us=ts,
-                msg_type=BinaryMessageType.VISUALIZATION_F_PEAK,
-            )
-        if "spectrum" in types and frame.spectrum is not None:
-            payload = frame.spectrum.astype(">u2", copy=False).tobytes()
-            self._dispatch_frame(
-                pack_visualizer_frame(BinaryMessageType.VISUALIZATION_SPECTRUM, ts, payload),
-                ts_us=ts,
-                msg_type=BinaryMessageType.VISUALIZATION_SPECTRUM,
-            )
-        if "peak" in types and frame.peak is not None:
-            payload = bytes((min(max(frame.peak, 0), 255),))
-            self._dispatch_frame(
-                pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PEAK, ts, payload),
-                ts_us=ts,
-                msg_type=BinaryMessageType.VISUALIZATION_PEAK,
-            )
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        if (
-            "pitch" in types
-            and frame.pitch_midi_q88 is not None
-            and frame.pitch_confidence is not None
-        ):
-            midi = min(max(frame.pitch_midi_q88, 0), 65535)
-            confidence = min(max(frame.pitch_confidence, 0), 255)
-            payload = _U16_U8.pack(midi, confidence)
-            self._dispatch_frame(
-                pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PITCH, ts, payload),
-                ts_us=ts,
-                msg_type=BinaryMessageType.VISUALIZATION_PITCH,
-            )
+        for msg_type, message in pack_extracted_frame(frame, self._stream_config.types):
+            self._dispatch_frame(message, ts_us=frame.timestamp_us, msg_type=msg_type)
 
     def _dispatch_frame(
         self,
