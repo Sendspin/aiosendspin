@@ -523,6 +523,7 @@ async def test_visualizer_stream_starts_once_the_reconnected_client_is_available
         ClientStatePayload(available=True, player=_PLAYER_STATE, visualizer=visualizer)
     )
     await _commit(stream)
+    await asyncio.gather(*stream._catchup_tasks.values())  # noqa: SLF001
 
     assert len(_visualizer_starts()) == 1
     stream.stop()

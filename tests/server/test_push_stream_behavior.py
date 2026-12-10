@@ -1669,7 +1669,9 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
     assert role3.received[0].timestamp_us >= now_us + 600_000
 
 
-async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int]:
+async def _setup_deep_buffer_catchup_join(
+    joiner_transformer: Any = None,
+) -> tuple[PushStream, _DummyRole, int]:
     """Build a deep-buffer main-channel catch-up join and return (stream, joiner, tail).
 
     A live role drives an established 24-to-16-bit resampler, the PCM cache
@@ -1753,7 +1755,7 @@ async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int
             sample_rate=48000,
             bit_depth=16,
             channels=2,
-            transformer=TransformerB(),
+            transformer=TransformerB() if joiner_transformer is None else joiner_transformer,
             channel_id=MAIN_CHANNEL,
             frame_duration_us=25_000,
         )
@@ -1828,6 +1830,95 @@ async def test_catchup_keeps_overlapping_commit_during_catchup() -> None:
     # The 20 ms past the old tail arrives as 960 s16 stereo frames.
     last = received[-1]
     assert (last.timestamp_us, len(last.data)) == (tail_us, 960 * 4)
+
+
+class _CountingBlockingTransformer(_BlockingTransformer):
+    """Blocking transformer that counts its process() calls and survives a reset while idle."""
+
+    lookahead_us = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.process_calls = 0
+
+    def process(self, pcm: bytes, ts: int, dur: int) -> list[tuple[bytes, int]]:
+        self.process_calls += 1
+        return super().process(pcm, ts, dur)
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.reset_overlapped_process |= self.in_process
+        if self.in_process:
+            # Unblock process() so an overlapping reset fails the test instead of hanging it.
+            self.release.set()
+
+
+@pytest.mark.asyncio
+async def test_rejoin_while_cancelled_catchup_worker_call_is_pending_gets_the_whole_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled catch-up's pending worker call encodes nothing and leaves its key alone."""
+    entered = threading.Event()
+    gate = threading.Event()
+    outputs: list[list[CachedChunk]] = []
+    encode_slice = PushStream._encode_pcm_slice  # noqa: SLF001
+
+    def _gated_encode_slice(*args: Any) -> list[CachedChunk]:
+        output: list[CachedChunk] = []
+        outputs.append(output)
+        entered.set()
+        gate.wait(5.0)
+        output.extend(encode_slice(*args))
+        return output
+
+    monkeypatch.setattr(PushStream, "_encode_pcm_slice", _gated_encode_slice)
+    stream, joiner, tail_us = await _setup_deep_buffer_catchup_join()
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(entered.wait, 5.0)
+
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    stream.on_role_join(joiner)  # type: ignore[arg-type]
+    gate.set()
+    await asyncio.wait([cancelled])
+    await _drain_catchup_tasks(stream)
+
+    reference_stream, reference, _tail_us = await _setup_deep_buffer_catchup_join()
+    await _drain_catchup_tasks(reference_stream)
+
+    assert outputs[0] == []
+    assert reference.received
+    assert [(c.timestamp_us, c.duration_us) for c in joiner.received] == [
+        (c.timestamp_us, c.duration_us) for c in reference.received
+    ]
+    last = joiner.received[-1]
+    assert last.timestamp_us + last.duration_us == tail_us
+
+
+@pytest.mark.asyncio
+async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> None:
+    """stop() resets a catch-up's encoder after the chunk in progress and never encodes again."""
+    transformer = _CountingBlockingTransformer()
+    stream, _joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    # Out of the audio pipeline, so only the cancelled catch-up resets the joiner's encoder.
+    stream._group.clients[-1].awaits_role_state = lambda _family: True  # type: ignore[method-assign]  # noqa: SLF001
+    # The worker already holds the real lock. stop() goes through the proxy,
+    # which lets process() finish only once stop() is about to wait for it.
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_stop = transformer.reset_calls
+    stream.stop()
+    reset_calls = transformer.reset_calls
+    await asyncio.wait([cancelled])
+
+    assert reset_calls == reset_calls_before_stop + 1
+    assert not transformer.reset_overlapped_process
+    assert transformer.process_calls == 1
+    assert transformer.reset_calls == reset_calls
 
 
 @pytest.mark.asyncio
@@ -4297,12 +4388,14 @@ async def test_encode_pcm_sequence_expands_s24_before_flac_encoder(
     assert captured_chunk == _expand_packed_s24_to_s32(packed_pcm)
 
 
-def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
+@pytest.mark.asyncio
+async def test_encode_pcm_sequence_encodes_deep_cache_on_worker_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A deep PCM cache is encoded across several loop steps, without changing output."""
+    """A deep PCM cache is encoded in slices on worker threads, without changing output."""
+    worker_calls = _track_worker_calls(monkeypatch)
 
-    def _encode() -> tuple[int, list[CachedChunk]]:
+    async def _encode() -> list[CachedChunk]:
         stream = PushStream(loop=MagicMock(), clock=ManualClock(), group=_DummyGroup(clients=[]))
         encoder = PcmPassthrough(sample_rate=48_000, bit_depth=16, channels=2)
         req = AudioRequirements(
@@ -4314,7 +4407,7 @@ def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
             frame_duration_us=25_000,
         )
         # 3 seconds of cached PCM in 100ms chunks, as the producer buffers it. The source
-        # rate differs from the target so a resampler carries FIR state across the yields,
+        # rate differs from the target so a resampler carries FIR state across the slices,
         # and the audio is a ramp rather than silence so any lost state changes the bytes.
         chunks = [
             CachedPCMChunk(
@@ -4327,25 +4420,20 @@ def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
             )
             for index in range(30)
         ]
-        # Drive the coroutine by hand so every suspension point is counted.
-        coro = stream._encode_pcm_sequence(chunks, encoder, req, MAIN_CHANNEL)  # noqa: SLF001
-        yields = 0
-        while True:
-            try:
-                coro.send(None)
-            except StopIteration as stop:
-                return yields, stop.value
-            yields += 1
+        return await stream._encode_pcm_sequence(chunks, encoder, req, MAIN_CHANNEL)  # noqa: SLF001
 
-    yields, encoded = _encode()
-    monkeypatch.setattr(push_stream_module, "_PCM_SEQUENCE_YIELD_INTERVAL_US", 10**12)
-    single_step_yields, single_step_encoded = _encode()
+    encoded = await _encode()
+    sliced_calls = list(worker_calls)
+    worker_calls.clear()
+    monkeypatch.setattr(push_stream_module, "_PCM_SEQUENCE_SLICE_US", 10**12)
+    on_loop_encoded = await _encode()
 
-    assert single_step_yields == 0
-    assert yields >= 5
+    assert worker_calls == []
+    assert len(sliced_calls) >= 5
+    assert set(sliced_calls) == {"_encode_pcm_slice"}
     assert encoded
     assert [(c.timestamp_us, c.duration_us, c.payload) for c in encoded] == [
-        (c.timestamp_us, c.duration_us, c.payload) for c in single_step_encoded
+        (c.timestamp_us, c.duration_us, c.payload) for c in on_loop_encoded
     ]
 
 

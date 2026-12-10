@@ -59,10 +59,11 @@ DEFAULT_INITIAL_DELAY_US = 250_000  # 250ms
 ENCODER_CATCHUP_WARMUP_US = 120_000
 # Smallest lead before the output delay, so chunks are sent before their play time.
 MIN_LEAD_FLOOR_US = 50_000
-# Source audio encoded between yields while replaying the PCM cache. The cache holds
-# everything the producer has buffered ahead (tens of seconds), so encoding it in one
-# step would stall the loop and starve the live commit that keeps the timeline moving.
-_PCM_SEQUENCE_YIELD_INTERVAL_US = 500_000
+# Source audio encoded per worker call while replaying the PCM cache, and the most that is
+# encoded on the loop. The cache holds everything the producer has buffered ahead (tens of
+# seconds), so encoding it in one step would starve the live commit that keeps the timeline
+# moving.
+_PCM_SEQUENCE_SLICE_US = 500_000
 # Longest a stream's start waits for its members' first client/state.
 _FIRST_CLIENT_STATE_WAIT_S = 5.0
 # Dithering policy when reducing to 16-bit integer PCM.
@@ -2788,14 +2789,18 @@ class PushStream:
         *,
         resamplers: dict[_ResamplerKey, _ResamplerState] | None = None,
         quantizers: dict[_ResamplerKey, _ResamplerState] | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> list[CachedChunk]:
         """Resample PCM chunks to the target format and encode them sequentially.
 
-        Yields periodically so a deep cache does not stall the loop. Output timestamps
-        come from the cached chunks, so they are unaffected by when the work runs.
+        A sequence of `_PCM_SEQUENCE_SLICE_US` or more is encoded on worker
+        threads, one slice of that length per call, so a deep cache does not stall the
+        loop. Output timestamps come from the cached chunks, so they are unaffected by
+        when the work runs.
 
         Pass `resamplers`/`quantizers` to share state across calls (single resampler
-        instance per key reused between batches).
+        instance per key reused between batches). A worker stops encoding once
+        `is_current` returns False.
         """
         tkey = self._build_transform_key(req, channel_id)
         cached: list[CachedChunk] = []
@@ -2803,19 +2808,65 @@ class PushStream:
             resamplers = {}
         if quantizers is None:
             quantizers = {}
-        since_yield_us = 0
 
+        if sum(chunk.duration_us for chunk in pcm_chunks) < _PCM_SEQUENCE_SLICE_US:
+            # Short sequences finish without suspending, like the last rounds of a hand-off.
+            for chunk in pcm_chunks:
+                cached.extend(
+                    self._encode_pcm_chunk(
+                        chunk, tkey, encoder, req, channel_id, resamplers, quantizers
+                    )
+                )
+            return cached
+
+        slices: list[list[CachedPCMChunk]] = [[]]
+        slice_us = 0
         for chunk in pcm_chunks:
-            since_yield_us += chunk.duration_us
-            if since_yield_us >= _PCM_SEQUENCE_YIELD_INTERVAL_US:
-                since_yield_us = 0
-                await asyncio.sleep(0)
+            if slice_us >= _PCM_SEQUENCE_SLICE_US:
+                slices.append([])
+                slice_us = 0
+            slices[-1].append(chunk)
+            slice_us += chunk.duration_us
+        for pcm_slice in slices:
             cached.extend(
-                self._encode_pcm_chunk(
-                    chunk, tkey, encoder, req, channel_id, resamplers, quantizers
+                await _run_off_loop(
+                    self._encode_pcm_slice,
+                    pcm_slice,
+                    tkey,
+                    encoder,
+                    req,
+                    channel_id,
+                    resamplers,
+                    quantizers,
+                    is_current,
                 )
             )
+        return cached
 
+    def _encode_pcm_slice(
+        self,
+        pcm_chunks: list[CachedPCMChunk],
+        tkey: TransformKey,
+        encoder: AudioTransformer | None,
+        req: AudioRequirements,
+        channel_id: UUID,
+        resamplers: dict[_ResamplerKey, _ResamplerState],
+        quantizers: dict[_ResamplerKey, _ResamplerState],
+        is_current: Callable[[], bool] | None,
+    ) -> list[CachedChunk]:
+        """Encode cached PCM chunks until `is_current` returns False. Worker thread."""
+        cached: list[CachedChunk] = []
+        for chunk in pcm_chunks:
+            # stop(), clear() and a newer catch-up cancel this one before they reset under the
+            # lock, so no chunk is encoded after their reset.
+            with self._transformer_lock:
+                if is_current is not None and not is_current():
+                    break
+                cached.extend(
+                    self._encode_pcm_chunk(
+                        chunk, tkey, encoder, req, channel_id, resamplers, quantizers
+                    )
+                )
         return cached
 
     def _encode_pcm_chunk(
@@ -2944,6 +2995,7 @@ class PushStream:
         *,
         resamplers: dict[_ResamplerKey, _ResamplerState] | None = None,
         quantizers: dict[_ResamplerKey, _ResamplerState] | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> list[CachedChunk]:
         return await self._encode_pcm_sequence(
             pcm_chunks,
@@ -2952,6 +3004,7 @@ class PushStream:
             channel_id,
             resamplers=resamplers,
             quantizers=quantizers,
+            is_current=is_current,
         )
 
     def _flush_resampler_to_chunks(
@@ -3016,10 +3069,22 @@ class PushStream:
         established_resampler_keys = set(self._resamplers.keys())
 
         resume_lead_us = _resume_lead_us(encoder)
+        generation = self._stream_generation
+        owner = self._catchup_roles.get(cache_key)
+
+        def is_current() -> bool:
+            """Return False once this catch-up was cancelled. Runs on worker threads."""
+            return (
+                self._is_generation_active(generation)
+                and self._catchup_roles.get(cache_key) is owner
+            )
+
         try:
-            if encoder is not None:
-                encoder.reset()
-            self._transform_last_input_end_us.pop(cache_key, None)
+            # A cancelled catch-up for this key can still be inside one encode call on a worker.
+            with self._transformer_lock:
+                if encoder is not None:
+                    encoder.reset()
+                self._transform_last_input_end_us.pop(cache_key, None)
             pcm_chunks = list(self._pcm_chunk_cache.get(channel_int, []))
             align_to_channel_tail = channel_id != MAIN_CHANNEL
             resume_at_us = self._resume_at_us.get(role)
@@ -3056,6 +3121,7 @@ class PushStream:
                 channel_id,
                 resamplers=catchup_resamplers,
                 quantizers=catchup_quantizers,
+                is_current=is_current,
             )
 
             if encoded and self._catchup_state.get(cache_key) == "catching_up":
@@ -3111,6 +3177,7 @@ class PushStream:
                     channel_id,
                     resamplers=catchup_resamplers,
                     quantizers=catchup_quantizers,
+                    is_current=is_current,
                 )
 
                 if new_encoded and self._catchup_state.get(cache_key) == "catching_up":
@@ -3137,6 +3204,7 @@ class PushStream:
                     channel_id,
                     resamplers=catchup_resamplers,
                     quantizers=catchup_quantizers,
+                    is_current=is_current,
                 )
                 if drained and self._catchup_state.get(cache_key) == "catching_up":
                     self._role_chunk_cache[cache_key].extend(drained)
@@ -3207,7 +3275,12 @@ class PushStream:
 
             self._catchup_state[cache_key] = "live"
         finally:
-            if self._catchup_state.get(cache_key) != "live":
+            # stop(), clear() and a newer catch-up for this key have reset this state themselves.
+            owns_key = (
+                self._is_generation_active(generation)
+                and self._catchup_roles.get(cache_key, owner) is owner
+            )
+            if owns_key and self._catchup_state.get(cache_key) != "live":
                 # Catchup was cancelled (e.g. role left mid-catchup). Clear partial state
                 # so a future re-join doesn't hit a stale cache or stale encoder pending
                 # that would back-shift live chunks via candidate_base.
@@ -3218,11 +3291,23 @@ class PushStream:
                 if encoder is not None:
                     with self._transformer_lock:
                         encoder.reset()
-            self._catchup_tasks.pop(cache_key, None)
+            if owns_key:
+                self._catchup_tasks.pop(cache_key, None)
 
     def _cancel_catchup_tasks(self) -> None:
         for task in self._catchup_tasks.values():
             task.cancel()
+        # Reset every catch-up's encoder, since stop() and clear() reset only roles in the
+        # audio pipeline.
+        transformers = [
+            req.transformer
+            for roles in self._catchup_roles.values()
+            for role in roles
+            if (req := role.get_audio_requirements()) is not None and req.transformer is not None
+        ]
+        with self._transformer_lock:
+            for transformer in transformers:
+                transformer.reset()
         self._catchup_tasks.clear()
         self._catchup_state.clear()
         self._catchup_roles.clear()

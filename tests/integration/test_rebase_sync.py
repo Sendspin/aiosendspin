@@ -248,6 +248,9 @@ async def test_late_joiner_encoder_matches_live_encoder_after_rebases(replay: bo
             assert bool(sc.stream._catchup_state) is replay  # noqa: SLF001
         stall_us = stalls.get(index, 0) - (_SLICE_US if index in bursts else 0)
         await sc.commit(index, stall_us=stall_us)
+        if index == 50:
+            # The replay encodes on a worker thread, which the manual clock would outrun.
+            await asyncio.gather(*sc.stream._catchup_tasks.values())  # noqa: SLF001
 
     tail = sc.offsets_us("pcm-48k", window="tail")
     assert abs(tail["opus-joiner"]) <= _TOLERANCE_US, (
