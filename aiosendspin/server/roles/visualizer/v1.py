@@ -31,8 +31,6 @@ from collections import deque
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from aiosendspin.models.core import (
     ClientStatePayload,
     StreamClearMessage,
@@ -128,6 +126,15 @@ _N_DISP_BINS_MAX = 1024
 # of the whole schedule landing behind a cursor already pushed seconds ahead by
 # frames. Held the whole time beats are wanted; only `UNAVAILABLE` lifts it.
 _WARMUP_LEAD_US = 3_000_000
+_AUDIO_REQUIREMENTS = AudioRequirements(
+    sample_rate=48_000,
+    bit_depth=16,
+    channels=2,
+    frame_duration_us=25_000,
+)
+_U16 = struct.Struct(">H")
+_U16_PAIR = struct.Struct(">HH")
+_U16_U8 = struct.Struct(">HB")
 
 
 class VisualizerV1Role(Role):
@@ -206,12 +213,7 @@ class VisualizerV1Role(Role):
 
     def get_audio_requirements(self) -> AudioRequirements:
         """Return audio requirements for visualizer analysis."""
-        return AudioRequirements(
-            sample_rate=48_000,
-            bit_depth=16,
-            channels=2,
-            frame_duration_us=25_000,
-        )
+        return _AUDIO_REQUIREMENTS
 
     def replay_from_pcm_cache(self) -> bool:
         """Replay buffered PCM on late join (visualizer is analysis-only)."""
@@ -427,7 +429,7 @@ class VisualizerV1Role(Role):
         types = self._stream_config.types
         ts = frame.timestamp_us
         if "loudness" in types and frame.loudness is not None:
-            payload = struct.pack(">H", int(np.clip(frame.loudness, 0, 65535)))
+            payload = _U16.pack(min(max(frame.loudness, 0), 65535))
             self._dispatch_frame(
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_LOUDNESS, ts, payload),
                 ts_us=ts,
@@ -436,9 +438,9 @@ class VisualizerV1Role(Role):
         if "f_peak" in types and frame.f_peak_freq is not None and frame.f_peak_amp is not None:
             # Wire invariant: `freq == 0 implies amp == 0` so a misbehaving
             # extractor cannot emit "no peak with non-zero amp".
-            freq = int(np.clip(frame.f_peak_freq, 0, 65535))
-            amp = int(np.clip(frame.f_peak_amp, 0, 65535)) if freq != 0 else 0
-            payload = struct.pack(">HH", freq, amp)
+            freq = min(max(frame.f_peak_freq, 0), 65535)
+            amp = min(max(frame.f_peak_amp, 0), 65535) if freq != 0 else 0
+            payload = _U16_PAIR.pack(freq, amp)
             self._dispatch_frame(
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_F_PEAK, ts, payload),
                 ts_us=ts,
@@ -452,7 +454,7 @@ class VisualizerV1Role(Role):
                 msg_type=BinaryMessageType.VISUALIZATION_SPECTRUM,
             )
         if "peak" in types and frame.peak is not None:
-            payload = bytes((int(np.clip(frame.peak, 0, 255)),))
+            payload = bytes((min(max(frame.peak, 0), 255),))
             self._dispatch_frame(
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PEAK, ts, payload),
                 ts_us=ts,
@@ -464,9 +466,9 @@ class VisualizerV1Role(Role):
             and frame.pitch_midi_q88 is not None
             and frame.pitch_confidence is not None
         ):
-            midi = int(np.clip(frame.pitch_midi_q88, 0, 65535))
-            confidence = int(np.clip(frame.pitch_confidence, 0, 255))
-            payload = struct.pack(">H", midi) + bytes((confidence,))
+            midi = min(max(frame.pitch_midi_q88, 0), 65535)
+            confidence = min(max(frame.pitch_confidence, 0), 255)
+            payload = _U16_U8.pack(midi, confidence)
             self._dispatch_frame(
                 pack_visualizer_frame(BinaryMessageType.VISUALIZATION_PITCH, ts, payload),
                 ts_us=ts,

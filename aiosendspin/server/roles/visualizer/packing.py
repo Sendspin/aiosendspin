@@ -15,8 +15,9 @@ from aiosendspin.models.types import BinaryMessageType
 
 # Bit 0 of a beat frame's flags byte indicates a downbeat.
 FLAG_DOWNBEAT = 0b0000_0001
+_HEADER = struct.Struct(">Bq")
 
 
 def pack_visualizer_frame(msg_type: BinaryMessageType, timestamp_us: int, payload: bytes) -> bytes:
     """Pack one visualizer binary: `[type:1][ts:8][payload]`."""
-    return bytes((msg_type.value,)) + struct.pack(">q", timestamp_us) + payload
+    return _HEADER.pack(msg_type.value, timestamp_us) + payload
