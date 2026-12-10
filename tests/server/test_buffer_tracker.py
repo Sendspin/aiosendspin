@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from aiosendspin.server import audio
 from aiosendspin.server.audio import BufferTracker
 
 
@@ -238,6 +241,63 @@ def test_buffered_horizon_us_tracks_furthest_end_from_now() -> None:
     clock.set_now(250_000)
     # First chunk is pruned; horizon is from now to the second chunk's end.
     assert tracker.buffered_horizon_us() == 250_000
+
+
+def _full_tracker(client_id: str, buffered_chunks: int) -> BufferTracker:
+    """Return a tracker whose buffer is full of 25 ms chunks, the first ending in 25 ms."""
+    tracker = BufferTracker(
+        clock=_FakeClock(), client_id=client_id, capacity_bytes=buffered_chunks * 100
+    )
+    for index in range(buffered_chunks):
+        chunk = tracker.register(
+            end_time_us=(index + 1) * 25_000, byte_count=100, duration_us=25_000
+        )
+        assert chunk is not None
+        tracker.finish_transmission(chunk)
+    assert tracker.time_until_ready(100, 25_000) == 25_000
+    return tracker
+
+
+@pytest.mark.parametrize(
+    ("buffered_chunks", "chunk_duration_us", "min_buffer_us", "expected_slack_us"),
+    [
+        # 2,475 ms stay buffered: the ceiling applies.
+        (100, 25_000, 0, 100_000),
+        # 575 ms stay buffered: one eighth of them.
+        (24, 25_000, 0, 71_875),
+        # The slack stops at the client's minimum buffer.
+        (24, 25_000, 515_000, 60_000),
+        # One eighth of 375 ms is shorter than two chunks.
+        (16, 25_000, 0, 0),
+        # Chunks without a duration are not sent in batches.
+        (100, 0, 0, 0),
+    ],
+)
+def test_pacing_slack_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    buffered_chunks: int,
+    chunk_duration_us: int,
+    min_buffer_us: int,
+    expected_slack_us: int,
+) -> None:
+    """The pacing slack keeps the buffered audio above each of its limits."""
+    # With a single offset step every client waits the full slack.
+    monkeypatch.setattr(audio, "_PACING_OFFSET_STEPS", 1)
+    tracker = _full_tracker("test", buffered_chunks)
+
+    assert tracker.pacing_slack_us(25_000, chunk_duration_us, min_buffer_us) == expected_slack_us
+
+
+def test_pacing_slack_spreads_clients_within_one_chunk() -> None:
+    """Clients that fill up at the same moment get slacks that differ by less than a chunk."""
+    slacks = {
+        _full_tracker(f"player-{index}", 100).pacing_slack_us(25_000, 25_000, 0)
+        for index in range(16)
+    }
+
+    assert len(slacks) > 1
+    assert max(slacks) == 100_000
+    assert min(slacks) > 75_000
 
 
 def _tracker(clock: _FakeClock, capacity_bytes: int = 1000) -> BufferTracker:
