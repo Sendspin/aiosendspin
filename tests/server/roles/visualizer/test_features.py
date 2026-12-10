@@ -271,6 +271,21 @@ def test_values_do_not_depend_on_chunk_length() -> None:
             assert (f.f_peak_freq, f.f_peak_amp) == (ref.f_peak_freq, ref.f_peak_amp)
 
 
+def test_block_product_calls_stay_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 500 ms chunk filters in block product calls of at most 4 rows."""
+    calls: list[int] = []
+    matmul = np.matmul
+
+    def spy(a: np.ndarray, b: np.ndarray, **kwargs: np.ndarray) -> np.ndarray:
+        calls.append(a.shape[0])
+        return matmul(a, b, **kwargs)
+
+    monkeypatch.setattr(np, "matmul", spy)
+    _feed(_extractor(("loudness",)), _tone(1_000.0, 0.5), chunk_frames=24_000)
+    assert calls
+    assert max(calls) <= 4
+
+
 def test_spectrum_bin_sums_unweighted_power() -> None:
     """A display bin around a full-scale 100 Hz sine holds all of its power, about -3 dB."""
     extractor = _extractor(
