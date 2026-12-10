@@ -334,6 +334,13 @@ class FlacEncoder:
 
         return frames
 
+    def _only_buffers(self, pcm_bytes: int) -> bool:
+        """Return True when process() would store this much PCM without encoding a block."""
+        return (
+            self._initialized
+            and len(self._buffer) + pcm_bytes < self._chunk_samples * self._frame_stride
+        )
+
     def flush(self) -> list[tuple[bytes, int]]:
         """Flush remaining buffered audio, padded with silence."""
         if not self._buffer:
@@ -543,6 +550,13 @@ class OpusEncoder:
                 self._output_frame_count += 1
 
         return frames
+
+    def _only_buffers(self, pcm_bytes: int) -> bool:
+        """Return True when process() would store this much PCM without encoding a block."""
+        return (
+            self._initialized
+            and len(self._buffer) + pcm_bytes < self._chunk_samples * self._frame_stride
+        )
 
     def flush(self) -> list[tuple[bytes, int]]:
         """Flush remaining buffered audio and the encoder lookahead, padded with silence."""
