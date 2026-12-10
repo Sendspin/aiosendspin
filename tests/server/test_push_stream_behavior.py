@@ -5066,6 +5066,34 @@ async def test_sleep_to_limit_buffer_accounts_for_output_delay() -> None:
 
 
 @pytest.mark.asyncio
+async def test_steady_commit_reads_role_requirements_a_bounded_number_of_times() -> None:
+    """A commit and its buffer limit check read a role's requirements at most 5 times."""
+    group = _DummyGroup(clients=[])
+    role = _make_role()
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+
+    reads = 0
+    get_audio_requirements = role.get_audio_requirements
+
+    def counting_get_audio_requirements() -> AudioRequirements | None:
+        nonlocal reads
+        reads += 1
+        return get_audio_requirements()
+
+    role.get_audio_requirements = counting_get_audio_requirements  # type: ignore[method-assign]
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+    await stream.sleep_to_limit_buffer(max_buffer_us=30_000_000)
+
+    assert len(role.received) == 2
+    assert reads <= 5
+
+
+@pytest.mark.asyncio
 async def test_historical_stale_filter_includes_output_delay() -> None:
     """Historical chunk between DEFAULT and DEFAULT+output_delay is filtered."""
     loop = asyncio.get_running_loop()
