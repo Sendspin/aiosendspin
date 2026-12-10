@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import zlib
 from collections import deque
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -20,6 +21,12 @@ if TYPE_CHECKING:
 
 # Wait before rechecking capacity held by a chunk whose transmission has not finished.
 TRANSMISSION_RECHECK_US = 1_000
+# Longest extra wait for capacity that lets one wakeup send several chunks.
+_MAX_PACING_SLACK_US = 100_000
+# The extra wait takes at most one eighth of the audio a client has buffered.
+_PACING_SLACK_BUFFER_DIVISOR = 8
+# Number of offsets within one chunk that clients spread their extra wait over.
+_PACING_OFFSET_STEPS = 8
 
 
 class BufferedChunk(NamedTuple):
@@ -263,6 +270,20 @@ class BufferTracker:
         else:
             duration_wait = self.time_until_duration_capacity(duration_needed_us)
         return max(byte_wait, duration_wait)
+
+    def pacing_slack_us(self, wait_us: int, chunk_duration_us: int, min_buffer_us: int) -> int:
+        """Return how long to wait past wait_us so that one wakeup can send several chunks."""
+        horizon_us = self.buffered_horizon_us() - wait_us
+        slack_us = min(
+            _MAX_PACING_SLACK_US,
+            horizon_us // _PACING_SLACK_BUFFER_DIVISOR,
+            horizon_us - min_buffer_us,
+        )
+        if chunk_duration_us <= 0 or slack_us < 2 * chunk_duration_us:
+            return 0
+        # Clients that share a timeline wake apart, each by a fixed fraction of a chunk.
+        offset_step = zlib.crc32(self.client_id.encode()) % _PACING_OFFSET_STEPS
+        return slack_us - chunk_duration_us * offset_step // _PACING_OFFSET_STEPS
 
     # TODO: if unused delete
     async def wait_for_capacity(self, bytes_needed: int) -> None:

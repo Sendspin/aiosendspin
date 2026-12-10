@@ -3585,6 +3585,10 @@ class SendspinConnection:
                         end_time_us=entry.binary.buffer_end_time_us,
                     ),
                 )
+                if wait_us > 0:
+                    wait_us += buffer_tracker.pacing_slack_us(
+                        wait_us, duration_needed_us, handling_role.get_min_buffer_us()
+                    )
 
         if wait_us > 0:
             # Block this role until buffer has space
