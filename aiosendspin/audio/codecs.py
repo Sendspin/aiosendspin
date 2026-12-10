@@ -177,6 +177,14 @@ def _open_flac_encoder(
     return encoder
 
 
+@functools.lru_cache
+def _flac_block_samples(
+    sample_rate: int, av_format: str, av_layout: str, compression_level: str
+) -> int:
+    """Return the block size FFmpeg picks, read from an encoder opened only for that."""
+    return _open_flac_encoder(sample_rate, av_format, av_layout, compression_level).frame_size
+
+
 class FlacEncoder:
     """FLAC audio encoder transformer."""
 
@@ -220,8 +228,16 @@ class FlacEncoder:
         self._chunks_encoded_total: int = 0
         self._last_input_timestamp_us: int | None = None
         self._dur_residue: int = 0
-        # Open now so frame_duration_us reports the block size FFmpeg picks.
-        self._ensure_initialized()
+        # FLAC selects its own block size.
+        # The encoder opens on first use, so an idle one holds no FFmpeg state.
+        if block_samples := _flac_block_samples(
+            sample_rate,
+            self._av_format,
+            self._av_layout,
+            self._options.get("compression_level", "5"),
+        ):
+            self._chunk_samples = block_samples
+            self._chunk_duration_us = block_samples * 1_000_000 // sample_rate
 
     @property
     def frame_duration_us(self) -> int:
