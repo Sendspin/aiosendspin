@@ -2810,109 +2810,128 @@ class PushStream:
             if since_yield_us >= _PCM_SEQUENCE_YIELD_INTERVAL_US:
                 since_yield_us = 0
                 await asyncio.sleep(0)
+            cached.extend(
+                self._encode_pcm_chunk(
+                    chunk, tkey, encoder, req, channel_id, resamplers, quantizers
+                )
+            )
 
-            source_format = AudioFormat(
-                sample_rate=chunk.sample_rate,
-                bit_depth=chunk.bit_depth,
-                channels=chunk.channels,
-                sample_type=chunk.sample_type,
+        return cached
+
+    def _encode_pcm_chunk(
+        self,
+        chunk: CachedPCMChunk,
+        tkey: TransformKey,
+        encoder: AudioTransformer | None,
+        req: AudioRequirements,
+        channel_id: UUID,
+        resamplers: dict[_ResamplerKey, _ResamplerState],
+        quantizers: dict[_ResamplerKey, _ResamplerState],
+    ) -> list[CachedChunk]:
+        """Resample, quantize and encode one cached PCM chunk."""
+        cached: list[CachedChunk] = []
+        source_format = AudioFormat(
+            sample_rate=chunk.sample_rate,
+            bit_depth=chunk.bit_depth,
+            channels=chunk.channels,
+            sample_type=chunk.sample_type,
+        )
+        target_format = _processing_format_for_roles(
+            source_format,
+            target_sample_rate=req.sample_rate,
+            target_bit_depth=req.bit_depth,
+            target_channels=req.channels,
+        )
+        current_resampler_key = _ResamplerKey(
+            channel_id=channel_id,
+            source_format=source_format,
+            target_sample_rate=req.sample_rate,
+            target_channels=req.channels,
+            target_bit_depth=target_format.bit_depth,
+            target_sample_type=target_format.sample_type,
+        )
+        # Format changed: flush prior resampler now to keep output timestamp-ordered.
+        for prev_resampler_key in [key for key in resamplers if key != current_resampler_key]:
+            cached.extend(
+                self._flush_resampler_to_chunks(
+                    resamplers.pop(prev_resampler_key),
+                    quantizers,
+                    encoder,
+                    req,
+                    channel_id,
+                    end_us=chunk.timestamp_us,
+                )
             )
-            target_format = _processing_format_for_roles(
+
+        resampler_state = resamplers.get(current_resampler_key)
+        if resampler_state is None:
+            resampler_state = _create_resampler_state(
+                current_resampler_key,
                 source_format,
-                target_sample_rate=req.sample_rate,
-                target_bit_depth=req.bit_depth,
-                target_channels=req.channels,
+                target_format,
             )
-            current_resampler_key = _ResamplerKey(
+            resamplers[current_resampler_key] = resampler_state
+        # Skip input the resampler already consumed, like live delivery.
+        unconsumed = _unconsumed_input(
+            resampler_state, chunk.pcm_data, source_format, chunk.timestamp_us
+        )
+        if unconsumed is None:
+            return cached
+        unconsumed_pcm, unconsumed_ts = unconsumed
+
+        resampled = _resample_pcm_standalone(
+            resampler_state,
+            unconsumed_pcm,
+            source_format,
+            unconsumed_ts,
+        )
+        if not resampled.pcm_data:
+            return cached
+
+        resampled_pcm = resampled.pcm_data
+        needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
+        output_start_ts = resampled.output_start_ts
+        sample_count = resampled.sample_count
+
+        if resampled.sample_type == "float":
+            edge_quantized = _quantize_float_pcm(
                 channel_id=channel_id,
-                source_format=source_format,
-                target_sample_rate=req.sample_rate,
-                target_channels=req.channels,
-                target_bit_depth=target_format.bit_depth,
-                target_sample_type=target_format.sample_type,
+                pcm_data=resampled_pcm,
+                output_ts=resampled.output_start_ts,
+                sample_rate=req.sample_rate,
+                channels=req.channels,
+                target_bit_depth=req.bit_depth,
+                resampler_cache=quantizers,
             )
-            # Format changed: flush prior resampler now to keep output timestamp-ordered.
-            for prev_resampler_key in [key for key in resamplers if key != current_resampler_key]:
-                cached.extend(
-                    self._flush_resampler_to_chunks(
-                        resamplers.pop(prev_resampler_key),
-                        quantizers,
-                        encoder,
-                        req,
-                        channel_id,
-                        end_us=chunk.timestamp_us,
-                    )
-                )
+            resampled_pcm = edge_quantized.pcm_data
+            needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
+            output_start_ts = edge_quantized.output_start_ts
+            sample_count = edge_quantized.sample_count
 
-            resampler_state = resamplers.get(current_resampler_key)
-            if resampler_state is None:
-                resampler_state = _create_resampler_state(
-                    current_resampler_key,
-                    source_format,
-                    target_format,
+        if (
+            needs_s32_to_s24_conversion
+            and req.bit_depth == 24
+            and isinstance(encoder, PcmPassthrough)
+        ):
+            resampled_pcm = _convert_s32_to_s24(resampled_pcm)
+        duration_us = int(sample_count * 1_000_000 / req.sample_rate) if sample_count > 0 else 0
+
+        encoded_frames = self._encode_transform_for_key(
+            tkey,
+            encoder,
+            resampled_pcm,
+            output_start_ts,
+            duration_us,
+        )
+        for data, ts, dur in encoded_frames:
+            cached.append(
+                CachedChunk(
+                    timestamp_us=ts,
+                    duration_us=dur,
+                    payload=data,
+                    byte_count=len(data),
                 )
-                resamplers[current_resampler_key] = resampler_state
-            # Skip input the resampler already consumed, like live delivery.
-            unconsumed = _unconsumed_input(
-                resampler_state, chunk.pcm_data, source_format, chunk.timestamp_us
             )
-            if unconsumed is None:
-                continue
-            unconsumed_pcm, unconsumed_ts = unconsumed
-
-            resampled = _resample_pcm_standalone(
-                resampler_state,
-                unconsumed_pcm,
-                source_format,
-                unconsumed_ts,
-            )
-            if not resampled.pcm_data:
-                continue
-
-            resampled_pcm = resampled.pcm_data
-            needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
-            output_start_ts = resampled.output_start_ts
-            sample_count = resampled.sample_count
-
-            if resampled.sample_type == "float":
-                edge_quantized = _quantize_float_pcm(
-                    channel_id=channel_id,
-                    pcm_data=resampled_pcm,
-                    output_ts=resampled.output_start_ts,
-                    sample_rate=req.sample_rate,
-                    channels=req.channels,
-                    target_bit_depth=req.bit_depth,
-                    resampler_cache=quantizers,
-                )
-                resampled_pcm = edge_quantized.pcm_data
-                needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
-                output_start_ts = edge_quantized.output_start_ts
-                sample_count = edge_quantized.sample_count
-
-            if (
-                needs_s32_to_s24_conversion
-                and req.bit_depth == 24
-                and isinstance(encoder, PcmPassthrough)
-            ):
-                resampled_pcm = _convert_s32_to_s24(resampled_pcm)
-            duration_us = int(sample_count * 1_000_000 / req.sample_rate) if sample_count > 0 else 0
-
-            encoded_frames = self._encode_transform_for_key(
-                tkey,
-                encoder,
-                resampled_pcm,
-                output_start_ts,
-                duration_us,
-            )
-            for data, ts, dur in encoded_frames:
-                cached.append(
-                    CachedChunk(
-                        timestamp_us=ts,
-                        duration_us=dur,
-                        payload=data,
-                        byte_count=len(data),
-                    )
-                )
 
         return cached
 
