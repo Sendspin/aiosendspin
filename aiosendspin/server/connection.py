@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
-import orjson
 from aiohttp import ClientWebSocketResponse, WSMessage, WSMsgType, web
 from mashumaro.exceptions import SuitableVariantNotFoundError
 
@@ -155,6 +154,7 @@ from aiosendspin.util import (
     _peek_message_type,
     create_task,
     finish_despite_cancel,
+    json_loads,
     truncate_utf8,
 )
 
@@ -1199,7 +1199,7 @@ class SendspinConnection:
 
         With ``active_families``, client/state objects of other roles are dropped unparsed.
         """
-        decoded = orjson.loads(raw_message)
+        decoded = json_loads(raw_message)
         if active_families is not None:
             decoded = cls._drop_inactive_role_objects(decoded, active_families)
         return cls._client_message_from_dict(decoded)
@@ -1513,7 +1513,7 @@ class SendspinConnection:
     async def _ingest_client_hello_checked(self, text: str) -> bool:  # noqa: PLR0915
         """Body of the hello exchange; raises ClientComplianceError in strict mode."""
         try:
-            decoded = orjson.loads(text)
+            decoded = json_loads(text)
             payload = decoded.get("payload") if isinstance(decoded, dict) else None
             if self.is_encrypted and isinstance(payload, dict):
                 # Encrypted clients send client_id and version in client/init, so drop any copies.
@@ -2820,7 +2820,7 @@ class SendspinConnection:
 
     @staticmethod
     def _has_payload_object(text: str) -> bool:
-        return isinstance(orjson.loads(text).get("payload"), dict)
+        return isinstance(json_loads(text).get("payload"), dict)
 
     def _log_unknown_message_type(self, message_type: str) -> None:
         """Log an ignored message type, warning once per distinct type."""

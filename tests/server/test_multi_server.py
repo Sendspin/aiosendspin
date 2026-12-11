@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from unittest.mock import ANY, AsyncMock, MagicMock
 
-import orjson
 import pytest
 from aiohttp import WSMessage, WSMsgType, web
 
@@ -213,7 +213,7 @@ class _FakeTransport:
         return next(self._incoming, None)
 
     def sent_payloads(self) -> list[dict]:
-        return [orjson.loads(s) for s in self.sent]
+        return [json.loads(s) for s in self.sent]
 
 
 async def _exchange_hellos_encrypted(
@@ -277,7 +277,7 @@ class TestEncryptedActivities:
         self, mock_server: _MockServer, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A hello carrying unversioned support keys is admitted and logged."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -294,7 +294,7 @@ class TestEncryptedActivities:
                     },
                 },
             }
-        ).decode()
+        )
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
         psk = generate_psk()
         conn._client_id = "client-1"  # noqa: SLF001
@@ -312,7 +312,7 @@ class TestEncryptedActivities:
 
     @staticmethod
     def _player_hello(**support_extra: object) -> str:
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -328,7 +328,7 @@ class TestEncryptedActivities:
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
-        ).decode()
+        )
 
     @staticmethod
     def _long_term_connection(
@@ -374,7 +374,7 @@ class TestEncryptedActivities:
         strict_server = _MockServer(
             loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=False
         )
-        hello = orjson.dumps(
+        hello = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -383,7 +383,7 @@ class TestEncryptedActivities:
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
-        ).decode()
+        )
         conn = self._long_term_connection(strict_server, hello)
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
@@ -475,7 +475,7 @@ class TestEncryptedActivities:
 
     @staticmethod
     def _visualizer_hello(**support_extra: object) -> str:
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -485,7 +485,7 @@ class TestEncryptedActivities:
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
-        ).decode()
+        )
 
     @pytest.mark.asyncio
     async def test_strict_server_admits_visualizer_hello_without_stream_config(self) -> None:
@@ -539,7 +539,7 @@ class TestEncryptedActivities:
         server = _MockServer(
             loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=allow_noncompliant
         )
-        hello = orjson.dumps(
+        hello = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -566,7 +566,7 @@ class TestEncryptedActivities:
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
-        ).decode()
+        )
         conn = self._long_term_connection(server, hello)
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
@@ -579,7 +579,7 @@ class TestEncryptedActivities:
         strict_server = _MockServer(
             loop=loop, clock=LoopClock(loop), allow_noncompliant_clients=False
         )
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -596,7 +596,7 @@ class TestEncryptedActivities:
                     },
                 },
             }
-        ).decode()
+        )
         conn = SendspinConnection(strict_server, wsock_client=AsyncMock())
         psk = generate_psk()
         conn._client_id = "client-1"  # noqa: SLF001
@@ -615,7 +615,7 @@ class TestEncryptedActivities:
     # DEPRECATED(spec-pr-168): remove in aiosendspin <version>
     @staticmethod
     def _pre_rename_artwork_hello() -> str:
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -635,7 +635,7 @@ class TestEncryptedActivities:
                     },
                 },
             }
-        ).decode()
+        )
 
     @staticmethod
     def _prime_encrypted_hello(conn: SendspinConnection, raw: str) -> None:
@@ -681,7 +681,7 @@ class TestEncryptedActivities:
 
     @staticmethod
     def _hello_missing_player_support() -> str:
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -689,7 +689,7 @@ class TestEncryptedActivities:
                     "supported_roles": ["player@v1", "controller@v1"],
                 },
             }
-        ).decode()
+        )
 
     @pytest.mark.asyncio
     async def test_hello_missing_support_object_is_flagged_and_role_skipped(
@@ -737,7 +737,7 @@ class TestEncryptedActivities:
                 ],
                 "buffer_capacity": 100_000,
             }
-        return orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+        return json.dumps({"type": "client/hello", "payload": payload})
 
     @pytest.mark.asyncio
     async def test_strict_server_admits_artwork_hello_without_support(self) -> None:
@@ -812,7 +812,7 @@ class TestEncryptedActivities:
                 return self._msgs.pop(0)
 
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
-        text = orjson.dumps({"type": "client/time", "payload": {"client_transmitted": 1}}).decode()
+        text = json.dumps({"type": "client/time", "payload": {"client_transmitted": 1}})
         conn._transport = _ListTransport([WSMessage(WSMsgType.TEXT, text, "")])  # type: ignore[assignment]  # noqa: SLF001
         conn._handle_message = AsyncMock(side_effect=ClientComplianceError("bad"))  # type: ignore[method-assign]  # noqa: SLF001
         conn.disconnect = AsyncMock()  # type: ignore[method-assign]
@@ -853,7 +853,7 @@ class TestEncryptedActivities:
     ) -> None:
         """An unencrypted hello that omits the required version is admitted and flagged."""
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())  # no PSK => unencrypted
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -862,7 +862,7 @@ class TestEncryptedActivities:
                     "supported_roles": [],
                 },
             }
-        ).decode()
+        )
         with caplog.at_level("INFO"):
             assert await conn._ingest_client_hello(raw) is True  # noqa: SLF001
         assert "omitted required version" in caplog.text
@@ -871,9 +871,9 @@ class TestEncryptedActivities:
     async def test_encrypted_hello_ignores_version(self, mock_server: _MockServer) -> None:
         """An encrypted hello carrying a non-integer version field is still admitted."""
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
-        hello = orjson.loads(_client_hello_frame("client-1").data)
+        hello = json.loads(_client_hello_frame("client-1").data)
         hello["payload"]["version"] = "x"
-        self._prime_encrypted_hello(conn, orjson.dumps(hello).decode())
+        self._prime_encrypted_hello(conn, json.dumps(hello))
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
 
@@ -881,9 +881,9 @@ class TestEncryptedActivities:
     async def test_encrypted_hello_ignores_client_id(self, mock_server: _MockServer) -> None:
         """An encrypted hello's client_id is not kept alongside the handshake identity."""
         conn = SendspinConnection(mock_server, wsock_client=AsyncMock())
-        hello = orjson.loads(_client_hello_frame("client-1").data)
+        hello = json.loads(_client_hello_frame("client-1").data)
         hello["payload"]["client_id"] = "other"
-        self._prime_encrypted_hello(conn, orjson.dumps(hello).decode())
+        self._prime_encrypted_hello(conn, json.dumps(hello))
 
         assert await conn._exchange_hellos() is True  # noqa: SLF001
         assert conn._client_info is not None  # noqa: SLF001
@@ -1296,7 +1296,7 @@ class TestLegacyFragmentTolerance:
         }
         if pre_spec_177:
             support["supported_commands"] = ["volume"]
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1306,11 +1306,11 @@ class TestLegacyFragmentTolerance:
                     **_PAIRING_HELLO_FIELDS,
                 },
             }
-        ).decode()
+        )
 
     @staticmethod
     def _trust_level_controller_hello_text() -> str:
-        return orjson.dumps(
+        return json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1319,7 +1319,7 @@ class TestLegacyFragmentTolerance:
                     "trust_level": "user",
                 },
             }
-        ).decode()
+        )
 
     @staticmethod
     async def _encrypted_connection(
@@ -1576,7 +1576,7 @@ class TestCustomRoleSupportParsing:
     ) -> None:
         """Registered custom role support keys are mapped into existing support fields."""
         monkeypatch.setitem(ROLE_FACTORIES, role_id, lambda _client: None)  # type: ignore[arg-type]
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1587,7 +1587,7 @@ class TestCustomRoleSupportParsing:
                     support_key: support_payload,
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1606,7 +1606,7 @@ class TestCustomRoleSupportParsing:
     ) -> None:
         """A registered custom role ID without its support key is recorded as missing it."""
         monkeypatch.setitem(ROLE_FACTORIES, role_id, lambda _client: None)  # type: ignore[arg-type]
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1616,7 +1616,7 @@ class TestCustomRoleSupportParsing:
                     "supported_roles": [role_id],
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1627,7 +1627,7 @@ class TestCustomRoleSupportParsing:
     # DEPRECATED(spec-pr-168): remove in aiosendspin <version>
     def test_deserialize_artwork_hello_accepts_pre_rename_dimensions(self) -> None:
         """media_width/media_height are rewritten to width/height and recorded."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1647,7 +1647,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1658,7 +1658,7 @@ class TestCustomRoleSupportParsing:
 
     def test_deserialize_client_hello_records_legacy_support_key_use(self) -> None:
         """Unversioned support keys are rewritten to v1 aliases and recorded, not logged."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1680,7 +1680,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1696,7 +1696,7 @@ class TestCustomRoleSupportParsing:
             "buffer_capacity": 100_000,
             "supported_commands": [],
         }
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1708,7 +1708,7 @@ class TestCustomRoleSupportParsing:
                     "player_support": support,
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1717,7 +1717,7 @@ class TestCustomRoleSupportParsing:
 
     def test_deserialize_client_hello_records_unlisted_support(self) -> None:
         """A support object for a role not in supported_roles is dropped and recorded."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1739,7 +1739,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1748,7 +1748,7 @@ class TestCustomRoleSupportParsing:
 
     def test_deserialize_client_hello_ignores_spoofed_legacy_record(self) -> None:
         """A versioned hello records nothing, even if it spoofs legacy_support_keys_used."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1771,7 +1771,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1779,7 +1779,7 @@ class TestCustomRoleSupportParsing:
 
     def test_deserialize_client_hello_ignores_spoofed_unlisted_record(self) -> None:
         """A hello with no unlisted support records nothing, even if it spoofs the field."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1802,7 +1802,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1814,7 +1814,7 @@ class TestCustomRoleSupportParsing:
         """Legacy visualizer_support must not be rewritten to visualizer@v1_support."""
         monkeypatch.setitem(ROLE_FACTORIES, "visualizer@_custom_r1", lambda _client: None)  # type: ignore[arg-type]
 
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1829,7 +1829,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1839,7 +1839,7 @@ class TestCustomRoleSupportParsing:
         self,
     ) -> None:
         """When v1 is listed before v2, parser must not require v2 support key."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1861,7 +1861,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1869,7 +1869,7 @@ class TestCustomRoleSupportParsing:
 
     def test_family_order_prefers_first_custom_role_and_requires_matching_support_key(self) -> None:
         """When v2 is unregistered, parser falls back to first registered role in family."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1891,7 +1891,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1903,7 +1903,7 @@ class TestCustomRoleSupportParsing:
         """A registered v2 listed first without its support key falls back to v1."""
         monkeypatch.setitem(ROLE_FACTORIES, "player@v2", lambda _client: None)  # type: ignore[arg-type]
 
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1925,7 +1925,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1940,7 +1940,7 @@ class TestCustomRoleSupportParsing:
         monkeypatch.setitem(ROLE_FACTORIES, "player@_a", lambda _client: None)  # type: ignore[arg-type]
         monkeypatch.setitem(ROLE_FACTORIES, "player@_b", lambda _client: None)  # type: ignore[arg-type]
 
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -1954,7 +1954,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1969,12 +1969,12 @@ class TestCustomRoleSupportParsing:
         monkeypatch.setitem(ROLE_FACTORIES, "player@_x", lambda _client: None)  # type: ignore[arg-type]
         monkeypatch.setitem(ROLE_FACTORIES, "player@_y", lambda _client: None)  # type: ignore[arg-type]
 
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {"name": "Client", "supported_roles": ["player@_x", "player@_y"]},
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -1987,7 +1987,7 @@ class TestCustomRoleSupportParsing:
         """player@v1 without support falls back to a registered custom version that has it."""
         monkeypatch.setitem(ROLE_FACTORIES, "player@_custom", lambda _client: None)  # type: ignore[arg-type]
 
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2001,7 +2001,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2011,7 +2011,7 @@ class TestCustomRoleSupportParsing:
 
     def test_legacy_family_support_key_used_for_custom_role(self) -> None:
         """A client that sends the legacy <family>_support key still binds for custom roles."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2026,7 +2026,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2041,7 +2041,7 @@ class TestCustomRoleSupportParsing:
         spec it must ignore the role and proceed. The current implementation
         greedy-parses against the v1 schema and raises MissingField.
         """
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2061,7 +2061,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2069,7 +2069,7 @@ class TestCustomRoleSupportParsing:
 
     def test_unknown_future_player_version_ignored_with_schema_drift(self) -> None:
         """A future player@vN support payload missing v1's required fields must not crash."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2080,7 +2080,7 @@ class TestCustomRoleSupportParsing:
                     "player@v99_support": {"buffer_capacity": 100_000},
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2088,7 +2088,7 @@ class TestCustomRoleSupportParsing:
 
     def test_unknown_future_artwork_version_ignored_with_schema_drift(self) -> None:
         """A future artwork@vN support payload missing v1's required fields must not crash."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2099,7 +2099,7 @@ class TestCustomRoleSupportParsing:
                     "artwork@v99_support": {"some_new_field": "value"},
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2112,7 +2112,7 @@ class TestCustomRoleSupportParsing:
         version first, but the server picks the highest version it actually
         registers. The unknown v2 support payload must be ignored, not parsed.
         """
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2128,7 +2128,7 @@ class TestCustomRoleSupportParsing:
                     },
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2141,7 +2141,7 @@ class TestCustomRoleSupportParsing:
         Spec: server should ignore unknown roles. Active_roles must reflect this
         so the client can detect outdated servers and degrade gracefully.
         """
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2152,7 +2152,7 @@ class TestCustomRoleSupportParsing:
                     "visualizer@v2_support": {"unknown_field": 1},
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2183,7 +2183,7 @@ class TestCustomRoleSupportParsing:
         Guards against future role additions on the client side that the server
         doesn't know about yet.
         """
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2194,7 +2194,7 @@ class TestCustomRoleSupportParsing:
                     f"{role_id}_support": {"forecast": "cloudy"},
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)
@@ -2216,7 +2216,7 @@ class TestCustomRoleSupportParsing:
         self, support: dict[str, object]
     ) -> None:
         """An unregistered custom version's support object is not parsed as the family's."""
-        raw = orjson.dumps(
+        raw = json.dumps(
             {
                 "type": "client/hello",
                 "payload": {
@@ -2225,7 +2225,7 @@ class TestCustomRoleSupportParsing:
                     "player@_experimental_support": support,
                 },
             }
-        ).decode()
+        )
 
         msg = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
         assert isinstance(msg, ClientHelloMessage)

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.models.artwork import (
@@ -543,7 +543,7 @@ async def test_unrecognized_player_command_is_ignored_and_state_still_applies() 
     ).client_state_deviations
     client.active_roles = [role]
     message = SendspinConnection._deserialize_client_message(  # noqa: SLF001
-        orjson.dumps(
+        json.dumps(
             {
                 "type": "client/state",
                 "payload": {
@@ -557,7 +557,7 @@ async def test_unrecognized_player_command_is_ignored_and_state_still_applies() 
                     },
                 },
             }
-        ).decode()
+        )
     )
 
     await conn._handle_message(message, timestamp_us=0)  # noqa: SLF001

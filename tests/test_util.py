@@ -5,12 +5,22 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextvars import Context, ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 
-from aiosendspin.util import PrefixLoggerAdapter, create_task
+from aiosendspin.models.types import AudioCodec
+from aiosendspin.util import PrefixLoggerAdapter, create_task, json_dumps, json_loads
 
 _CALLER: ContextVar[str | None] = ContextVar("caller", default=None)
+
+
+@dataclass
+class _Reading:
+    codec: AudioCodec
+    _cache: int = 0
 
 
 async def test_create_task_logs_fire_and_forget_exception(
@@ -61,3 +71,38 @@ def test_prefix_logger_adapter_keeps_percent_in_prefix_literal(
     assert {r.funcName for r in caplog.records} == {
         "test_prefix_logger_adapter_keeps_percent_in_prefix_literal"
     }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('{"a": NaN}', id="nan"),
+        pytest.param('{"a": 1e400}', id="overflowing-number"),
+        pytest.param('{"a": "\\ud800"}', id="lone-surrogate"),
+        pytest.param('{"\\udc00": 1}', id="lone-surrogate-key"),
+        pytest.param("[" * 1025 + "]" * 1025, id="nesting-beyond-limit"),
+        pytest.param("[" * 1_000_000 + "]" * 1_000_000, id="nesting-beyond-interpreter-stack"),
+    ],
+)
+def test_json_loads_rejects_values_outside_strict_json(text: str) -> None:
+    """Values strict JSON parsers reject raise ValueError, which message handlers catch."""
+    with pytest.raises(ValueError):  # noqa: PT011
+        json_loads(text)
+
+
+def test_json_loads_accepts_escaped_surrogate_pair() -> None:
+    """Clients that escape non-ASCII characters can still send emoji."""
+    assert json_loads('{"name": "\\ud83d\\ude00"}') == {"name": "\U0001f600"}
+
+
+def test_json_dumps_converts_enums_datetimes_uuids_and_dataclasses() -> None:
+    """These types serialize, without the dataclass fields that start with ``_``."""
+    value = {
+        "at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        "id": UUID("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"),
+        "reading": _Reading(AudioCodec.FLAC),
+    }
+    assert json_dumps(value) == (
+        '{"at":"2026-01-02T03:04:05+00:00","id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6",'
+        '"reading":{"codec":"flac"}}'
+    )

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-import orjson
 import pytest
 
 from aiosendspin.models.base import SendspinModel
@@ -52,13 +52,13 @@ def test_application_objects_on_the_wire(
 ) -> None:
     """A full message puts application objects at the top level of its payload."""
     wire_type = message_type.__dataclass_fields__["type"].default
-    text = orjson.dumps({"type": wire_type, "payload": {"_acme": {"on": True}}}).decode()
+    text = json.dumps({"type": wire_type, "payload": {"_acme": {"on": True}}})
 
     message = message_base.from_json(text)
 
     assert isinstance(message, message_type)
     assert message.payload.application_objects == {"_acme": {"on": True}}  # type: ignore[attr-defined]
-    sent = orjson.loads(message.to_json())["payload"]
+    sent = json.loads(message.to_json())["payload"]
     sent.pop("server_transmitted", None)
     assert sent == {"_acme": {"on": True}}
 

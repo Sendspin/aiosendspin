@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, PropertyMock, patch
 
-import orjson
 import pytest
 from aiohttp import WSMessage, WSMsgType
 
@@ -309,7 +309,7 @@ async def test_removed_artwork_role_cancels_its_transfer_before_stream_end() -> 
     await _drain_priority(conn, recorder)
 
     assert recorder.frames[0] == pack_artwork_cancel(0)
-    assert [orjson.loads(frame)["type"] for frame in recorder.frames[1:]] == [
+    assert [json.loads(frame)["type"] for frame in recorder.frames[1:]] == [
         "stream/end",
         "server/activate",
     ]

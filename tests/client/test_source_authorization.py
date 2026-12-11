@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Literal
 from unittest.mock import AsyncMock
 
-import orjson
 import pytest
 
 from aiosendspin.client.connection import SendspinConnection
@@ -26,7 +26,7 @@ class _CommandClient(_FakeClient):
 
     def _notify_server_command_callback(self, payload: ServerCommandPayload) -> None:
         # Record what was on the wire when the embedder was notified.
-        self.commands.append((payload, [orjson.loads(m)["type"] for m in self._ws.sent]))
+        self.commands.append((payload, [json.loads(m)["type"] for m in self._ws.sent]))
 
 
 def _source_connection(
@@ -50,7 +50,7 @@ async def _open(conn: SendspinConnection) -> None:
 
 
 def _sent_types(ws: _FakeWs) -> list[str]:
-    return [orjson.loads(message)["type"] for message in ws.sent]
+    return [json.loads(message)["type"] for message in ws.sent]
 
 
 async def test_stream_start_requires_server_start() -> None:

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import orjson
+import json
 
 from aiosendspin.models.core import ServerUnpairMessage
 
 
 def test_server_unpair_sends_empty_payload() -> None:
     """The wire form keeps an empty payload object."""
-    assert orjson.loads(ServerUnpairMessage().to_json()) == {
+    assert json.loads(ServerUnpairMessage().to_json()) == {
         "type": "server/unpair",
         "payload": {},
     }

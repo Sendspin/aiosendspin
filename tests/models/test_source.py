@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
-import orjson
 import pytest
 from mashumaro.exceptions import SuitableVariantNotFoundError
 
@@ -153,7 +153,7 @@ def test_superseded_stream_message_names_still_parse() -> None:
 
 def test_stream_messages_are_emitted_under_the_current_names() -> None:
     """What this client sends is the spelling the spec now uses."""
-    assert orjson.loads(ClientStreamEndMessage().to_json()) == {
+    assert json.loads(ClientStreamEndMessage().to_json()) == {
         "type": "client-stream/end",
         "payload": {},
     }
@@ -162,7 +162,7 @@ def test_stream_messages_are_emitted_under_the_current_names() -> None:
             codec=AudioCodec.PCM, sample_rate=48000, bit_depth=16, channels=2
         )
     )
-    raw = orjson.loads(ClientStreamStartMessage(payload=payload).to_json())
+    raw = json.loads(ClientStreamStartMessage(payload=payload).to_json())
     assert raw["type"] == "client-stream/start"
 
 

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
-import orjson
 import pytest
 
 from aiosendspin.client.connection import SendspinConnection
@@ -253,7 +253,7 @@ async def test_source_unavailable_ends_stream_before_state() -> None:
 
     await conn.send_available(available=False)
 
-    messages = [orjson.loads(message) for message in ws.sent]
+    messages = [json.loads(message) for message in ws.sent]
     assert [message["type"] for message in messages] == [
         "client-stream/end",
         "client/state",
@@ -287,7 +287,7 @@ async def test_source_available_sends_retained_source_state() -> None:
 
     await conn.send_available(available=True)
 
-    assert orjson.loads(ws.sent[-1])["payload"] == {"available": True, "source": {}}
+    assert json.loads(ws.sent[-1])["payload"] == {"available": True, "source": {}}
 
 
 async def test_source_state_sent_when_clock_first_synchronizes() -> None:
@@ -309,4 +309,4 @@ async def test_source_state_sent_when_clock_first_synchronizes() -> None:
         conn.now_us(),
     )
 
-    assert orjson.loads(ws.sent[-1])["payload"] == {"available": True, "source": {}}
+    assert json.loads(ws.sent[-1])["payload"] == {"available": True, "source": {}}

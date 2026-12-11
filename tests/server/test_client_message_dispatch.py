@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 from aiohttp import WSMessage, WSMsgType
 
@@ -57,12 +57,12 @@ def _connection(
     return conn, client
 
 
-_LEAVE = orjson.dumps({"type": "client/leave", "payload": {}}).decode()
+_LEAVE = json.dumps({"type": "client/leave", "payload": {}})
 _NO_PAYLOAD_OBJECT = "sent a message without a payload object"
 
 
 def _unknown(message_type: str) -> str:
-    return orjson.dumps({"type": message_type, "payload": {"field": 1}}).decode()
+    return json.dumps({"type": message_type, "payload": {"field": 1}})
 
 
 async def test_client_leave_is_handed_to_the_client() -> None:
@@ -87,7 +87,7 @@ async def test_client_leave_without_payload_is_flagged_before_leaving(
     strict: bool,  # noqa: FBT001
 ) -> None:
     """A client/leave without a payload object is flagged, then handled unless strict."""
-    conn, client = _connection([orjson.dumps({"type": "client/leave"}).decode()], strict=strict)
+    conn, client = _connection([json.dumps({"type": "client/leave"})], strict=strict)
 
     await conn._run_message_loop()  # noqa: SLF001
 
@@ -183,7 +183,7 @@ async def test_message_type_the_client_must_not_send_is_flagged(
 )
 async def test_message_without_payload_object_is_flagged(message: dict[str, object]) -> None:
     """A message without a payload object is flagged and skipped."""
-    conn, client = _connection([orjson.dumps(message).decode(), _LEAVE])
+    conn, client = _connection([json.dumps(message), _LEAVE])
 
     await conn._run_message_loop()  # noqa: SLF001
 
@@ -211,7 +211,7 @@ async def test_controller_command_is_skipped_or_flagged(
     noncompliance: list[str],
 ) -> None:
     """A bad controller object is flagged only from an active controller."""
-    command = orjson.dumps({"type": "client/command", "payload": {"controller": controller}})
+    command = json.dumps({"type": "client/command", "payload": {"controller": controller}}).encode()
     conn, client = _connection([command.decode(), _LEAVE], controller=controller_active)
 
     await conn._run_message_loop()  # noqa: SLF001
@@ -222,7 +222,7 @@ async def test_controller_command_is_skipped_or_flagged(
 
 async def test_pairing_frame_before_the_post_rehandshake_activate_is_rejected() -> None:
     """A strict server rejects a pair/abort under the new keys before it reaches the attempt."""
-    abort = orjson.dumps({"type": "pair/abort", "payload": {"reason": "user_cancelled"}})
+    abort = json.dumps({"type": "pair/abort", "payload": {"reason": "user_cancelled"}}).encode()
     conn, client = _connection([abort.decode()], strict=True)
     queue: asyncio.Queue[WSMessage] = asyncio.Queue()
     conn._pairing_message_queue = queue  # noqa: SLF001
@@ -239,7 +239,7 @@ async def test_pairing_frame_before_the_post_rehandshake_activate_is_rejected() 
 
 async def test_request_format_without_role_object_is_flagged() -> None:
     """A stream/request-format carrying no role object is flagged."""
-    request = orjson.dumps({"type": "stream/request-format", "payload": {}}).decode()
+    request = json.dumps({"type": "stream/request-format", "payload": {}})
     conn, client = _connection([request, _LEAVE])
 
     await conn._run_message_loop()  # noqa: SLF001
@@ -254,18 +254,18 @@ _NOT_AN_ENVELOPE = "sent a message that is not a valid message envelope"
     ("text", "reason", "strict"),
     [
         (
-            orjson.dumps({"type": "client/goodbye", "payload": {}}).decode(),
+            json.dumps({"type": "client/goodbye", "payload": {}}),
             "sent a malformed client/goodbye",
             False,
         ),
-        (orjson.dumps({"type": "client/time"}).decode(), _NO_PAYLOAD_OBJECT, False),
+        (json.dumps({"type": "client/time"}), _NO_PAYLOAD_OBJECT, False),
         (
-            orjson.dumps({"type": "client/hello", "payload": {}}).decode(),
+            json.dumps({"type": "client/hello", "payload": {}}),
             "sent a second client/hello after the hello exchange",
             False,
         ),
-        (orjson.dumps({"payload": {}}).decode(), _NOT_AN_ENVELOPE, False),
-        (orjson.dumps({"type": [], "payload": {}}).decode(), _NOT_AN_ENVELOPE, False),
+        (json.dumps({"payload": {}}), _NOT_AN_ENVELOPE, False),
+        (json.dumps({"type": [], "payload": {}}), _NOT_AN_ENVELOPE, False),
         ("[]", _NOT_AN_ENVELOPE, False),
         ("not json", _NOT_AN_ENVELOPE, False),
         ("not json", _NOT_AN_ENVELOPE, True),
@@ -297,7 +297,7 @@ async def test_unrecognized_or_null_goodbye_reason_disconnects_without_retry(
     reason: str | None, noncompliance: list[str]
 ) -> None:
     """An unrecognized or null goodbye reason ends without a reconnect, flagging only null."""
-    goodbye = orjson.dumps({"type": "client/goodbye", "payload": {"reason": reason}}).decode()
+    goodbye = json.dumps({"type": "client/goodbye", "payload": {"reason": reason}})
     conn, client = _connection([goodbye, _LEAVE])
     conn.disconnect = AsyncMock()  # type: ignore[method-assign]
 
@@ -309,9 +309,9 @@ async def test_unrecognized_or_null_goodbye_reason_disconnects_without_retry(
     assert client.noncompliance == noncompliance
 
 
-_BAD_PLAYER_STATE = orjson.dumps(
+_BAD_PLAYER_STATE = json.dumps(
     {"type": "client/state", "payload": {"available": True, "player": {"volume": 150}}}
-).decode()
+)
 
 
 async def test_malformed_inactive_role_object_is_ignored() -> None:
@@ -333,7 +333,7 @@ async def test_wire_type_deviation_is_flagged_before_dispatch(
     strict: bool,  # noqa: FBT001
 ) -> None:
     """A tolerated wire type is flagged first, and in strict mode the message never dispatches."""
-    time = orjson.dumps({"type": "client/time", "payload": {"client_transmitted": 5.7}})
+    time = json.dumps({"type": "client/time", "payload": {"client_transmitted": 5.7}}).encode()
     conn, client = _connection([time.decode(), _LEAVE], strict=strict)
     conn.send_priority_message = MagicMock()  # type: ignore[method-assign]
 
@@ -372,7 +372,7 @@ async def test_malformed_active_role_object_is_flagged(
 async def test_empty_object_for_an_array_is_flagged_and_read_as_empty() -> None:
     """An empty object in an array field is flagged, and dispatches as an empty array."""
     state = {"type": "client/state", "payload": {"player": {"supported_commands": {}}}}
-    conn, client = _connection([orjson.dumps(state).decode()])
+    conn, client = _connection([json.dumps(state)])
     client.active_roles = (SimpleNamespace(role_family="player"),)
     conn._handle_message = AsyncMock()  # type: ignore[method-assign]  # noqa: SLF001
 

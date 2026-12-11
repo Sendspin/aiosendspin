@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.models.core import ClientHelloMessage
@@ -34,7 +34,7 @@ class _DummyServer:
 
 
 def _hello(**payload: Any) -> ClientHelloMessage:
-    raw = orjson.dumps(
+    raw = json.dumps(
         {
             "type": "client/hello",
             "payload": {
@@ -44,7 +44,7 @@ def _hello(**payload: Any) -> ClientHelloMessage:
                 **payload,
             },
         }
-    ).decode()
+    )
     message = SendspinConnection._deserialize_client_message(raw)  # noqa: SLF001
     assert isinstance(message, ClientHelloMessage)
     return message

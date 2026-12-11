@@ -11,7 +11,7 @@ from enum import IntEnum
 from typing import Any
 
 import pytest
-from mashumaro.mixins.orjson import DataClassORJSONMixin
+from mashumaro.mixins.dict import DataClassDictMixin
 
 import aiosendspin.models as models_package
 import aiosendspin.noise.models as noise_models
@@ -180,7 +180,7 @@ def _json_model_classes() -> list[type]:
             if (
                 inspect.isclass(obj)
                 and dataclasses.is_dataclass(obj)
-                and issubclass(obj, DataClassORJSONMixin)
+                and issubclass(obj, DataClassDictMixin)
                 and obj.__module__.startswith(("aiosendspin.models", "aiosendspin.noise.models"))
             ):
                 found[f"{obj.__module__}.{obj.__qualname__}"] = obj
