@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from collections.abc import Callable, Sequence
@@ -821,9 +822,12 @@ class SendspinServer:
     def _create_dial_task(
         self, url: str, pairing_attempt: PairingAttempt | None
     ) -> asyncio.Task[None]:
+        # The dial outlives the call that starts it and handles everything the client
+        # sends, so it doesn't inherit that caller's context variables.
         task = create_task(
             self._handle_client_connection(url, pairing_attempt=pairing_attempt),
             eager_start=False,
+            context=contextvars.Context(),
         )
         # A task cancelled before it runs never reaches its own cleanup.
         task.add_done_callback(partial(self._fail_unsettled_pairing, url, pairing_attempt))

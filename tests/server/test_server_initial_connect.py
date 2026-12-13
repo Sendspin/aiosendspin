@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable
 from contextlib import suppress
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock
@@ -352,6 +353,47 @@ async def test_connect_to_client_and_wait_returns_on_initial_success(
     assert session.calls == 1
     assert url not in server._connection_tasks  # noqa: SLF001
     assert not caplog.records
+
+
+_DIAL_CALLER: ContextVar[str | None] = ContextVar("dial_caller", default=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [False, True])
+async def test_dial_does_not_see_the_callers_context_variables(
+    monkeypatch: pytest.MonkeyPatch, *, wait: bool
+) -> None:
+    """A dial handles its client without the context variables of the call that started it."""
+    server = _make_server(_SuccessfulInitialConnectSession())
+    url = "ws://127.0.0.1:9999/sendspin"
+    seen: list[str | None] = []
+
+    class _FakeConnection:
+        """Connection double recording a context variable while it handles the client."""
+
+        closing = False
+        goodbye_reason = None
+        should_retry_server_initiated_connection = False
+
+        def __init__(self, _server: SendspinServer, **_kwargs: object) -> None:
+            pass
+
+        async def handle_client(self) -> None:
+            seen.append(_DIAL_CALLER.get())
+
+    monkeypatch.setattr("aiosendspin.server.server.SendspinConnection", _FakeConnection)
+
+    token = _DIAL_CALLER.set("caller")
+    try:
+        if wait:
+            await server.connect_to_client_and_wait(url)
+        else:
+            server.connect_to_client(url)
+    finally:
+        _DIAL_CALLER.reset(token)
+    await _wait_for_connection_task_cleanup(server, url)
+
+    assert seen == [None]
 
 
 @pytest.mark.asyncio
