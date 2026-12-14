@@ -829,10 +829,11 @@ def main() -> None:
         raise SystemExit(f"unknown scenario {args.scenario}, see --list")
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
     scenario = _resolve_scenario(args)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
     result = asyncio.run(_run(args, args.scenario, scenario))
     text = json.dumps(result, indent=2)
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text + "\n")
     print(text)
 
