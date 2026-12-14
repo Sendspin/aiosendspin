@@ -687,6 +687,7 @@ async def _run(args: argparse.Namespace, name: str, scenario: Scenario) -> dict[
                     "duration_s",
                     "buffer_s",
                     "player_buffer_kb",
+                    "artwork_interval_s",
                     "clients_per_worker",
                     "profile",
                     "cprofile",
