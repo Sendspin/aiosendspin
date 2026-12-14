@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import socket
 import sys
@@ -41,6 +42,7 @@ def create_task[T](
     loop: asyncio.AbstractEventLoop | None = None,
     name: str | None = None,
     eager_start: bool = True,
+    context: contextvars.Context | None = None,
 ) -> asyncio.Task[T]:
     """Create an asyncio task with eager_start=True by default.
 
@@ -57,6 +59,8 @@ def create_task[T](
         name: Optional name for the task (for debugging).
         eager_start: Whether to start the task eagerly (default: True).
                      Only used if Python version supports it.
+        context: Optional context to run the task in. If None, the task runs
+                 in a copy of the current context.
 
     Returns:
         The created asyncio Task.
@@ -66,9 +70,9 @@ def create_task[T](
 
     if _SUPPORTS_EAGER_START and eager_start:
         # Use Task constructor directly - it supports eager_start and schedules automatically
-        task = asyncio.Task(coro, loop=loop, name=name, eager_start=True)
+        task = asyncio.Task(coro, loop=loop, name=name, eager_start=True, context=context)
     else:
-        task = loop.create_task(coro, name=name)
+        task = loop.create_task(coro, name=name, context=context)
 
     task.add_done_callback(_log_task_exception)
     if task.done():

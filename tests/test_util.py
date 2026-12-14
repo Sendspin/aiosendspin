@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from contextvars import Context, ContextVar
+
+import pytest
 
 from aiosendspin.util import PrefixLoggerAdapter, create_task
 
-if TYPE_CHECKING:
-    import pytest
+_CALLER: ContextVar[str | None] = ContextVar("caller", default=None)
 
 
 async def test_create_task_logs_fire_and_forget_exception(
@@ -29,6 +30,22 @@ async def test_create_task_logs_fire_and_forget_exception(
     logged = [r for r in caplog.records if r.name == "aiosendspin.util"]  # type: ignore[attr-defined]
     assert logged, "expected the failing task to be logged"
     assert logged[0].exc_info is not None
+
+
+@pytest.mark.parametrize("eager_start", [True, False])
+async def test_create_task_runs_in_the_given_context(*, eager_start: bool) -> None:
+    """A task created with ``context`` runs in it instead of a copy of the caller's context."""
+
+    async def read_caller() -> str | None:
+        return _CALLER.get()
+
+    token = _CALLER.set("caller")
+    try:
+        task = create_task(read_caller(), eager_start=eager_start, context=Context())
+    finally:
+        _CALLER.reset(token)
+
+    assert await task is None
 
 
 def test_prefix_logger_adapter_keeps_percent_in_prefix_literal(
