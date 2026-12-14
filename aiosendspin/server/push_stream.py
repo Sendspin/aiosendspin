@@ -2427,6 +2427,16 @@ class PushStream:
         self._started_roles.discard(role)
         self._pending_join_roles.discard(role)
         self._resume_at_us.pop(role, None)
+        # Cancel the catch-up before the reset below, so its worker encodes nothing after it.
+        for tkey in list(self._catchup_roles.keys()):
+            roles = self._catchup_roles[tkey]
+            roles.pop(role, None)
+            if not roles:
+                self._catchup_roles.pop(tkey, None)
+                self._catchup_state.pop(tkey, None)
+                task = self._catchup_tasks.pop(tkey, None)
+                if task is not None:
+                    task.cancel()
         req = role.get_audio_requirements()
         if req is not None:
             channel_id = req.channel_id or MAIN_CHANNEL
@@ -2447,15 +2457,6 @@ class PushStream:
                         and rkey.target_channels == req.channels
                     ):
                         self._resamplers.pop(rkey, None)
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
         # Drop cached transform keys for this role to avoid stale lookups.
         role_id = id(role)
         stale_transform_keys: set[TransformKey] = set()
@@ -2476,6 +2477,17 @@ class PushStream:
         commits need no abort: the synchronous join deferral moves the role into
         _pending_join_roles, which excludes it from live delivery.
         """
+        # Cancel catch-ups before the resets below, so their workers encode nothing after them.
+        for tkey in list(self._catchup_roles.keys()):
+            roles = self._catchup_roles[tkey]
+            roles.pop(role, None)
+            if not roles:
+                self._catchup_roles.pop(tkey, None)
+                self._catchup_state.pop(tkey, None)
+                task = self._catchup_tasks.pop(tkey, None)
+                if task is not None:
+                    task.cancel()
+
         # Invalidate transform key cache entries for this role
         role_id = id(role)
         stale_transform_keys: set[TransformKey] = set()
@@ -2493,17 +2505,6 @@ class PushStream:
                 if transformer is not None:
                     with self._transformer_lock:
                         transformer.reset()
-
-        # Clean up any catchup state referencing this role
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
 
         if resume_at_us is None:
             self._resume_at_us.pop(role, None)
@@ -3275,13 +3276,10 @@ class PushStream:
 
             self._catchup_state[cache_key] = "live"
         finally:
-            # stop(), clear() and a newer catch-up for this key have reset this state themselves.
-            owns_key = (
-                self._is_generation_active(generation)
-                and self._catchup_roles.get(cache_key, owner) is owner
-            )
+            # Whatever cancelled this catch-up has reset its state, and a replacement may use it.
+            owns_key = is_current()
             if owns_key and self._catchup_state.get(cache_key) != "live":
-                # Catchup was cancelled (e.g. role left mid-catchup). Clear partial state
+                # Catchup ended while still current (e.g. on an error). Clear partial state
                 # so a future re-join doesn't hit a stale cache or stale encoder pending
                 # that would back-shift live chunks via candidate_base.
                 self._catchup_state.pop(cache_key, None)

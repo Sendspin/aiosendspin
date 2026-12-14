@@ -1922,6 +1922,35 @@ async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> 
 
 
 @pytest.mark.asyncio
+async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> None:
+    """A catch-up cancelled by a leave encodes nothing after its reset and leaves the key alone."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((cache_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    # A replacement on the same key goes live before the cancelled worker call returns.
+    replacement_chunk = CachedChunk(
+        timestamp_us=0, duration_us=25_000, payload=b"live", byte_count=4
+    )
+    stream._role_chunk_cache[cache_key] = deque([replacement_chunk])  # noqa: SLF001
+    stream._transform_last_input_end_us[cache_key] = 25_000  # noqa: SLF001
+    await asyncio.wait([cancelled])
+
+    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert not transformer.reset_overlapped_process
+    assert transformer.process_calls == 1
+    assert list(stream._role_chunk_cache[cache_key]) == [replacement_chunk]  # noqa: SLF001
+    assert stream._transform_last_input_end_us[cache_key] == 25_000  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_late_joiner_shares_group_timeline() -> None:
     """A late joiner must land on the same absolute timeline as the existing member.
 
