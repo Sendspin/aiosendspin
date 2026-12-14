@@ -28,7 +28,11 @@ from aiosendspin.server.audio import (
 from aiosendspin.server.audio_transformers import TransformKey, normalize_options
 from aiosendspin.server.channels import MAIN_CHANNEL
 from aiosendspin.server.roles import AudioChunk
-from aiosendspin.server.roles.player.audio_transformers import PcmPassthrough
+from aiosendspin.server.roles.player.audio_transformers import (
+    FlacEncoder,
+    OpusEncoder,
+    PcmPassthrough,
+)
 from aiosendspin.util import create_task
 
 if TYPE_CHECKING:
@@ -67,6 +71,9 @@ _DITHER_METHOD_TRIANGULAR_HP = "triangular_hp"
 # timestamp before we discard the transformer's timeline. Normal codec buffering delays are
 # < 100ms. This threshold catches timeline jumps the transformer did not follow.
 _TRANSFORMER_DRIFT_THRESHOLD_US = 500_000  # 500ms
+# Largest PCM input a commit frames or buffers on the event loop. Larger input goes to a
+# worker thread.
+_LOOP_ENCODE_MAX_BYTES = 65_536
 # Input timestamp jumps up to this size are rounding and stay contiguous. Larger jumps
 # (timeline rebases, skipped commits) are followed by every resampler and transformer.
 _TIMELINE_JUMP_TOLERANCE_US = 1_000
@@ -807,6 +814,40 @@ def _quantize_float_pcm(
     return _resample_pcm_standalone(state, pcm_data, state.key.source_format, output_ts)
 
 
+def _encode_only_copies(
+    encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]],
+    last_input_end_us: dict[TransformKey, int],
+) -> bool:
+    """Return True when encoding these tasks copies a small amount of PCM and nothing else."""
+    pcm_bytes = 0
+    for tkey, (transformer, pcm_data, output_ts, _duration_us) in encode_tasks.items():
+        pcm_bytes += len(pcm_data)
+        if transformer is None or type(transformer) is PcmPassthrough:
+            continue
+        # A transformer class from the application always runs on a worker thread.
+        if not (type(transformer) is FlacEncoder or type(transformer) is OpusEncoder):
+            return False
+        # A jump in the input timeline can reset the encoder, which then opens its codec again.
+        input_end_us = last_input_end_us.get(tkey)
+        if input_end_us is None or abs(output_ts - input_end_us) > _TIMELINE_JUMP_TOLERANCE_US:
+            return False
+        if not transformer._only_buffers(len(pcm_data)):  # noqa: SLF001
+            return False
+    return pcm_bytes <= _LOOP_ENCODE_MAX_BYTES
+
+
+def _quantize_resampled(
+    tasks: list[tuple[_ResamplerState, _ResampledPCM]],
+) -> list[_ResampledPCM]:
+    """Convert each float PCM block to integer PCM with its quantizer."""
+    return [
+        _resample_pcm_standalone(
+            quantizer, pcm.pcm_data, quantizer.key.source_format, pcm.output_start_ts
+        )
+        for quantizer, pcm in tasks
+    ]
+
+
 def _processing_format_for_roles(
     source_format: AudioFormat,
     *,
@@ -999,7 +1040,7 @@ class PushStream:
         self._transform_last_input_end_us: dict[TransformKey, int] = {}
         # Sum of the input timeline jumps each transformer has followed, per TransformKey.
         self._transform_ts_offset_us: dict[TransformKey, int] = {}
-        # Live encoding runs on a worker thread. Transformer resets from the loop
+        # Live encoding can run on a worker thread. Transformer resets from the loop
         # take this lock so a reset never interleaves with an in-progress encode.
         self._transformer_lock = threading.Lock()
         # Overlapping commit_audio() calls run their DSP one at a time, in the order they
@@ -1825,9 +1866,9 @@ class PushStream:
     ) -> dict[tuple[UUID, int, int, int], _ResampledPCM]:
         """Resample PCM once per unique PCM key. Returns (channel, rate, depth, ch) -> (pcm, ts).
 
-        Cache lookups stay on the loop thread; only the resample itself runs on a
-        worker thread, one call at a time, so no resampler state is ever driven
-        from two threads at once.
+        Cache lookups stay on the loop thread. Only a resample that changes the audio or
+        expands a large packed 24-bit input runs on a worker thread, one call at a time,
+        so no resampler state is ever driven from two threads at once.
         """
         if not roles_by_pcm:
             return {}
@@ -1879,12 +1920,20 @@ class PushStream:
                 continue
             unconsumed_pcm, unconsumed_ts = unconsumed
 
-            resampled = await _run_off_loop(
-                _resample_pcm_standalone, state, unconsumed_pcm, source_format, unconsumed_ts
-            )
-            if not self._is_generation_active(commit_generation):
-                # clear() emptied the cache while we were off-loop; do not repopulate it.
-                return results
+            # A pass-through returns its input, except that it expands packed 24-bit PCM.
+            if state.is_passthrough and (
+                source_format.bit_depth != 24 or len(unconsumed_pcm) <= _LOOP_ENCODE_MAX_BYTES
+            ):
+                resampled = _resample_pcm_standalone(
+                    state, unconsumed_pcm, source_format, unconsumed_ts
+                )
+            else:
+                resampled = await _run_off_loop(
+                    _resample_pcm_standalone, state, unconsumed_pcm, source_format, unconsumed_ts
+                )
+                if not self._is_generation_active(commit_generation):
+                    # clear() emptied the cache while we were off-loop; do not repopulate it.
+                    return results
             shared_results_by_resampler[resampler_key] = resampled
             results[pcm_key] = resampled
         return results
@@ -2032,7 +2081,7 @@ class PushStream:
         encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]],
         commit_generation: int | None,
     ) -> dict[TransformKey, list[tuple[bytes, int, int]]]:
-        """Encode every pending TransformKey. Runs on a worker thread."""
+        """Encode every pending TransformKey. Runs on a worker thread unless it only copies."""
         transformed: dict[TransformKey, list[tuple[bytes, int, int]]] = {}
         with self._transformer_lock:
             # stop()/clear() bump the generation before they take this lock, so a
@@ -2050,6 +2099,39 @@ class PushStream:
                 )
         return transformed
 
+    async def _quantize_for_roles(
+        self,
+        roles_by_pcm: dict[
+            tuple[UUID, int, int, int], list[tuple[SendspinClient, Role, AudioRequirements]]
+        ],
+        resampled_pcm: dict[tuple[UUID, int, int, int], _ResampledPCM],
+    ) -> dict[tuple[UUID, int, int, int], _ResampledPCM]:
+        """Return `resampled_pcm` with float PCM quantized to each key's integer format."""
+        # Quantize float PCM once per pcm_key — all TransformKeys sharing this
+        # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
+        # output_start_ts and sample_count ensures downstream timestamps reflect
+        # any buffering or trimming introduced by the quantizer graph.
+        float_keys = [
+            pcm_key for pcm_key in roles_by_pcm if resampled_pcm[pcm_key].sample_type == "float"
+        ]
+        if not float_keys:
+            return resampled_pcm
+        tasks = [
+            (
+                _quantizer_state(
+                    channel_id=channel_id,
+                    sample_rate=rate,
+                    channels=channels,
+                    target_bit_depth=depth,
+                    resampler_cache=self._resamplers,
+                ),
+                resampled_pcm[channel_id, rate, depth, channels],
+            )
+            for channel_id, rate, depth, channels in float_keys
+        ]
+        quantized = await _run_off_loop(_quantize_resampled, tasks)
+        return {**resampled_pcm, **dict(zip(float_keys, quantized, strict=True))}
+
     async def _transform_and_deliver(
         self,
         roles_by_pcm: dict[
@@ -2061,8 +2143,13 @@ class PushStream:
     ) -> dict[TransformKey, list[CachedChunk]]:
         """Transform PCM, deliver live chunks to roles, and return cache results.
 
-        Quantization and encoding run on a worker thread; delivery stays on the loop.
+        Quantization runs on a worker thread, and so does encoding unless it only buffers
+        or frames PCM. Delivery stays on the loop.
         """
+        resampled_pcm = await self._quantize_for_roles(roles_by_pcm, resampled_pcm)
+        if not self._is_generation_active(commit_generation):
+            return {}
+
         # Collect unique encoding tasks: tkey -> (transformer, pcm_data, output_ts, duration_us)
         encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]] = {}
         roles_by_transform: defaultdict[TransformKey, list[Role]] = defaultdict(list)
@@ -2075,33 +2162,6 @@ class PushStream:
             duration_us = int(resampled.sample_count * 1_000_000 / rate) if rate > 0 else 0
             sample_count = resampled.sample_count
             needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
-
-            # Quantize float PCM once per pcm_key — all TransformKeys sharing this
-            # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
-            # output_start_ts and sample_count ensures downstream timestamps reflect
-            # any buffering or trimming introduced by the quantizer graph.
-            if resampled.sample_type == "float":
-                quantizer = _quantizer_state(
-                    channel_id=channel_id,
-                    sample_rate=rate,
-                    channels=_channels,
-                    target_bit_depth=depth,
-                    resampler_cache=self._resamplers,
-                )
-                edge_quantized = await _run_off_loop(
-                    _resample_pcm_standalone,
-                    quantizer,
-                    pcm_data,
-                    quantizer.key.source_format,
-                    output_ts,
-                )
-                if not self._is_generation_active(commit_generation):
-                    return {}
-                pcm_data = edge_quantized.pcm_data
-                output_ts = edge_quantized.output_start_ts
-                duration_us = int(edge_quantized.sample_count * 1_000_000 / rate) if rate > 0 else 0
-                sample_count = edge_quantized.sample_count
-                needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
 
             grouped_by_key: defaultdict[
                 TransformKey, list[tuple[SendspinClient, Role, AudioRequirements]]
@@ -2137,14 +2197,17 @@ class PushStream:
                 encode_tasks[tkey] = (transformer, transformed_pcm, key_ts, key_duration_us)
 
         # TransformKey -> list of (data, timestamp_us, duration_us)
-        transformed: dict[TransformKey, list[tuple[bytes, int, int]]] = {}
-
-        if encode_tasks:
+        transformed: dict[TransformKey, list[tuple[bytes, int, int]]]
+        if _encode_only_copies(encode_tasks, self._transform_last_input_end_us):
+            transformed = self._encode_transforms(encode_tasks, commit_generation)
+            # Yield so a producer that commits in a tight loop cannot starve the loop.
+            await asyncio.sleep(0)
+        else:
             transformed = await _run_off_loop(
                 self._encode_transforms, encode_tasks, commit_generation
             )
-            if not self._is_generation_active(commit_generation):
-                return {}
+        if not self._is_generation_active(commit_generation):
+            return {}
 
         return self._cache_and_deliver(transformed, roles_by_transform)
 

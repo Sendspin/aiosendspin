@@ -1081,6 +1081,238 @@ async def test_run_off_loop_retrieves_worker_error_after_cancel(
     assert any(record.exc_info and record.exc_info[0] is ValueError for record in caplog.records)
 
 
+def _track_worker_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the name of every function PushStream hands to a worker thread from now on."""
+    calls: list[str] = []
+    original_run_off_loop = push_stream_module._run_off_loop  # noqa: SLF001
+
+    async def _tracked_run_off_loop(func: Any, /, *args: object) -> Any:
+        calls.append(func.__name__)
+        return await original_run_off_loop(func, *args)
+
+    monkeypatch.setattr(push_stream_module, "_run_off_loop", _tracked_run_off_loop)
+    return calls
+
+
+def _transformer_role(
+    group: _DummyGroup, transformer_cls: type[Any], bit_depth: int = 16
+) -> _DummyRole:
+    transformer = group.transformer_pool.get_or_create(
+        transformer_cls,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=48000,
+        bit_depth=bit_depth,
+        channels=2,
+        frame_duration_us=25_000,
+    )
+    role = _DummyRole(
+        AudioRequirements(
+            sample_rate=48000,
+            bit_depth=bit_depth,
+            channels=2,
+            transformer=transformer,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=25_000,
+        )
+    )
+    group.clients.append(_DummyClient([role]))
+    return role
+
+
+_S16_48K = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+_F32_48K = AudioFormat(sample_rate=48000, bit_depth=32, channels=2, sample_type="float")
+
+
+@pytest.mark.asyncio
+async def test_pcm_commit_at_the_source_format_stays_on_the_loop(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit that only frames PCM uses no worker thread and still yields to the loop."""
+    group = _DummyGroup(clients=[])
+    role = _transformer_role(group, PcmPassthrough)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+    loop_ran: list[bool] = []
+    asyncio.get_running_loop().call_soon(loop_ran.append, True)  # noqa: FBT003
+
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == []
+    assert loop_ran
+    assert len(role.received) == 2
+
+
+@pytest.mark.asyncio
+async def test_large_pcm_commit_encodes_on_a_worker(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit with more PCM than the loop limit is framed on a worker thread."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, PcmPassthrough)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(48000 * 4), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_subclass_of_a_builtin_transformer_runs_on_a_worker(mock_loop: Any) -> None:
+    """Only the exact built-in classes run on the loop, so application code never does."""
+    process_threads: list[int] = []
+
+    class _ApplicationPcm(PcmPassthrough):
+        def process(
+            self, pcm: bytes, timestamp_us: int, duration_us: int
+        ) -> list[tuple[bytes, int]]:
+            process_threads.append(threading.get_ident())
+            return super().process(pcm, timestamp_us, duration_us)
+
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, _ApplicationPcm)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    for _ in range(2):
+        stream.prepare_audio(bytes(4800), _S16_48K)
+        await stream.commit_audio()
+
+    assert len(process_threads) == 2
+    assert threading.get_ident() not in process_threads
+
+
+@pytest.mark.asyncio
+async def test_float_commit_quantizes_every_depth_in_one_worker_call(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Float audio for several integer depths is quantized in a single worker call."""
+    group = _DummyGroup(clients=[])
+    for bit_depth in (16, 24):
+        _transformer_role(group, PcmPassthrough, bit_depth)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(960 * 8), _F32_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(960 * 8), _F32_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_quantize_resampled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoder_cls", [FlacEncoder, OpusEncoder])
+async def test_encoder_uses_a_worker_only_for_commits_that_complete_a_block(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch, encoder_cls: type[FlacEncoder | OpusEncoder]
+) -> None:
+    """An encoder that only buffers a commit runs on the loop, one that encodes on a worker."""
+    group = _DummyGroup(clients=[])
+    role = _transformer_role(group, encoder_cls)
+    block_frames = role.get_audio_requirements().transformer.frame_samples  # type: ignore[union-attr]
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes((block_frames - 480) * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == []
+
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == ["_encode_transforms"]
+
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_encoder_uses_a_worker_after_a_jump_in_its_input_timeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit that follows a long pause can reopen the encoder, so it runs on a worker."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, FlacEncoder)
+    clock = ManualClock(now_us_value=1_000_000)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)  # type: ignore[arg-type]
+    for _ in range(2):
+        stream.prepare_audio(bytes(240 * 4), _S16_48K)
+        await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    clock.advance_us(5_000_000)
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_large_packed_24_bit_commit_is_expanded_on_a_worker(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass-through still converts packed 24-bit PCM, which a large commit does on a worker."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, PcmPassthrough, 24)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    s24_48k = AudioFormat(sample_rate=48000, bit_depth=24, channels=2)
+    stream.prepare_audio(bytes(4800 * 6), s24_48k)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(4800 * 6), s24_48k)
+    await stream.commit_audio()
+    assert calls == []
+
+    stream.prepare_audio(bytes(48000 * 6), s24_48k)
+    await stream.commit_audio()
+    assert calls == ["_resample_pcm_standalone", "_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_loop_and_worker_paths_deliver_identical_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PCM and FLAC players get the same chunks whether encoding runs on the loop or a worker."""
+    rng = np.random.default_rng(7)
+    commits = [
+        (rng.random((960, 2), dtype=np.float32) - 0.5).astype("<f4").tobytes() for _ in range(30)
+    ]
+
+    async def _deliver() -> tuple[list[list[tuple[int, int, bytes]]], int]:
+        group = _DummyGroup(clients=[])
+        roles = [_transformer_role(group, cls) for cls in (PcmPassthrough, FlacEncoder)]
+        stream = PushStream(
+            loop=asyncio.get_running_loop(),
+            clock=ManualClock(now_us_value=1_000_000),
+            group=group,  # type: ignore[arg-type]
+        )
+        with monkeypatch.context() as tracking:
+            calls = _track_worker_calls(tracking)
+            for pcm in commits:
+                stream.prepare_audio(pcm, _F32_48K)
+                await stream.commit_audio()
+        received = [
+            [(chunk.timestamp_us, chunk.duration_us, bytes(chunk.data)) for chunk in role.received]
+            for role in roles
+        ]
+        return received, len(calls)
+
+    on_loop, loop_worker_calls = await _deliver()
+    monkeypatch.setattr(push_stream_module, "_LOOP_ENCODE_MAX_BYTES", -1)
+    on_worker, worker_calls = await _deliver()
+
+    assert all(on_loop)
+    assert on_loop == on_worker
+    assert loop_worker_calls < worker_calls
+
+
 @pytest.mark.asyncio
 async def test_stop_with_keep_stream_suppresses_stream_end(mock_loop: Any) -> None:
     """stop(keep_stream=True) tears down transport without emitting stream/end."""
