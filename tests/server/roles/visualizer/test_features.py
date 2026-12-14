@@ -476,6 +476,19 @@ def test_reset_clears_emit_cursor_and_buffer() -> None:
     assert frames[0].timestamp_us == 9_000_000 + _FIRST_FRAME_OFFSET_US
 
 
+@pytest.mark.parametrize("next_ts_us", [10_000_000, 30_000_000])
+def test_buffers_shrink_after_a_long_chunk(next_ts_us: int) -> None:
+    """The room a 10 s chunk needed is given back with the next chunk, also after a jump."""
+    extractor = _extractor(("loudness", "f_peak"))
+    capacity = extractor._buffer.shape[1]  # noqa: SLF001
+
+    _feed(extractor, np.zeros((480_000, 2)), chunk_frames=480_000)
+    _feed(extractor, np.zeros((1_200, 2)), start_ts_us=next_ts_us)
+
+    assert extractor._buffer.shape[1] == capacity  # noqa: SLF001
+    assert extractor._k_prefix.size == capacity + 1  # noqa: SLF001
+
+
 def test_reset_lets_frames_restart_at_earlier_timestamps() -> None:
     """After reset() the first frame follows the new chunk, even before earlier frames."""
     config = _spectrum_config(rate_max=30)

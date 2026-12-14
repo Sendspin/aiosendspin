@@ -311,6 +311,11 @@ class VisualizerFeatureExtractor:
         self._pitch_last_ts_us: int | None = None
 
     @property
+    def config(self) -> StreamStartVisualizer:
+        """Stream configuration the frames are computed for."""
+        return self._config
+
+    @property
     def last_emit_ts_us(self) -> int | None:
         """Timestamp of the last periodic frame, None before the first."""
         return self._last_emit_ts_us
@@ -413,19 +418,15 @@ class VisualizerFeatureExtractor:
 
     def _append_pcm(self, raw: np.ndarray, frame_count: int) -> None:
         end = self._buf_len + frame_count
+        if end > self._buffer.shape[1] and self._buf_len > self._max_window_samples:
+            self._shift_buffer(self._buf_len - self._max_window_samples)
+            end = self._buf_len + frame_count
+        base_capacity = self._max_window_samples + _BUFFER_SLACK
         if end > self._buffer.shape[1]:
-            if self._buf_len > self._max_window_samples:
-                self._shift_buffer(self._buf_len - self._max_window_samples)
-                end = self._buf_len + frame_count
-            if end > self._buffer.shape[1]:
-                new_cap = max(self._buffer.shape[1] * 2, end)
-                grown = np.empty((self._channels, new_cap), dtype=np.float32)
-                grown[:, : self._buf_len] = self._buffer[:, : self._buf_len]
-                self._buffer = grown
-                if self._stream_k_weight:
-                    grown_prefix = np.empty(new_cap + 1, dtype=np.float64)
-                    grown_prefix[: self._buf_len + 1] = self._k_prefix[: self._buf_len + 1]
-                    self._k_prefix = grown_prefix
+            self._resize_buffer(max(self._buffer.shape[1] * 2, end))
+        elif self._buffer.shape[1] > 2 * max(end, base_capacity):
+            # Give back the room a long chunk needed, so a copy of the extractor stays small.
+            self._resize_buffer(max(end, base_capacity))
         start = self._buf_len
         frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
         np.multiply(frames.T, _PCM16_SCALE, out=self._buffer[:, start:end])
@@ -435,6 +436,15 @@ class VisualizerFeatureExtractor:
             prefix = self._k_prefix[start + 1 : end + 1]
             energy.cumsum(dtype=np.float64, out=prefix)
             prefix += self._k_prefix[start]
+
+    def _resize_buffer(self, capacity: int) -> None:
+        resized = np.empty((self._channels, capacity), dtype=np.float32)
+        resized[:, : self._buf_len] = self._buffer[:, : self._buf_len]
+        self._buffer = resized
+        if self._stream_k_weight:
+            resized_prefix = np.empty(capacity + 1, dtype=np.float64)
+            resized_prefix[: self._buf_len + 1] = self._k_prefix[: self._buf_len + 1]
+            self._k_prefix = resized_prefix
 
     def _shift_buffer(self, drop: int) -> None:
         keep = self._buf_len - drop

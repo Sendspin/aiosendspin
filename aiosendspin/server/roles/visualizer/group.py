@@ -2,14 +2,173 @@
 
 from __future__ import annotations
 
+import copy
+import weakref
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 from aiosendspin.models.visualizer import BeatAvailability, BeatTiming
 from aiosendspin.server.roles.base import GroupRole, Role
+from aiosendspin.server.roles.visualizer.features import VisualizerFeatureExtractor
+from aiosendspin.server.roles.visualizer.packing import pack_extracted_frame
 from aiosendspin.server.roles.visualizer.types import VisualizerRoleProtocol
 
 if TYPE_CHECKING:
+    import asyncio
+
+    from aiosendspin.models.types import BinaryMessageType
+    from aiosendspin.models.visualizer import StreamStartVisualizer
     from aiosendspin.server.group import SendspinGroup
+    from aiosendspin.server.roles.base import AudioChunk
+
+# The packed binaries of each extractor frame of a chunk, by frame timestamp.
+PackedFrames = list[tuple[int, list[tuple["BinaryMessageType", bytes]]]]
+
+
+@dataclass(frozen=True, slots=True)
+class _AnalyzedChunk:
+    """The packed frames of one audio chunk and the extractor's last periodic frame after it."""
+
+    timestamp_us: int
+    data: bytes
+    frames: PackedFrames
+    last_emit_ts_us: int | None
+
+
+class _SharedAnalysis:
+    """One feature extractor for the roles that feed it the same chunks from its first one."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        sample_rate: int,
+        channels: int,
+        config: StreamStartVisualizer,
+        last_emit_ts_us: int | None,
+    ) -> None:
+        self._loop = loop
+        self.config = config
+        self.start_last_emit_ts_us = last_emit_ts_us
+        self._new_extractor = partial(
+            VisualizerFeatureExtractor,
+            sample_rate=sample_rate,
+            channels=channels,
+            config=config,
+            last_emit_ts_us=last_emit_ts_us,
+        )
+        self.extractor = self._new_extractor()
+        self.feeds: weakref.WeakSet[SharedAnalysisFeed] = weakref.WeakSet()
+        # The chunks of the current delivery. The first is this analysis' chunk `_first_index`.
+        self._chunks: list[_AnalyzedChunk] = []
+        self._first_index = 0
+        # The extractor as it was before `_chunks`, kept while several roles feed it.
+        self._start: VisualizerFeatureExtractor | None = None
+
+    @property
+    def joinable(self) -> bool:
+        """Whether a role that starts now can still take every chunk this analysis got."""
+        return self._first_index == 0
+
+    @property
+    def untouched(self) -> bool:
+        """Whether this analysis has not analyzed a chunk yet."""
+        return self._first_index == 0 and not self._chunks
+
+    def analyze(self, index: int, chunk: AudioChunk) -> _AnalyzedChunk | None:
+        """Return the analysis of `chunk` as chunk `index`, None when that was another chunk."""
+        offset = index - self._first_index
+        if offset < len(self._chunks):
+            analyzed = self._chunks[offset]
+            if analyzed.data is chunk.data and analyzed.timestamp_us == chunk.timestamp_us:
+                return analyzed
+            return None
+        if not self._chunks:
+            if self._first_index and len(self.feeds) > 1:
+                self._start = copy.deepcopy(self.extractor)
+            # The push stream hands a chunk to all its roles before it returns to the loop.
+            self._loop.call_soon(self._end_delivery)
+        frames = self.extractor.process_chunk(chunk.data, chunk.timestamp_us)
+        analyzed = _AnalyzedChunk(
+            timestamp_us=chunk.timestamp_us,
+            data=chunk.data,
+            frames=[
+                (frame.timestamp_us, pack_extracted_frame(frame, self.config.types))
+                for frame in frames
+            ],
+            last_emit_ts_us=self.extractor.last_emit_ts_us,
+        )
+        self._chunks.append(analyzed)
+        return analyzed
+
+    def extractor_at(self, index: int) -> VisualizerFeatureExtractor:
+        """Return a new extractor in the state this one had before chunk `index`."""
+        if self._first_index == 0:
+            extractor = self._new_extractor()
+        else:
+            assert self._start is not None
+            extractor = copy.deepcopy(self._start)
+        for analyzed in self._chunks[: index - self._first_index]:
+            extractor.process_chunk(analyzed.data, analyzed.timestamp_us)
+        return extractor
+
+    def _end_delivery(self) -> None:
+        """Drop the delivery's chunks, after handing each role that missed one its own extractor."""
+        next_index = self._first_index + len(self._chunks)
+        for feed in list(self.feeds):
+            if feed.index < next_index:
+                feed.continue_alone(self.extractor_at(feed.index))
+                self.feeds.discard(feed)
+        self._first_index = next_index
+        self._chunks.clear()
+        self._start = None
+
+
+class SharedAnalysisFeed:
+    """One role's place in an analysis it shares with the group's other roles."""
+
+    def __init__(self, analysis: _SharedAnalysis) -> None:
+        """Start at the analysis' first chunk."""
+        self._analysis = analysis
+        self.index = 0
+        self._last_emit_ts_us = analysis.start_last_emit_ts_us
+        self._own_extractor: VisualizerFeatureExtractor | None = None
+        analysis.feeds.add(self)
+
+    @property
+    def config(self) -> StreamStartVisualizer:
+        """Stream configuration the analysis was created for."""
+        return self._analysis.config
+
+    @property
+    def last_emit_ts_us(self) -> int | None:
+        """Timestamp of the last periodic frame this role got, None before the first."""
+        return self._last_emit_ts_us
+
+    @property
+    def lookahead_us(self) -> int:
+        """How far a chunk's end runs ahead of the latest frame it can produce."""
+        return self._analysis.extractor.lookahead_us
+
+    def process_chunk(self, chunk: AudioChunk) -> PackedFrames | None:
+        """Return the next chunk's packed frames, None once the role needs its own extractor."""
+        if self._own_extractor is not None:
+            return None
+        analyzed = self._analysis.analyze(self.index, chunk)
+        if analyzed is None:
+            return None
+        self.index += 1
+        self._last_emit_ts_us = analyzed.last_emit_ts_us
+        return analyzed.frames
+
+    def continue_alone(self, extractor: VisualizerFeatureExtractor) -> None:
+        """Leave the analysis with `extractor`, which is in the state of this role's chunks."""
+        self._own_extractor = extractor
+
+    def take_extractor(self) -> VisualizerFeatureExtractor:
+        """Return an extractor that got exactly the chunks this role got."""
+        return self._own_extractor or self._analysis.extractor_at(self.index)
 
 
 class VisualizerGroupRole(GroupRole):
@@ -33,6 +192,9 @@ class VisualizerGroupRole(GroupRole):
         super().__init__(group)
         self._current_beats: list[BeatTiming] = []
         self._beat_availability: BeatAvailability = BeatAvailability.PENDING
+        # The analyses a role that starts now can join, by what their frames depend on.
+        self._joinable_analyses: weakref.WeakValueDictionary[tuple[object, ...], _SharedAnalysis]
+        self._joinable_analyses = weakref.WeakValueDictionary()
 
     @property
     def current_beats(self) -> list[BeatTiming]:
@@ -176,3 +338,34 @@ class VisualizerGroupRole(GroupRole):
             if isinstance(role, VisualizerRoleProtocol):
                 role.clear_beats()
                 role.set_beat_availability(BeatAvailability.PENDING)
+
+    def _join_shared_analysis(
+        self,
+        config: StreamStartVisualizer,
+        *,
+        sample_rate: int,
+        channels: int,
+        last_emit_ts_us: int | None,
+        cleared: bool = False,
+    ) -> SharedAnalysisFeed:
+        """Return a feed of the analysis for roles starting with this config and last frame."""
+        key = (
+            frozenset(config.types) - {"beat"},
+            config.rate_max,
+            config.spectrum,
+            sample_rate,
+            channels,
+            last_emit_ts_us,
+        )
+        analysis = self._joinable_analyses.get(key)
+        # A cleared role only shares with the roles cleared with it, not with audio from before.
+        if analysis is None or not (analysis.untouched if cleared else analysis.joinable):
+            analysis = _SharedAnalysis(
+                self._group._server.loop,  # noqa: SLF001
+                sample_rate=sample_rate,
+                channels=channels,
+                config=config,
+                last_emit_ts_us=last_emit_ts_us,
+            )
+            self._joinable_analyses[key] = analysis
+        return SharedAnalysisFeed(analysis)
