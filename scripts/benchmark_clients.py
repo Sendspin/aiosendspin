@@ -20,7 +20,9 @@ from typing import Any
 from aiohttp import ClientSession, TCPConnector
 
 from aiosendspin.client import SendspinClient
-from aiosendspin.clock import Clock
+from aiosendspin.client import client as sdk_client
+from aiosendspin.client import connection as sdk_connection
+from aiosendspin.client.models import AudioFormat as ClientAudioFormat
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import AudioCodec, PlayerCommand, Roles
 from aiosendspin.noise import (
@@ -32,11 +34,13 @@ from aiosendspin.noise import (
     psk_id_for,
 )
 from aiosendspin.server.audio import AudioFormat
-from aiosendspin.server.clock import LoopClock
-from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US, PushStream
+from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
+from aiosendspin.server.client import SendspinClient as ServerSideClient
 from aiosendspin.server.server import SendspinServer
 
 logger = logging.getLogger(__name__)
+
+_DRAIN_S = 0.5
 
 
 def _parse_args(argv: Iterable[str]) -> argparse.Namespace:
@@ -119,13 +123,18 @@ def _parse_args(argv: Iterable[str]) -> argparse.Namespace:
         default="pcm",
         help="Audio codec for clients to request",
     )
-    parser.add_argument(
-        "--opus-bitrate",
-        type=int,
-        default=32000,
-        help="Opus bitrate in bps (e.g., 6000 for 6kbps, 32000 for 32kbps)",
-    )
     return parser.parse_args(argv)
+
+
+def _allow_codec_in_sdk(codec: AudioCodec) -> None:
+    """Let SDK clients request a codec they cannot decode, since the benchmark never decodes."""
+    for module in (sdk_client, sdk_connection):
+        # Private SDK name, so fail loudly instead of connecting no clients if it changes.
+        current = getattr(module, "DECODABLE_CODECS", None)
+        if not isinstance(current, tuple):
+            raise RuntimeError(f"{module.__name__}.DECODABLE_CODECS is gone, update the benchmark")
+        if codec not in current:
+            module.DECODABLE_CODECS = (*current, codec)
 
 
 def _make_player_support(
@@ -133,25 +142,15 @@ def _make_player_support(
     channels: int,
     bit_depth: int,
     codec: str = "pcm",
-    opus_bitrate: int = 32000,
 ) -> ClientHelloPlayerSupport:
-    codec_enum = {
-        "pcm": AudioCodec.PCM,
-        "opus": AudioCodec.OPUS,
-        "flac": AudioCodec.FLAC,
-    }[codec]
-
+    codec_enum = AudioCodec(codec)
+    _allow_codec_in_sdk(codec_enum)
     fmt = SupportedAudioFormat(
         codec=codec_enum,
         channels=channels,
         sample_rate=sample_rate,
         bit_depth=bit_depth,
     )
-
-    # Add codec-specific options
-    if codec == "opus":
-        fmt.options = {"bitrate": str(opus_bitrate)}
-
     return ClientHelloPlayerSupport(
         supported_formats=[fmt],
         buffer_capacity=512 * 1024,
@@ -176,7 +175,6 @@ async def _make_server(
     index: int,
     name: str,
     client_count: int,
-    clock: Clock | None = None,
 ) -> SendspinServer:
     """Create a server already paired with benchmark clients 0 to client_count - 1."""
     store = InMemoryServerPairingStore()
@@ -190,7 +188,7 @@ async def _make_server(
                 pair_methods=[],
             )
         )
-    return SendspinServer(loop, _server_identity(index), name, pairing_store=store, clock=clock)
+    return SendspinServer(loop, _server_identity(index), name, pairing_store=store)
 
 
 def _make_audio_format(sample_rate: int, channels: int, bit_depth: int) -> AudioFormat:
@@ -216,6 +214,12 @@ class AudioStats:
     last_ts_us: int | None = None
     last_duration_us: int | None = None
     first_ts_us: int | None = None
+
+    @property
+    def covered_us(self) -> int:
+        if self.first_ts_us is None or self.last_ts_us is None:
+            return 0
+        return self.last_ts_us + (self.last_duration_us or 0) - self.first_ts_us
 
 
 @dataclass(slots=True)
@@ -279,6 +283,11 @@ class ServerCheckClients:
 @dataclass
 class ServerStart:
     initial_play_start_us: int
+
+
+@dataclass
+class ServerStop:
+    """Command for server to close after client workers reported their stats."""
 
 
 @dataclass
@@ -389,13 +398,12 @@ async def _connect_clients(
     bit_depth: int,
     start_index: int = 0,
     codec: str = "pcm",
-    opus_bitrate: int = 32000,
     server_count: int = 1,
 ) -> tuple[list[SendspinClient], dict[str, AudioStats]]:
     # Normalize urls to a list for round-robin distribution
     urls = [url] if isinstance(url, str) else url
 
-    player_support = _make_player_support(sample_rate, channels, bit_depth, codec, opus_bitrate)
+    player_support = _make_player_support(sample_rate, channels, bit_depth, codec)
     server_ids = [_server_identity(i).peer_id for i in range(server_count)]
 
     semaphore = asyncio.Semaphore(max_in_flight)
@@ -415,19 +423,11 @@ async def _connect_clients(
             await pairing_store.store_record(
                 ClientPairingRecord(psk_id=psk_id_for(psk), psk=psk, server_id=server_id)
             )
-        client = SendspinClient(
-            _client_identity(start_index + index),
-            client_id,
-            [Roles.PLAYER],
-            pairing_store=pairing_store,
-            player_support=player_support,
-            session=session,
-        )
         stats = AudioStats()
         audio_stats[client_id] = stats
 
         def _on_audio_chunk(
-            timestamp_us: int, payload: bytes, fmt: object, _send_ahead: int
+            timestamp_us: int, payload: bytes, fmt: ClientAudioFormat, _send_ahead: int
         ) -> None:
             stats.chunks += 1
             stats.bytes += len(payload)
@@ -436,16 +436,18 @@ async def _connect_clients(
             if not payload:
                 stats.empty_chunks += 1
                 return
-            fmt_channels = getattr(fmt, "channels", channels)
-            fmt_bit_depth = getattr(fmt, "bit_depth", bit_depth)
-            fmt_sample_rate = getattr(fmt, "sample_rate", sample_rate)
-            frame_size = fmt_channels * (fmt_bit_depth // 8)
-            if frame_size == 0 or len(payload) % frame_size != 0:
-                stats.bad_sizes += 1
-                return
-
-            frames = len(payload) // frame_size
-            duration_us = round(frames * 1_000_000 / fmt_sample_rate)
+            duration_us = stats.last_duration_us
+            if fmt.codec is AudioCodec.PCM:
+                pcm = fmt.pcm_format
+                frame_size = pcm.channels * (pcm.bit_depth // 8)
+                if len(payload) % frame_size != 0:
+                    stats.bad_sizes += 1
+                    return
+                duration_us = round(len(payload) // frame_size * 1_000_000 / pcm.sample_rate)
+            elif stats.last_ts_us is not None and stats.last_duration_us is None:
+                # Compressed frames carry no duration, so take the first timestamp step.
+                duration_us = timestamp_us - stats.last_ts_us
+                stats.last_duration_us = duration_us
             if stats.last_ts_us is not None:
                 if timestamp_us <= stats.last_ts_us:
                     stats.out_of_order += 1
@@ -459,6 +461,14 @@ async def _connect_clients(
             stats.last_ts_us = timestamp_us
             stats.last_duration_us = duration_us
 
+        client = SendspinClient(
+            _client_identity(start_index + index),
+            client_id,
+            [Roles.PLAYER],
+            pairing_store=pairing_store,
+            player_support=player_support,
+            session=session,
+        )
         client.add_audio_chunk_listener(_on_audio_chunk)
         async with semaphore:
             try:
@@ -503,9 +513,29 @@ async def _connect_clients(
             clients.append(result)
         else:
             failures += 1
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                logger.error("Client setup failed", exc_info=result)
 
     logger.warning("Connected %d/%d clients (%d failures)", len(clients), count, failures)
     return clients, audio_stats
+
+
+async def _wait_until_available(
+    server: SendspinServer, expected: int, timeout_s: float = 10.0
+) -> list[ServerSideClient]:
+    """Wait until expected clients are connected and synced, so none misses the stream start."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        connected = server.connected_clients
+        available = [c for c in connected if c.available]
+        if len(available) >= expected and len(available) == len(connected):
+            return available
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "CHECK: %d/%d clients available after %.0fs", len(available), expected, timeout_s
+            )
+            return available
+        await asyncio.sleep(0.05)
 
 
 async def _group_clients(server: SendspinServer, clients: list[SendspinClient]) -> None:
@@ -611,17 +641,17 @@ async def _run_stream(
         if sleep_for > 0:
             await asyncio.sleep(sleep_for)
 
+    await stream.flush_audio()
+    # stop() discards audio still queued for clients, so let the flushed tail go out.
+    await asyncio.sleep(_DRAIN_S)
     stream.stop()
     audio_played_s = chunks_sent * chunk_ms / 1000.0
     logger.warning("Streamed %.1fs of audio (%d chunks)", audio_played_s, chunks_sent)
     _log_sync_stats(_collect_sync_stats(clients))
-    # Server splits into 25ms frames, so expected frames = chunks * (chunk_ms / 25)
-    frame_duration_ms = 25
-    expected_frames = chunks_sent * (chunk_ms // frame_duration_ms)
-    _log_audio_stats(audio_stats, expected_frames)
+    _log_audio_stats(audio_stats, chunks_sent * chunk_ms * 1000)
 
 
-def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_chunks: int) -> None:
+def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_us: int) -> None:
     if not audio_stats:
         logger.warning("CHECK streaming: audio stats n=0")
         return
@@ -629,8 +659,8 @@ def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_chunks: int) -
     totals = AudioStats()
     complete_clients = 0
     incomplete_clients = 0
-    min_chunks = expected_chunks
-    max_chunks = 0
+    min_covered_us = expected_us
+    max_covered_us = 0
     anomalous_clients: list[tuple[str, int]] = []
 
     for client_id, stats in audio_stats.items():
@@ -643,16 +673,14 @@ def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_chunks: int) -
         totals.gap_us_total += stats.gap_us_total
         totals.gap_us_max = max(totals.gap_us_max, stats.gap_us_max)
 
-        min_chunks = min(min_chunks, stats.chunks)
-        max_chunks = max(max_chunks, stats.chunks)
-        if stats.chunks >= expected_chunks:
+        covered_us = stats.covered_us
+        min_covered_us = min(min_covered_us, covered_us)
+        max_covered_us = max(max_covered_us, covered_us)
+        if covered_us >= expected_us:
             complete_clients += 1
         else:
             incomplete_clients += 1
-
-        # Track clients with unexpected chunk counts
-        if stats.chunks != expected_chunks:
-            anomalous_clients.append((client_id, stats.chunks))
+            anomalous_clients.append((client_id, covered_us // 1000))
 
     avg_gap = 0
     if totals.gaps:
@@ -669,13 +697,13 @@ def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_chunks: int) -
         prefix = "CHECK"
 
     logger.warning(
-        "%s streaming: %d/%d clients received all %d chunks (min=%d max=%d)",
+        "%s streaming: %d/%d clients received all %d ms of audio (min=%d max=%d)",
         prefix,
         complete_clients,
         len(audio_stats),
-        expected_chunks,
-        min_chunks,
-        max_chunks,
+        expected_us // 1000,
+        min_covered_us // 1000,
+        max_covered_us // 1000,
     )
     logger.warning(
         "%s streaming: audio stats chunks=%d bytes=%d empty=%d bad_sizes=%d "
@@ -695,10 +723,10 @@ def _log_audio_stats(audio_stats: dict[str, AudioStats], expected_chunks: int) -
         # Show first 5 anomalous clients for debugging
         sample = anomalous_clients[:5]
         logger.warning(
-            "CHECK: %d clients have unexpected chunk counts (showing %d): %s",
+            "CHECK: %d clients received less audio (showing %d, in ms): %s",
             len(anomalous_clients),
             len(sample),
-            ", ".join(f"{cid}={chunks}" for cid, chunks in sample),
+            ", ".join(f"{cid}={covered_ms}" for cid, covered_ms in sample),
         )
 
 
@@ -750,7 +778,6 @@ def _worker_main(
     stop_event: mp.Event,  # type: ignore[type-arg]
     log_level: str,
     codec: str = "pcm",
-    opus_bitrate: int = 32000,
 ) -> None:
     """Worker process entry point."""
     asyncio.run(
@@ -770,7 +797,6 @@ def _worker_main(
             stop_event=stop_event,
             log_level=log_level,
             codec=codec,
-            opus_bitrate=opus_bitrate,
         )
     )
 
@@ -792,7 +818,6 @@ async def _worker_async(
     stop_event: mp.Event,  # type: ignore[type-arg]
     log_level: str,
     codec: str = "pcm",
-    opus_bitrate: int = 32000,
 ) -> None:
     """Worker process async logic."""
     logging.basicConfig(
@@ -827,7 +852,6 @@ async def _worker_async(
             bit_depth=bit_depth,
             start_index=start_index,
             codec=codec,
-            opus_bitrate=opus_bitrate,
             server_count=len(url_list),
         )
 
@@ -866,6 +890,7 @@ async def _worker_async(
 async def _run_stream_server_only(
     *,
     server: SendspinServer,
+    expected_clients: int,
     duration_s: int,
     chunk_ms: int,
     sample_rate: int,
@@ -873,7 +898,7 @@ async def _run_stream_server_only(
     bit_depth: int,
 ) -> int:
     """Stream audio using server-side client references only (for multiprocess mode)."""
-    connected = list(server.connected_clients)
+    connected = await _wait_until_available(server, expected_clients)
     if not connected:
         logger.warning("No connected clients on server")
         return 0
@@ -918,79 +943,10 @@ async def _run_stream_server_only(
         if sleep_for > 0:
             await asyncio.sleep(sleep_for)
 
+    await stream.flush_audio()
+    # stop() discards audio still queued for clients, so let the flushed tail go out.
+    await asyncio.sleep(_DRAIN_S)
     stream.stop()
-    audio_played_s = chunks_sent * chunk_ms / 1000.0
-    logger.warning("Streamed %.1fs of audio (%d chunks)", audio_played_s, chunks_sent)
-    return chunks_sent
-
-
-async def _run_stream_multi_server(
-    *,
-    servers: list[SendspinServer],
-    streams: list[PushStream],
-    clock: LoopClock,
-    duration_s: int,
-    chunk_ms: int,
-    sample_rate: int,
-    channels: int,
-    bit_depth: int,
-) -> int:
-    """Stream audio to multiple servers with synchronized timestamps."""
-    total_clients = sum(len(list(s.connected_clients)) for s in servers)
-    if total_clients == 0:
-        logger.warning("No connected clients across any server")
-        return 0
-
-    fmt = _make_audio_format(sample_rate, channels, bit_depth)
-    chunk = _make_silence_chunk(fmt, chunk_ms)
-
-    # Calculate chunk duration for timestamp advancement
-    bytes_per_sample = bit_depth // 8
-    frame_stride = bytes_per_sample * channels
-    sample_count = len(chunk) // frame_stride
-    chunk_duration_us = int(sample_count * 1_000_000 / sample_rate)
-
-    # Calculate first timestamp ONCE at stream start
-    play_start_us = clock.now_us() + DEFAULT_INITIAL_DELAY_US
-
-    start = time.monotonic()
-    next_tick = start
-    chunks_sent = 0
-
-    logger.warning(
-        "ALL GOOD streaming: starting %ds with %dms chunks @ %dHz %dch %dbit "
-        "(%d clients across %d servers)",
-        duration_s,
-        chunk_ms,
-        sample_rate,
-        channels,
-        bit_depth,
-        total_clients,
-        len(servers),
-    )
-
-    while True:
-        now = time.monotonic()
-        if now - start >= duration_s:
-            break
-
-        # Send to ALL servers with SAME timestamp
-        for stream in streams:
-            stream.prepare_audio(chunk, fmt)
-            await stream.commit_audio(play_start_us=play_start_us)
-
-        # Advance timestamp for next chunk
-        play_start_us += chunk_duration_us
-        chunks_sent += 1
-
-        next_tick += chunk_ms / 1000.0
-        sleep_for = next_tick - time.monotonic()
-        if sleep_for > 0:
-            await asyncio.sleep(sleep_for)
-
-    for stream in streams:
-        stream.stop()
-
     audio_played_s = chunks_sent * chunk_ms / 1000.0
     logger.warning("Streamed %.1fs of audio (%d chunks)", audio_played_s, chunks_sent)
     return chunks_sent
@@ -998,10 +954,10 @@ async def _run_stream_multi_server(
 
 def _aggregate_audio_stats(
     all_audio_stats: dict[str, AudioStats],
-    expected_chunks: int,
+    expected_us: int,
 ) -> None:
     """Log aggregated audio stats from all workers."""
-    _log_audio_stats(all_audio_stats, expected_chunks)
+    _log_audio_stats(all_audio_stats, expected_us)
 
 
 def _aggregate_sync_stats(all_sync_stats: list[SyncStats]) -> None:
@@ -1070,7 +1026,6 @@ async def _main_async_multiprocess(args: argparse.Namespace) -> int:
                     stop_event,
                     args.log_level,
                     args.codec,
-                    args.opus_bitrate,
                 ),
             )
             p.start()
@@ -1111,6 +1066,7 @@ async def _main_async_multiprocess(args: argparse.Namespace) -> int:
         # Stream audio using server-side references
         chunks_sent = await _run_stream_server_only(
             server=server,
+            expected_clients=total_connected,
             duration_s=args.duration_s,
             chunk_ms=args.chunk_ms,
             sample_rate=args.sample_rate,
@@ -1151,11 +1107,8 @@ async def _main_async_multiprocess(args: argparse.Namespace) -> int:
                 logger.warning("Timeout waiting for worker stats, continuing...")
                 break
 
-        # Log aggregated stats
-        frame_duration_ms = 25
-        expected_frames = chunks_sent * (args.chunk_ms // frame_duration_ms)
         _aggregate_sync_stats(all_sync_stats)
-        _aggregate_audio_stats(all_audio_stats, expected_frames)
+        _aggregate_audio_stats(all_audio_stats, chunks_sent * args.chunk_ms * 1000)
 
     finally:
         # Cleanup: terminate any hanging processes
@@ -1257,7 +1210,7 @@ async def _server_process_async(
             )
             return
 
-        connected = list(server.connected_clients)
+        connected = await _wait_until_available(server, 1)
         if not connected:
             status_queue.put(ServerError(server_id=server_id, error="No clients connected"))
             return
@@ -1314,9 +1267,15 @@ async def _server_process_async(
             if sleep_for > 0:
                 await asyncio.sleep(sleep_for)
 
+        await stream.flush_audio()
+        # stop() discards audio still queued for clients, so let the flushed tail go out.
+        await asyncio.sleep(_DRAIN_S)
         stream.stop()
         slogger.warning("Streaming complete: %d chunks sent", chunks_sent)
         status_queue.put(ServerDone(server_id=server_id, chunks_sent=chunks_sent))
+
+        # Clients report sync stats only while connected, so close after they sent them.
+        await loop.run_in_executor(None, command_queue.get)
 
     except Exception as e:
         slogger.exception("Server process error")
@@ -1432,7 +1391,6 @@ async def _main_async_distributed(args: argparse.Namespace) -> int:
                     client_stop_event,
                     args.log_level,
                     args.codec,
-                    args.opus_bitrate,
                 ),
             )
             p.start()
@@ -1575,12 +1533,14 @@ async def _main_async_distributed(args: argparse.Namespace) -> int:
 
         # Log aggregated stats
         avg_chunks = total_chunks_sent // args.servers if args.servers > 0 else 0
-        frame_duration_ms = 25
-        expected_frames = avg_chunks * (args.chunk_ms // frame_duration_ms)
-
         _aggregate_sync_stats(all_sync_stats)
-        _aggregate_audio_stats(all_audio_stats, expected_frames)
+        _aggregate_audio_stats(all_audio_stats, avg_chunks * args.chunk_ms * 1000)
         _verify_cross_server_sync(all_audio_stats, args.servers)
+
+        for cmd_queue in server_command_queues:
+            cmd_queue.put(ServerStop())
+        for p in server_processes:
+            await loop.run_in_executor(None, p.join, 10.0)
 
     finally:
         # Cleanup: terminate any hanging processes
@@ -1589,133 +1549,6 @@ async def _main_async_distributed(args: argparse.Namespace) -> int:
                 p.terminate()
         for p in server_processes + client_processes:
             p.join(timeout=5.0)
-
-    return 0
-
-
-async def _main_async_multi_server(args: argparse.Namespace) -> int:
-    """Run benchmark with multiple server instances sharing a clock (single process)."""
-    loop = asyncio.get_running_loop()
-    shared_clock = LoopClock(loop)
-
-    servers: list[SendspinServer] = []
-    streams: list[PushStream] = []
-    clients: list[SendspinClient] = []
-    audio_stats: dict[str, AudioStats] = {}
-    session: ClientSession | None = None
-    started_count = 0
-
-    try:
-        # Create and start multiple servers with shared clock
-        for i in range(args.servers):
-            port = args.base_port + i
-            server = await _make_server(loop, i, f"bench-{i}", args.clients, shared_clock)
-            await server.start_server(
-                port=port,
-                host=args.host,
-                advertise_addresses=[],
-                discover_clients=False,
-            )
-            servers.append(server)
-            started_count += 1
-
-        # Build URLs for round-robin client distribution
-        urls = [
-            f"ws://{args.host}:{args.base_port + i}{SendspinServer.API_PATH}"
-            for i in range(args.servers)
-        ]
-
-        connector = TCPConnector(limit=0, limit_per_host=0, ttl_dns_cache=0)
-        session = ClientSession(connector=connector)
-
-        # Distribute clients round-robin across servers
-        logger.warning(
-            "Connecting %d clients across %d servers (ports %d-%d)",
-            args.clients,
-            args.servers,
-            args.base_port,
-            args.base_port + args.servers - 1,
-        )
-
-        # Connect clients to each server
-        clients_per_server = args.clients // args.servers
-        remainder = args.clients % args.servers
-
-        for i, url in enumerate(urls):
-            count = clients_per_server + (1 if i < remainder else 0)
-            if count == 0:
-                continue
-            start_index = sum(clients_per_server + (1 if j < remainder else 0) for j in range(i))
-            server_clients, server_audio_stats = await _connect_clients(
-                url=url,
-                count=count,
-                ramp_rate=args.ramp_rate,
-                max_in_flight=args.max_in_flight,
-                connect_timeout_s=args.connect_timeout_s,
-                connect_phase_timeout_s=args.connect_phase_timeout_s,
-                session=session,
-                sample_rate=args.sample_rate,
-                channels=args.channels,
-                bit_depth=args.bit_depth,
-                start_index=start_index,
-                codec=args.codec,
-                opus_bitrate=args.opus_bitrate,
-                server_count=args.servers,
-            )
-            clients.extend(server_clients)
-            audio_stats.update(server_audio_stats)
-
-        # Group clients on each server and collect streams
-        for server in servers:
-            connected = list(server.connected_clients)
-            if not connected:
-                continue
-            leader = connected[0]
-            group = leader.group
-            for client in connected[1:]:
-                if client.group != group:
-                    await group.add_client(client)
-            stream = group.start_stream()
-            streams.append(stream)
-
-        if not streams:
-            logger.warning("No streams created (no clients connected)")
-            return 1
-
-        # Stream with synchronized timestamps
-        chunks_sent = await _run_stream_multi_server(
-            servers=servers,
-            streams=streams,
-            clock=shared_clock,
-            duration_s=args.duration_s,
-            chunk_ms=args.chunk_ms,
-            sample_rate=args.sample_rate,
-            channels=args.channels,
-            bit_depth=args.bit_depth,
-        )
-
-        # Collect and log stats
-        _log_sync_stats(_collect_sync_stats(clients))
-        frame_duration_ms = 25
-        expected_frames = chunks_sent * (args.chunk_ms // frame_duration_ms)
-        _log_audio_stats(audio_stats, expected_frames)
-        _verify_cross_server_sync(audio_stats, args.servers)
-
-    finally:
-        for client in clients:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
-        if session is not None:
-            with contextlib.suppress(Exception):
-                await session.close()
-        for i, server in enumerate(servers):
-            if i < started_count:
-                with contextlib.suppress(Exception):
-                    await server.close()
-            else:
-                with contextlib.suppress(Exception):
-                    if server._owns_session and not server._client_session.closed:  # noqa: SLF001
-                        await server._client_session.close()  # noqa: SLF001
 
     return 0
 
@@ -1768,8 +1601,8 @@ async def _main_async(argv: Iterable[str]) -> int:
             channels=args.channels,
             bit_depth=args.bit_depth,
             codec=args.codec,
-            opus_bitrate=args.opus_bitrate,
         )
+        await _wait_until_available(server, len(clients))
         await _group_clients(server, clients)
         await _run_stream(
             server=server,
