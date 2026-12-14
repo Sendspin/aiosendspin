@@ -3600,6 +3600,40 @@ async def test_historical_audio_raises_after_historical_commit_on_channel() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interrupt", "after_chunk"),
+    [(PushStream.clear, 1), (PushStream.clear, 2), (PushStream.stop, 1)],
+)
+async def test_interrupt_historical_injection(
+    interrupt: Callable[[PushStream], None], after_chunk: int
+) -> None:
+    """A clear or stop during the yield after a chunk must discard the remaining history."""
+    loop = asyncio.get_running_loop()
+
+    class InterruptingRole(_DummyRole):
+        def on_audio_chunk(self, chunk: AudioChunk) -> None:
+            super().on_audio_chunk(chunk)
+            if len(self.received) == after_chunk:
+                loop.call_soon(interrupt, stream)
+
+    role = InterruptingRole(AudioRequirements(sample_rate=48000, bit_depth=16, channels=2))
+    group = _DummyGroup(clients=[_DummyClient([role])])
+    stream = PushStream(loop=loop, clock=ManualClock(), group=group)
+    stream.prepare_historical_audio(_tone(1), _FORMAT_48K)
+    stream.prepare_historical_audio(_tone(2), _FORMAT_48K)
+
+    timestamp = await stream.commit_audio()
+
+    assert len(role.received) == after_chunk
+    assert not stream.get_cached_pcm_chunks()
+    if interrupt is PushStream.clear:
+        assert timestamp == DEFAULT_INITIAL_DELAY_US
+        stream.prepare_historical_audio(_tone(3), _FORMAT_48K)
+    else:
+        assert timestamp == role.received[0].timestamp_us + role.received[0].duration_us
+
+
+@pytest.mark.asyncio
 async def test_historical_audio_respects_explicit_start_time() -> None:
     """Historical audio can be anchored to an explicit start timestamp."""
     group = _DummyGroup(clients=[])
