@@ -113,9 +113,11 @@ class ArtworkGroupRole(GroupRole):
             current = state.current(now_us)
             scheduled = state.pending
             scheduled_us = state.pending_timestamp_us
-            await self._encode_and_send(role, current, channel, channel_config, now_us)
+            await self._encode_and_send(role, current, channel, channel_config, now_us, replay=True)
             if scheduled_us is not None:
-                await self._encode_and_send(role, scheduled, channel, channel_config, scheduled_us)
+                await self._encode_and_send(
+                    role, scheduled, channel, channel_config, scheduled_us, replay=True
+                )
 
     async def _send_artwork_to_role_channel(
         self,
@@ -152,11 +154,14 @@ class ArtworkGroupRole(GroupRole):
         channel: int,
         channel_config: ArtworkChannel,
         timestamp_us: int,
+        *,
+        replay: bool = False,
     ) -> None:
         """Encode `image` for the channel and send it, or clear the channel for None."""
         try:
             if image is None:
-                role.send_artwork_cleared(channel, timestamp_us)
+                if replay or self._is_member(role):
+                    role.send_artwork_cleared(channel, timestamp_us)
                 return
             waiter = (role, channel, channel_config)
             encode = self._join_encode(image, waiter)
@@ -168,7 +173,8 @@ class ArtworkGroupRole(GroupRole):
                 # Skipped, failed or reconfigured while encoding. A new configuration triggers its
                 # own send.
                 return
-            role.send_artwork(channel, img_data, timestamp_us)
+            if replay or self._is_member(role):
+                role.send_artwork(channel, img_data, timestamp_us)
         except Exception:
             logger.exception("Failed to send artwork update")
 
@@ -355,12 +361,15 @@ class ArtworkGroupRole(GroupRole):
     ) -> None:
         """Cancel the channel's scheduled image, re-sending the current one where required."""
         async with self._send_lock(role, channel):
-            if not role.cancel_scheduled_artwork(channel):
+            if self._is_member(role) and not role.cancel_scheduled_artwork(channel):
                 await self._encode_and_send(role, current, channel, channel_config, timestamp_us)
 
     def _current_artwork(self, source: ArtworkSource) -> Image.Image | None:
         state = self._artwork.get(source)
         return None if state is None else state.current(self._now_us())
+
+    def _is_member(self, role: object) -> bool:
+        return role in self._members
 
     def _member_channels(
         self, source: ArtworkSource

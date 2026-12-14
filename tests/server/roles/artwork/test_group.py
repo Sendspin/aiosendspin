@@ -21,6 +21,7 @@ from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.roles.artwork.events import ArtworkClearedEvent, ArtworkUpdatedEvent
 from aiosendspin.server.roles.artwork.group import ArtworkGroupRole, _encode_slots
 from aiosendspin.server.roles.artwork.v1 import ArtworkV1Role
+from aiosendspin.util import create_task
 
 
 def _make_group_stub() -> MagicMock:
@@ -144,12 +145,19 @@ def _image(red: int) -> Image.Image:
     return Image.new("RGB", (2, 2), (red, 0, 0))
 
 
-def _gate_encoding(agr: ArtworkGroupRole, monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+def _gate_encoding(
+    agr: ArtworkGroupRole,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    started: threading.Event | None = None,
+) -> threading.Event:
     """Hold every image encode until the returned event is set."""
     release = threading.Event()
     encode = agr._process_and_encode_image  # noqa: SLF001
 
     def _gated(*args: Any) -> bytes:
+        if started is not None:
+            started.set()
         release.wait(5)
         return encode(*args)
 
@@ -270,6 +278,57 @@ async def test_warm_reconnect_replay_waits_for_send_in_progress(
     await _settle()
 
     assert member.sent == [(1, 1_000_000), (2, 1_500_000), (1, 1_000_000), (2, 1_500_000)]
+
+
+@pytest.mark.asyncio
+async def test_direct_update_skips_a_member_that_moved_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the display that stayed gets the shared image after the new group's replay."""
+    old = ArtworkGroupRole(_make_group_stub())
+    new = ArtworkGroupRole(_make_group_stub())
+    await new.set_album_artwork(_image(200))
+    moving, staying = _Member(), _Member()
+    for member in (moving, staying):
+        old.subscribe(member)  # type: ignore[arg-type]
+    started = threading.Event()
+    release = _gate_encoding(old, monkeypatch, started=started)
+
+    send = asyncio.create_task(old.set_album_artwork(_image(10)))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        old.unsubscribe(moving)  # type: ignore[arg-type]
+        new.subscribe(moving)  # type: ignore[arg-type]
+        await new._replay_tasks[moving][0]  # noqa: SLF001
+    finally:
+        release.set()
+        await send
+
+    assert staying.sent == [(None, 123_456), (10, 123_456)]
+    assert moving.sent == [(None, 123_456), (200, 123_456)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["clear", "cancel"])
+async def test_member_leave_skips_queued_artwork_changes(operation: str) -> None:
+    """A queued clear or cancellation cannot discard artwork from the next group."""
+    old = ArtworkGroupRole(_make_group_stub())
+    member = _Member()
+    old.subscribe(member)  # type: ignore[arg-type]
+    await old.set_album_artwork(_image(10), timestamp_us=1_500_000)
+    member.sent.clear()
+
+    async with old._send_lock(member, 0):  # noqa: SLF001
+        if operation == "clear":
+            update = create_task(old.set_album_artwork(None))
+        else:
+            update = create_task(old.cancel_scheduled(ArtworkSource.ALBUM))
+        # Let the per-channel send reach the lock before the member leaves.
+        await asyncio.sleep(0)
+        old.unsubscribe(member)  # type: ignore[arg-type]
+    await update
+
+    assert member.sent == []
 
 
 @pytest.mark.asyncio
