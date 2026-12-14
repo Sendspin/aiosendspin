@@ -1603,16 +1603,18 @@ class PushStream:
             return
         if self._pending_join_roles:
             # The first joiner sets how far back the shared replay can go.
-            pending = sorted(
-                self._pending_join_roles,
-                key=lambda role: self._role_send_ahead_us(role, include_hold_back=False),
-            )
-            for role in pending:
+            for role in sorted(self._pending_join_roles, key=self._deferred_join_order):
                 self._do_role_join(role)
         for waiter in self._idle_waiters:
             if not waiter.done():
                 waiter.set_result(None)
         self._idle_waiters.clear()
+
+    def _deferred_join_order(self, role: Role) -> tuple[int, int]:
+        req = role.get_audio_requirements()
+        if req is None:
+            return (0, 0)
+        return self._catchup_timestamps(role, req.channel_id or MAIN_CHANNEL, req.transformer)
 
     def _resolve_channel_play_start(
         self,

@@ -1961,6 +1961,49 @@ async def test_join_during_commit_after_same_format_leave_gets_the_whole_replay(
 
 
 @pytest.mark.asyncio
+async def test_deferred_format_change_and_fresh_join_share_replay_from_the_earlier_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The switching player resumes at its old tail while the new player gets the backlog."""
+    switching = _make_role(required_lead_time_us=100_000)
+    group = _DummyGroup(clients=[_DummyClient([switching])])
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    for start_us in range(100_000, 5_000_000, 100_000):
+        stream.prepare_audio(bytes(19200), fmt)
+        await stream.commit_audio(play_start_us=start_us)
+
+    last = switching.received[-1]
+    resume_at_us = last.timestamp_us + last.duration_us
+    switching.received.clear()
+    old_req = switching.get_audio_requirements()
+    assert old_req is not None
+    req = replace(
+        old_req,
+        transformer=PcmPassthrough(
+            sample_rate=48000, bit_depth=16, channels=2, chunk_duration_us=25_000
+        ),
+    )
+    joiner = _DummyRole(req, required_lead_time_us=200_000)
+    resample = stream._resample_for_roles  # noqa: SLF001
+
+    async def resample_with_joins(*args: Any, **kwargs: Any) -> Any:
+        switching._requirements = req  # noqa: SLF001
+        stream.on_role_format_changed(switching, resume_at_us=resume_at_us)  # type: ignore[arg-type]
+        group.clients.append(_DummyClient([joiner]))
+        stream.on_role_join(joiner)  # type: ignore[arg-type]
+        return await resample(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_resample_for_roles", resample_with_joins)
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+    await _drain_catchup_tasks(stream)
+
+    assert [c.timestamp_us for c in joiner.received] == list(range(200_000, 5_025_000, 25_000))
+    assert [c.timestamp_us for c in switching.received] == [5_000_000]
+
+
+@pytest.mark.asyncio
 async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> None:
     """stop() resets a catch-up's encoder after the chunk in progress and never encodes again."""
     transformer = _CountingBlockingTransformer()
