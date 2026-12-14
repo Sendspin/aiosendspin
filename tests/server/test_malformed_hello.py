@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.models.core import ClientGoodbyeMessage, ClientGoodbyePayload
@@ -47,9 +47,9 @@ async def test_malformed_client_hello_log_is_bounded(caplog: pytest.LogCaptureFi
         _DummyServer(loop=loop, clock=LoopClock(loop)), wsock_client=MagicMock()
     )
     conn.disconnect = AsyncMock()  # type: ignore[method-assign]
-    hello = orjson.dumps(
+    hello = json.dumps(
         {"type": "client/hello", "payload": {"client_id": "c", "name": ["A" * 100_000]}}
-    ).decode()
+    )
 
     with caplog.at_level(logging.ERROR):
         assert await conn._ingest_client_hello(hello) is False  # noqa: SLF001

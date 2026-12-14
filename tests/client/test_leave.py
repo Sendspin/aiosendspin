@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.client.client import SendspinClient
@@ -33,7 +33,7 @@ async def test_send_leave_sends_client_leave() -> None:
 
     await conn.send_leave()
 
-    assert [orjson.loads(message) for message in sent] == [{"type": "client/leave", "payload": {}}]
+    assert [json.loads(message) for message in sent] == [{"type": "client/leave", "payload": {}}]
     assert conn._reported_available is available_before  # noqa: SLF001
 
 

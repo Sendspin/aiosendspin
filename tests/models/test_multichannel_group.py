@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 
-import orjson
 import pytest
 
 from aiosendspin.models.player import (
@@ -51,7 +51,7 @@ def test_speaker_channel_is_sent_as_its_name() -> None:
     """A SpeakerChannel member serializes as the plain channel name."""
     speaker = MultichannelSpeaker(channel=SpeakerChannel.LFE)
 
-    assert orjson.loads(speaker.to_json()) == {"channel": "lfe"}
+    assert json.loads(speaker.to_json()) == {"channel": "lfe"}
 
 
 def test_set_multichannel_group_command_carries_the_group() -> None:

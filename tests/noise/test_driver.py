@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import orjson
 import pytest
 from aiohttp import WSMessage, WSMsgType
 
@@ -294,7 +294,7 @@ def _padded_b64url(data: bytes) -> str:
 
 
 def _client_init(**payload: object) -> str:
-    return orjson.dumps({"type": "client/init", "payload": payload}).decode()
+    return json.dumps({"type": "client/init", "payload": payload})
 
 
 _MALFORMED = ServerErrorReason.MALFORMED
@@ -393,7 +393,7 @@ async def test_server_rejects_client_init_with_server_error(
     assert server_ws.sent == [
         ServerErrorMessage(payload=ServerErrorPayload(reason=reason)).to_json(),
     ]
-    assert orjson.loads(server_ws.sent[0]) == {
+    assert json.loads(server_ws.sent[0]) == {
         "type": "server/error",
         "payload": {"reason": reason.value},
     }
@@ -925,7 +925,7 @@ def _send_server_init_version(
 ) -> Callable[[FakeWebSocket, Identity], Awaitable[None]]:
     async def send(server_ws: FakeWebSocket, server_id: Identity) -> None:
         payload = {"server_id": server_id.peer_id, "version": version}
-        await server_ws.send_str(orjson.dumps({"type": "server/init", "payload": payload}).decode())
+        await server_ws.send_str(json.dumps({"type": "server/init", "payload": payload}))
 
     return send
 
@@ -1035,7 +1035,7 @@ async def test_client_raises_init_rejected_on_server_error(
     """A server/error in place of server/init aborts the client with its reason."""
     server_ws, client_ws = make_ws_pair()
     await server_ws.send_str(
-        orjson.dumps({"type": "server/error", "payload": {"reason": raw_reason}}).decode()
+        json.dumps({"type": "server/error", "payload": {"reason": raw_reason}})
     )
     with pytest.raises(InitRejectedError) as exc_info:
         await run_handshake_client(
@@ -1305,7 +1305,7 @@ async def test_message_1_with_an_unknown_category_is_rejected(
             psk=psk,
         )
         await server_ws.send_str(server_init)
-        payload = orjson.dumps({"psk_id": resolved.psk_id, "psk_category": category})
+        payload = json.dumps({"psk_id": resolved.psk_id, "psk_category": category}).encode()
         msg1 = session.write_message(payload)
         await server_ws.send_str(
             NoiseHandshakeMessage(payload=NoiseHandshakePayload(data=b64url_encode(msg1))).to_json()
@@ -1394,7 +1394,7 @@ async def test_rehandshake_with_an_unknown_category_is_rejected() -> None:
         prologue=server_init.handshake_hash,
         psk=server_psk.psk,
     )
-    payload = orjson.dumps({"psk_id": server_psk.psk_id, "psk_category": "zz"})
+    payload = json.dumps({"psk_id": server_psk.psk_id, "psk_category": "zz"}).encode()
     msg1 = session.write_message(payload)
     await server_init.encrypted_ws.send_str(
         NoiseHandshakeMessage(payload=NoiseHandshakePayload(data=b64url_encode(msg1))).to_json()

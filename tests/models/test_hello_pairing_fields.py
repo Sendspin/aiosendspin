@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import orjson
+import json
+
 import pytest
 
 from aiosendspin.models.core import (
@@ -84,7 +85,7 @@ def test_activate_pairing_omits_format_for_non_dynamic_methods() -> None:
         activities=[Activity.PAIRING],
         pairing=ActivatePairing(method=PairMethod.STATIC_PAIRING_CODE),
     )
-    raw = orjson.loads(payload.to_json())
+    raw = json.loads(payload.to_json())
     assert raw["pairing"] == {"method": "static_pairing_code"}
 
 
@@ -113,9 +114,9 @@ def test_legacy_activate_names_only_methods_old_clients_know(
     message = LegacyServerActivateMessage(
         ServerActivatePayload(activities=[Activity.PAIRING], active_roles=[], pairing=pairing)
     )
-    raw = orjson.loads(message.to_json())
+    raw = json.loads(message.to_json())
     assert raw["type"] == "server/activate"
-    assert raw["payload"]["pairing"] == orjson.loads(pairing.to_json())
+    assert raw["payload"]["pairing"] == json.loads(pairing.to_json())
     assert raw["payload"].get("selected_pair_method") == selected
 
 
@@ -148,7 +149,7 @@ def test_server_hello_languages_round_trip() -> None:
     """server/hello carries the operator language preferences, or omits them."""
     payload = ServerHelloPayload(name="Server", languages=["ca", "es", "en"])
     assert ServerHelloPayload.from_json(payload.to_json()) == payload
-    assert "languages" not in orjson.loads(ServerHelloPayload(name="Server").to_json())
+    assert "languages" not in json.loads(ServerHelloPayload(name="Server").to_json())
 
 
 # DEPRECATED(spec-pr-241): remove in aiosendspin <version>
@@ -164,7 +165,7 @@ def test_activate_pairing_languages_round_trip() -> None:
     assert restored.pairing is not None
     assert restored.pairing.languages == ["ca", "es", "en"]
     bare = ActivatePairing(method=PairMethod.DYNAMIC_PAIRING_CODE, format="digits")
-    assert "languages" not in orjson.loads(bare.to_json())
+    assert "languages" not in json.loads(bare.to_json())
 
 
 def test_pair_method_descriptor_locations_round_trip() -> None:
@@ -172,7 +173,7 @@ def test_pair_method_descriptor_locations_round_trip() -> None:
     descriptor = PairMethodDescriptor(locations=["device", "leaflet"])
     restored = PairMethodDescriptor.from_json(descriptor.to_json())
     assert restored.locations == ["device", "leaflet"]
-    assert orjson.loads(PairMethodDescriptor().to_json()) == {}
+    assert json.loads(PairMethodDescriptor().to_json()) == {}
 
 
 def test_supported_pair_methods_serializes_keyed_by_method() -> None:
@@ -189,7 +190,7 @@ def test_supported_pair_methods_serializes_keyed_by_method() -> None:
             ),
         ),
     )
-    raw = orjson.loads(payload.to_json())
+    raw = json.loads(payload.to_json())
     assert raw["supported_pair_methods"] == {
         "pairing_psk": {"locations": ["device"]},
         "dynamic_pairing_code": {"out_channels": ["display"], "formats": ["digits"]},
@@ -275,7 +276,7 @@ def test_legacy_pin_activation_uses_the_pin_wire(
     pairing: ActivatePairing, wire: dict[str, object]
 ) -> None:
     """An activation for a pre-rename PIN client carries the PIN method name and length."""
-    assert orjson.loads(pairing.to_json()) == wire
+    assert json.loads(pairing.to_json()) == wire
 
 
 def test_current_pair_methods_object_is_not_flagged_as_legacy() -> None:

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.client.connection import SendspinConnection
@@ -192,8 +192,8 @@ async def test_a_refused_activation_keeps_source_off_the_wire(
     await conn._handle_handshake("hs1")  # noqa: SLF001
 
     assert ws.sent_bytes == []
-    assert [orjson.loads(m)["type"] for m in ws.sent] == ["client/goodbye"]
-    assert orjson.loads(ws.sent[0])["payload"]["reason"] == GoodbyeReason.PAIRING_REQUIRED.value
+    assert [json.loads(m)["type"] for m in ws.sent] == ["client/goodbye"]
+    assert json.loads(ws.sent[0])["payload"]["reason"] == GoodbyeReason.PAIRING_REQUIRED.value
 
 
 async def test_capture_refused_in_the_quiet_period_still_ends_its_stream(

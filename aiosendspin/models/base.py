@@ -19,12 +19,14 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from enum import Enum
 from functools import cache, wraps
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Self, Union, get_args, get_origin, get_type_hints
 
 from mashumaro.config import BaseConfig
 from mashumaro.exceptions import InvalidFieldValue
-from mashumaro.mixins.orjson import DataClassORJSONMixin
+from mashumaro.mixins.dict import DataClassDictMixin
 from mashumaro.types import Alias
+
+from aiosendspin.util import json_dumps, json_loads
 
 
 def int_to_wire(value: Any) -> int:
@@ -116,6 +118,7 @@ _JSON_TYPE_NAMES: dict[type, str] = {
 }
 _INT64_MIN = -(2**63)
 _INT64_LIMIT = 2**63
+_UINT64_LIMIT = 2**64
 _DECIMAL_INTEGER = re.compile(r"-?[0-9]+")
 # Each located mismatch costs a reparse, so later ones are named only by their kind,
 # or dropped when a located one had the same kind.
@@ -242,9 +245,13 @@ def int_from_wire(value: Any) -> int:
 
     Raises:
         TypeError: If the value has no integer reading.
-        ValueError: If a float or decimal string lies outside the signed 64-bit range.
+        ValueError: If an integer lies outside -2**63 to 2**64 - 1, or a float or decimal string
+            outside the signed 64-bit range.
     """
     if type(value) is int:
+        if not _INT64_MIN <= value < _UINT64_LIMIT:
+            msg = f"integer out of the 64-bit range: {value!r}"
+            raise ValueError(msg)
         return value
     if isinstance(value, bool):
         _note_type_mismatch(value, "an integer")
@@ -368,8 +375,17 @@ class SendspinConfig(BaseConfig):
     }
 
 
-class SendspinModel(DataClassORJSONMixin):
+class SendspinModel(DataClassDictMixin):
     """Base class for Sendspin protocol models. Applies `SendspinConfig` by default."""
+
+    def to_json(self) -> str:
+        """Serialize the model as compact JSON."""
+        return json_dumps(self.to_dict())
+
+    @classmethod
+    def from_json(cls, data: str | bytes | bytearray) -> Self:
+        """Parse a model from JSON."""
+        return cls.from_dict(json_loads(data))
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Record the explicit nulls a model's own ``__pre_deserialize__`` leaves in its fields."""

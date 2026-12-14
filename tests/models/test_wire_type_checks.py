@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field, is_dataclass
 from typing import Any
 
-import orjson
 import pytest
 from mashumaro.exceptions import InvalidFieldValue
 
@@ -24,7 +24,7 @@ class _Fields(SendspinModel):
 
 
 def _parse(model: type[SendspinModel], data: object) -> tuple[Any, list[str]]:
-    return parse_noting_wire_deviations(model.from_json, orjson.dumps(data))
+    return parse_noting_wire_deviations(model.from_json, json.dumps(data).encode())
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,14 @@ def test_value_without_a_reading_is_rejected(key: str, value: object) -> None:
         _parse(_Fields, {key: value})
 
 
-@pytest.mark.parametrize("literal", ["1e30", '"99999999999999999999"'])
+def test_unsigned_64_bit_integer_is_accepted() -> None:
+    """Integers up to 2**64 - 1 parse."""
+    parsed, _ = _parse(_Fields, {"number": 2**64 - 1})
+
+    assert parsed.number == 2**64 - 1
+
+
+@pytest.mark.parametrize("literal", ["1e30", "99999999999999999999", '"99999999999999999999"'])
 def test_integer_beyond_64_bits_is_rejected(literal: str) -> None:
     """An integer the server could not echo back is rejected at parse."""
     text = '{"type": "client/time", "payload": {"client_transmitted": ' + literal + "}}"

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from aiosendspin.models.core import ClientHelloPayload, DeviceInfo
@@ -223,7 +223,7 @@ async def test_hello_time_deviation_names_the_device_before_attach(
 ) -> None:
     """A deviation flagged during the hello exchange carries the description too."""
     server = _make_server()
-    raw = orjson.dumps(
+    raw = json.dumps(
         {
             "type": "client/hello",
             "payload": {
@@ -239,7 +239,7 @@ async def test_hello_time_deviation_names_the_device_before_attach(
                 },
             },
         }
-    ).decode()
+    )
     conn = SendspinConnection(server, wsock_client=AsyncMock())
     psk = generate_psk()
     conn._client_id = "dev"  # noqa: SLF001
@@ -269,7 +269,7 @@ async def test_unimplemented_roles_notice_names_the_device(
 ) -> None:
     """The unimplemented-roles notice names the device, sanitized like every other line."""
     server = _make_server()
-    raw = orjson.dumps(
+    raw = json.dumps(
         {
             "type": "client/hello",
             "payload": {
@@ -285,7 +285,7 @@ async def test_unimplemented_roles_notice_names_the_device(
                 },
             },
         }
-    ).decode()
+    )
     conn = SendspinConnection(server, wsock_client=AsyncMock())
     psk = generate_psk()
     conn._client_id = "dev"  # noqa: SLF001
@@ -314,7 +314,7 @@ async def test_hello_wire_type_deviation_is_flagged_before_attach(
 ) -> None:
     """A tolerated wire type in client/hello is flagged, and a strict server never attaches it."""
     server = _make_server(allow_noncompliant_clients=not strict)
-    raw = orjson.dumps(
+    raw = json.dumps(
         {
             "type": "client/hello",
             "payload": {
@@ -323,7 +323,7 @@ async def test_hello_wire_type_deviation_is_flagged_before_attach(
                 "unpaired_access": {"enabled": "false"},
             },
         }
-    ).decode()
+    )
     conn = SendspinConnection(server, wsock_client=AsyncMock())
     psk = generate_psk()
     conn._client_id = "dev"  # noqa: SLF001
@@ -453,7 +453,7 @@ async def test_strict_server_rejects_hello_deviation_before_attach(
         counterparty_id="dev",
     )
 
-    raw = orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+    raw = json.dumps({"type": "client/hello", "payload": payload})
     with pytest.raises(ClientComplianceError) as excinfo:
         await conn._ingest_client_hello_checked(raw)  # noqa: SLF001
     await server.close()
@@ -484,7 +484,7 @@ async def test_strict_server_accepts_opus_only_player() -> None:
         counterparty_id="dev",
     )
 
-    raw = orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+    raw = json.dumps({"type": "client/hello", "payload": payload})
     await conn._ingest_client_hello_checked(raw)  # noqa: SLF001
     await server.close()
 
@@ -514,7 +514,7 @@ async def test_strict_server_ignores_player_format_with_unknown_codec() -> None:
         counterparty_id="dev",
     )
 
-    raw = orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+    raw = json.dumps({"type": "client/hello", "payload": payload})
     await conn._ingest_client_hello_checked(raw)  # noqa: SLF001
     await server.close()
 

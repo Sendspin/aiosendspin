@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, Protocol, cast
 
-import orjson
 from aiohttp import WSMessage, WSMsgType
 from noise.exceptions import (
     NoiseHandshakeError,
@@ -18,7 +16,7 @@ from noise.exceptions import (
 )
 
 from aiosendspin.models.types import ServerErrorReason
-from aiosendspin.util import _peek_message_type
+from aiosendspin.util import _peek_message_type, json_loads
 
 from .constants import (
     ERROR_TYPE_SERVER,
@@ -510,17 +508,13 @@ def _parse_client_init(text: str) -> tuple[str, NoiseCipherSuite, bytes]:
     """
     malformed = ServerErrorReason.MALFORMED
     try:
-        decoded = orjson.loads(text)
-    except orjson.JSONDecodeError as exc:
+        decoded = json_loads(text)
+    except ValueError as exc:
         raise InitRejectedError(malformed, f"malformed client/init: {exc}") from exc
     payload = decoded.get("payload") if isinstance(decoded, dict) else None
     if not isinstance(payload, dict) or decoded.get("type") != INIT_TYPE_CLIENT:
         raise InitRejectedError(malformed, "malformed client/init: not a client/init envelope")
     version = payload.get("version")
-    if type(version) is float:
-        # orjson turns integers beyond 64 bits into floats. Reparse with json for completeness,
-        # so even those versions get unsupported_version.
-        version = json.loads(text)["payload"]["version"]
     # type() rather than isinstance(): a JSON true must not pass as version 1.
     if type(version) is not int:
         raise InitRejectedError(malformed, f"malformed client/init version {version!r}")
@@ -550,8 +544,8 @@ def _parse_client_init(text: str) -> tuple[str, NoiseCipherSuite, bytes]:
 def _parse_server_init(text: str) -> ServerInitMessage:
     """Parse ``server/init``, raising ``InitRejectedError`` if ``server/error`` came instead."""
     try:
-        decoded = orjson.loads(text)
-    except orjson.JSONDecodeError as exc:
+        decoded = json_loads(text)
+    except ValueError as exc:
         raise HandshakeAbortedError(f"malformed server/init: {exc}") from exc
     if isinstance(decoded, dict) and decoded.get("type") == ERROR_TYPE_SERVER:
         raise _server_error_rejection(decoded.get("payload"))
