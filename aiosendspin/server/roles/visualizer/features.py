@@ -38,6 +38,8 @@ _K_WEIGHT_SETTLE_SAMPLES = 2048
 _K_WEIGHT_BLOCK_SAMPLES = 150
 _K_WEIGHT_STATE_DIM = 4
 _K_WEIGHT_GROUP_BLOCKS = 8
+# Rows per block product call, few enough that BLAS libraries keep each call on one thread.
+_K_WEIGHT_BLAS_ROWS = 4
 # A Hann window reads a sine between two bins at most 1.42 dB low.
 _HANN_MAX_SCALLOPING_GAIN = 10.0 ** (1.42 / 10.0)
 # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
@@ -554,8 +556,12 @@ class VisualizerFeatureExtractor:
         full = n_blocks * m
         energy = np.empty(samples.shape[1], dtype=np.float32)
         if n_blocks:
-            # Zero-state outputs and end-state inputs of every full block in one product.
-            blocks = samples[:, :full].reshape(ch * n_blocks, m) @ h_psi_t
+            # Zero-state outputs and end-state inputs of every full block.
+            rows = samples[:, :full].reshape(ch * n_blocks, m)
+            blocks = np.empty((ch * n_blocks, m + d), dtype=np.float32)
+            for start in range(0, ch * n_blocks, _K_WEIGHT_BLAS_ROWS):
+                stop = start + _K_WEIGHT_BLAS_ROWS
+                np.matmul(rows[start:stop], h_psi_t, out=blocks[start:stop])
             states = np.empty((ch, n_blocks + 1, d), dtype=np.float32)
             states[:, 0] = state
             states[:, 1:] = blocks[:, m:].reshape(ch, n_blocks, d)
