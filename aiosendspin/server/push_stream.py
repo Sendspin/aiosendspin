@@ -1602,14 +1602,19 @@ class PushStream:
         if self._commit_in_flight:
             return
         if self._pending_join_roles:
-            pending = list(self._pending_join_roles)
-            self._pending_join_roles.clear()
-            for role in pending:
+            # The first joiner sets how far back the shared replay can go.
+            for role in sorted(self._pending_join_roles, key=self._deferred_join_order):
                 self._do_role_join(role)
         for waiter in self._idle_waiters:
             if not waiter.done():
                 waiter.set_result(None)
         self._idle_waiters.clear()
+
+    def _deferred_join_order(self, role: Role) -> tuple[int, int]:
+        req = role.get_audio_requirements()
+        if req is None:
+            return (0, 0)
+        return self._catchup_timestamps(role, req.channel_id or MAIN_CHANNEL, req.transformer)
 
     def _resolve_channel_play_start(
         self,
@@ -2604,7 +2609,7 @@ class PushStream:
                 return
 
             if self._has_pcm_cache(channel_id) and not self._other_roles_use_transform_key(
-                cache_key, role
+                cache_key, role, ignore_pending=True
             ):
                 channel_pcm_cache = self._pcm_chunk_cache.get(channel_id.int)
                 if channel_pcm_cache:
@@ -2695,11 +2700,13 @@ class PushStream:
 
         self._send_cached_chunks_to_role(role, list(islice(cached, start_index, None)), now_us)
 
-    def _other_roles_use_transform_key(self, cache_key: TransformKey, exclude_role: Role) -> bool:
+    def _other_roles_use_transform_key(
+        self, cache_key: TransformKey, exclude_role: Role, *, ignore_pending: bool = False
+    ) -> bool:
         """Check if any other active pipeline role uses the same TransformKey."""
         for client in self._group.clients:
             for role in client.active_roles:
-                if role is exclude_role:
+                if role is exclude_role or (ignore_pending and role in self._pending_join_roles):
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
@@ -3086,6 +3093,20 @@ class PushStream:
             for data, ts, dur in encoded_frames
         ]
 
+    def _catchup_timestamps(
+        self, role: Role, channel_id: UUID, encoder: AudioTransformer | None
+    ) -> tuple[int, int]:
+        """Return when to start encoding and when the player can start playback."""
+        if (resume_at_us := self._resume_at_us.get(role)) is not None:
+            return resume_at_us - _resume_lead_us(encoder), resume_at_us
+
+        target_us = self.get_late_join_target_timestamp_us(
+            role=role, channel_id=channel_id, align_to_channel_tail=channel_id != MAIN_CHANNEL
+        )
+        if encoder is not None and channel_id != MAIN_CHANNEL:
+            return max(0, target_us - ENCODER_CATCHUP_WARMUP_US), target_us
+        return target_us, target_us
+
     async def _start_catchup_encoding(  # noqa: C901, PLR0912, PLR0915
         self,
         role: Role,
@@ -3106,7 +3127,6 @@ class PushStream:
         # this role's tkey will appear later and are safe to overwrite.
         established_resampler_keys = set(self._resamplers.keys())
 
-        resume_lead_us = _resume_lead_us(encoder)
         generation = self._stream_generation
         owner = self._catchup_roles.get(cache_key)
 
@@ -3124,26 +3144,13 @@ class PushStream:
                     encoder.reset()
                 self._transform_last_input_end_us.pop(cache_key, None)
             pcm_chunks = list(self._pcm_chunk_cache.get(channel_int, []))
-            align_to_channel_tail = channel_id != MAIN_CHANNEL
-            resume_at_us = self._resume_at_us.get(role)
-            if resume_at_us is not None:
-                target_ts = encode_start_ts = resume_at_us
-                encode_start_ts -= resume_lead_us
-            else:
-                target_ts = self.get_late_join_target_timestamp_us(
-                    role=role,
-                    channel_id=channel_id,
-                    align_to_channel_tail=align_to_channel_tail,
-                )
-                encode_start_ts = target_ts
-                if encoder is not None and align_to_channel_tail:
-                    encode_start_ts = max(0, target_ts - ENCODER_CATCHUP_WARMUP_US)
+            encode_start_ts, target_ts = self._catchup_timestamps(role, channel_id, encoder)
             eligible = [
                 chunk
                 for chunk in pcm_chunks
                 if chunk.timestamp_us + chunk.duration_us > encode_start_ts
             ]
-            if resume_at_us is not None and eligible:
+            if role in self._resume_at_us and eligible:
                 eligible[0] = _trim_pcm_chunk_start(eligible[0], encode_start_ts)
 
             if not eligible:
