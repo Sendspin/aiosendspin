@@ -1895,6 +1895,49 @@ async def test_rejoin_while_cancelled_catchup_worker_call_is_pending_gets_the_wh
 
 
 @pytest.mark.asyncio
+async def test_join_during_commit_after_same_format_leave_gets_the_whole_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A join deferred by a commit that grouped a since-left role on its key still replays."""
+    resample_entered = asyncio.Event()
+    resample_gate = asyncio.Event()
+    resample_for_roles = PushStream._resample_for_roles  # noqa: SLF001
+
+    async def _gated_resample_for_roles(self: PushStream, *args: Any, **kwargs: Any) -> Any:
+        resample_entered.set()
+        await resample_gate.wait()
+        return await resample_for_roles(self, *args, **kwargs)
+
+    stream, leaver, _tail_us = await _setup_deep_buffer_catchup_join()
+    await _drain_catchup_tasks(stream)
+    monkeypatch.setattr(PushStream, "_resample_for_roles", _gated_resample_for_roles)
+    stream.prepare_audio(bytes(7200), AudioFormat(sample_rate=48000, bit_depth=24, channels=2))
+    commit = asyncio.create_task(stream.commit_audio())
+    await resample_entered.wait()
+
+    group = stream._group  # noqa: SLF001
+    group.clients = [c for c in group.clients if leaver not in c.active_roles]
+    stream.on_role_leave(leaver)  # type: ignore[arg-type]
+    req = leaver.get_audio_requirements()
+    assert req is not None
+    joiner = _DummyRole(req)
+    group.clients.append(_DummyClient([joiner]))
+    stream.on_role_join(joiner)  # type: ignore[arg-type]
+    resample_gate.set()
+    await commit
+    await _drain_catchup_tasks(stream)
+
+    reference_stream, reference, _tail_us = await _setup_deep_buffer_catchup_join()
+    await _drain_catchup_tasks(reference_stream)
+
+    assert reference.received
+    reference_spans = [(c.timestamp_us, c.duration_us) for c in reference.received]
+    assert [(c.timestamp_us, c.duration_us) for c in joiner.received][: len(reference_spans)] == (
+        reference_spans
+    )
+
+
+@pytest.mark.asyncio
 async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> None:
     """stop() resets a catch-up's encoder after the chunk in progress and never encodes again."""
     transformer = _CountingBlockingTransformer()
