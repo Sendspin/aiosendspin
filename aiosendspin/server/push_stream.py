@@ -2243,22 +2243,27 @@ class PushStream:
         """Deliver encoded frames to their roles and return them for the late-join cache."""
         cache_results: defaultdict[TransformKey, list[CachedChunk]] = defaultdict(list)
         active_roles = {role for _client, role, _req in self._scan_audio_roles()}
-        joining_keys = {
-            self._build_transform_key(join_req, join_req.channel_id or MAIN_CHANNEL, role)
-            for role in [
-                *self._pending_join_roles,
-                *(role for _client, role in self._get_warm_reattached_audio_roles()),
-            ]
-            if (join_req := role.get_audio_requirements()) is not None
-        }
+        joining_keys: set[TransformKey] = set()
+        for role in [
+            *self._pending_join_roles,
+            *(role for _client, role in self._get_warm_reattached_audio_roles()),
+        ]:
+            join_req = role.get_audio_requirements()
+            if join_req is None:
+                continue
+            channel_id = join_req.channel_id or MAIN_CHANNEL
+            join_key = self._build_transform_key(join_req, channel_id, role)
+            # A join replays its key's encoded audio, or the PCM cache when that key is empty.
+            if self._role_chunk_cache.get(join_key) or not self._has_pcm_cache(channel_id):
+                joining_keys.add(join_key)
 
         for tkey, frame_list in transformed.items():
             roles = roles_by_transform.get(tkey, [])
             if tkey not in joining_keys and not any(r in active_roles for r in roles):
                 # Every recipient was excluded mid-commit (e.g. a format change
-                # deferred the sole role to the join path) and no pending join is on
-                # this key; caching these frames would repopulate the transform key
-                # the boundary just evicted.
+                # deferred the sole role to the join path) and no pending join replays
+                # this key's encoded audio; caching these frames would repopulate the
+                # transform key the boundary just evicted.
                 continue
             # The roles of a key resume at the same point after a cut.
             resume_at_us = next(
