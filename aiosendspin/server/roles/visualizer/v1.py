@@ -400,7 +400,13 @@ class VisualizerV1Role(Role):
             return
         self._start_extractor(self._stream_config, last_emit_ts_us)
 
-    def _start_extractor(self, config: StreamStartVisualizer, last_emit_ts_us: int | None) -> None:
+    def _start_extractor(
+        self,
+        config: StreamStartVisualizer,
+        last_emit_ts_us: int | None,
+        *,
+        cleared: bool = False,
+    ) -> None:
         """Join the group's shared analysis for `config`, or create this role's own extractor."""
         req = self.get_audio_requirements()
         # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
@@ -412,6 +418,7 @@ class VisualizerV1Role(Role):
                 sample_rate=req.sample_rate,
                 channels=req.channels,
                 last_emit_ts_us=last_emit_ts_us,
+                cleared=cleared,
             )
             self._extractor = None
             return
@@ -426,10 +433,9 @@ class VisualizerV1Role(Role):
     def _reset_extractor(self) -> None:
         # A reset extractor equals a new one, so the roles cleared together share again.
         if self._shared_feed is not None:
-            self._shared_feed.close_to_new_roles()
-            self._start_extractor(self._shared_feed.config, None)
+            self._start_extractor(self._shared_feed.config, None, cleared=True)
         elif self._extractor is not None:
-            self._start_extractor(self._extractor.config, None)
+            self._start_extractor(self._extractor.config, None, cleared=True)
 
     def on_audio_chunk(self, chunk: AudioChunk) -> None:
         """Extract per-chunk features and emit one binary per enabled type.

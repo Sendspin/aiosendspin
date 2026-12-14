@@ -241,6 +241,24 @@ async def _stream_clear_from_in_the_first_delivery(rig: _Rig) -> None:
         await rig.deliver({"a": chunks, "b": chunks})
 
 
+async def _stream_clear_from_in_a_new_role_s_first_delivery(rig: _Rig) -> None:
+    rig.add("lagging")
+    rig.add("a")
+    for _ in range(2):
+        chunks = rig.chunks(1)
+        await rig.deliver({"lagging": chunks, "a": chunks})
+    await rig.deliver({"a": rig.chunks(1, duration_ms=1)})
+    rig.add("new")
+    chunks = rig.chunks(1)
+    await rig.deliver({"lagging": chunks, "a": chunks, "new": chunks}, end_turn=False)
+    rig.clear_from(_START_US + 250_000, _START_US + 201_000)
+    await asyncio.sleep(0)
+    rig.skip_ms(-100)
+    for _ in range(3):
+        chunks = rig.chunks(1)
+        await rig.deliver({"lagging": chunks, "a": chunks, "new": chunks})
+
+
 async def _stream_clear_from_after_leaving(rig: _Rig) -> None:
     rig.add("a")
     rig.add("b")
@@ -336,6 +354,8 @@ async def _config_change(rig: _Rig) -> None:
         (_stream_clear_from_after_leaving, 10),
         # 2 chunks shared, then 3 shared after the clear.
         (_stream_clear_from_in_the_first_delivery, 5),
+        # 2 chunks shared, 1 for "a" alone, 1 for each role, then 3 shared after the clear.
+        (_stream_clear_from_in_a_new_role_s_first_delivery, 9),
         (_started_on_separate_loop_turns, 3),
         # 7 chunks for "a". "b" runs its own extractor for the 3 chunks after the one it missed.
         (_missed_delivery, 10),

@@ -65,12 +65,16 @@ class _SharedAnalysis:
         self._first_index = 0
         # The extractor as it was before `_chunks`, kept while several roles feed it.
         self._start: VisualizerFeatureExtractor | None = None
-        self.closed = False
 
     @property
     def joinable(self) -> bool:
         """Whether a role that starts now can still take every chunk this analysis got."""
-        return self._first_index == 0 and not self.closed
+        return self._first_index == 0
+
+    @property
+    def untouched(self) -> bool:
+        """Whether this analysis has not analyzed a chunk yet."""
+        return self._first_index == 0 and not self._chunks
 
     def analyze(self, index: int, chunk: AudioChunk) -> _AnalyzedChunk | None:
         """Return the analysis of `chunk` as chunk `index`, None when that was another chunk."""
@@ -157,10 +161,6 @@ class SharedAnalysisFeed:
         self.index += 1
         self._last_emit_ts_us = analyzed.last_emit_ts_us
         return analyzed.frames
-
-    def close_to_new_roles(self) -> None:
-        """Have roles that start from now on create a new analysis instead of joining this one."""
-        self._analysis.closed = True
 
     def continue_alone(self, extractor: VisualizerFeatureExtractor) -> None:
         """Leave the analysis with `extractor`, which is in the state of this role's chunks."""
@@ -346,6 +346,7 @@ class VisualizerGroupRole(GroupRole):
         sample_rate: int,
         channels: int,
         last_emit_ts_us: int | None,
+        cleared: bool = False,
     ) -> SharedAnalysisFeed:
         """Return a feed of the analysis for roles starting with this config and last frame."""
         key = (
@@ -357,7 +358,8 @@ class VisualizerGroupRole(GroupRole):
             last_emit_ts_us,
         )
         analysis = self._joinable_analyses.get(key)
-        if analysis is None or not analysis.joinable:
+        # A cleared role only shares with the roles cleared with it, not with audio from before.
+        if analysis is None or not (analysis.untouched if cleared else analysis.joinable):
             analysis = _SharedAnalysis(
                 self._group._server.loop,  # noqa: SLF001
                 sample_rate=sample_rate,
