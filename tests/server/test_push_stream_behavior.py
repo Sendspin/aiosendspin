@@ -1895,10 +1895,18 @@ async def test_rejoin_while_cancelled_catchup_worker_call_is_pending_gets_the_wh
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("joiner_count", "leave_during_commit", "first_delay_us"),
+    [(1, True, 0), (2, False, 0), (2, True, 0), (2, False, 2_000_000)],
+)
 async def test_join_during_commit_after_same_format_leave_gets_the_whole_replay(
     monkeypatch: pytest.MonkeyPatch,
+    joiner_count: int,
+    first_delay_us: int,
+    *,
+    leave_during_commit: bool,
 ) -> None:
-    """A join deferred by a commit that grouped a since-left role on its key still replays."""
+    """Each deferred joiner gets the replay even if the commit grouped the previous user."""
     resample_entered = asyncio.Event()
     resample_gate = asyncio.Event()
     resample_for_roles = PushStream._resample_for_roles  # noqa: SLF001
@@ -1908,33 +1916,48 @@ async def test_join_during_commit_after_same_format_leave_gets_the_whole_replay(
         await resample_gate.wait()
         return await resample_for_roles(self, *args, **kwargs)
 
-    stream, leaver, _tail_us = await _setup_deep_buffer_catchup_join()
+    stream, leaver, tail_us = await _setup_deep_buffer_catchup_join()
     await _drain_catchup_tasks(stream)
+    group = stream._group  # noqa: SLF001
+
+    def leave() -> None:
+        group.clients = [c for c in group.clients if leaver not in c.active_roles]
+        stream.on_role_leave(leaver)  # type: ignore[arg-type]
+
+    if not leave_during_commit:
+        leave()
     monkeypatch.setattr(PushStream, "_resample_for_roles", _gated_resample_for_roles)
-    stream.prepare_audio(bytes(7200), AudioFormat(sample_rate=48000, bit_depth=24, channels=2))
+    fmt = AudioFormat(sample_rate=48000, bit_depth=24, channels=2)
+    stream.prepare_audio(bytes(7200), fmt)
     commit = asyncio.create_task(stream.commit_audio())
     await resample_entered.wait()
 
-    group = stream._group  # noqa: SLF001
-    group.clients = [c for c in group.clients if leaver not in c.active_roles]
-    stream.on_role_leave(leaver)  # type: ignore[arg-type]
+    if leave_during_commit:
+        leave()
     req = leaver.get_audio_requirements()
     assert req is not None
-    joiner = _DummyRole(req)
-    group.clients.append(_DummyClient([joiner]))
-    stream.on_role_join(joiner)  # type: ignore[arg-type]
+    joiners = [_DummyRole(req) for _ in range(joiner_count)]
+    for joiner in joiners:
+        group.clients.append(_DummyClient([joiner]))
+        stream.on_role_join(joiner)  # type: ignore[arg-type]
+    if first_delay_us:
+        # Make the later target come first regardless of weak set iteration order.
+        first = next(iter(stream._pending_join_roles))  # noqa: SLF001
+        monkeypatch.setattr(first, "get_output_delay_us", lambda: first_delay_us)
     resample_gate.set()
     await commit
     await _drain_catchup_tasks(stream)
+    stream.prepare_audio(bytes(7200), fmt)
+    await stream.commit_audio()
 
-    reference_stream, reference, _tail_us = await _setup_deep_buffer_catchup_join()
-    await _drain_catchup_tasks(reference_stream)
-
-    assert reference.received
-    reference_spans = [(c.timestamp_us, c.duration_us) for c in reference.received]
-    assert [(c.timestamp_us, c.duration_us) for c in joiner.received][: len(reference_spans)] == (
-        reference_spans
-    )
+    assert leaver.received
+    expected = [(c.timestamp_us, c.duration_us) for c in leaver.received]
+    expected.extend([(tail_us, 25_000), (tail_us + 25_000, 25_000)])
+    for joiner in joiners:
+        start_us = leaver.received[0].timestamp_us + joiner.get_output_delay_us()
+        assert [(c.timestamp_us, c.duration_us) for c in joiner.received] == [
+            span for span in expected if span[0] >= start_us
+        ]
 
 
 @pytest.mark.asyncio

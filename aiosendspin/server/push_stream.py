@@ -1602,8 +1602,11 @@ class PushStream:
         if self._commit_in_flight:
             return
         if self._pending_join_roles:
-            pending = list(self._pending_join_roles)
-            self._pending_join_roles.clear()
+            # The first joiner sets how far back the shared replay can go.
+            pending = sorted(
+                self._pending_join_roles,
+                key=lambda role: self._role_send_ahead_us(role, include_hold_back=False),
+            )
             for role in pending:
                 self._do_role_join(role)
         for waiter in self._idle_waiters:
@@ -2595,7 +2598,7 @@ class PushStream:
                 return
 
             if self._has_pcm_cache(channel_id) and not self._other_roles_use_transform_key(
-                cache_key, role
+                cache_key, role, ignore_pending=True
             ):
                 channel_pcm_cache = self._pcm_chunk_cache.get(channel_id.int)
                 if channel_pcm_cache:
@@ -2686,11 +2689,13 @@ class PushStream:
 
         self._send_cached_chunks_to_role(role, list(islice(cached, start_index, None)), now_us)
 
-    def _other_roles_use_transform_key(self, cache_key: TransformKey, exclude_role: Role) -> bool:
+    def _other_roles_use_transform_key(
+        self, cache_key: TransformKey, exclude_role: Role, *, ignore_pending: bool = False
+    ) -> bool:
         """Check if any other active pipeline role uses the same TransformKey."""
         for client in self._group.clients:
             for role in client.active_roles:
-                if role is exclude_role:
+                if role is exclude_role or (ignore_pending and role in self._pending_join_roles):
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
