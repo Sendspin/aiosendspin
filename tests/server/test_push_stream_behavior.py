@@ -1951,6 +1951,60 @@ async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> 
 
 
 @pytest.mark.asyncio
+async def test_leave_while_catchup_encodes_clears_its_key_for_a_waiting_join() -> None:
+    """A leave that cancels a catch-up clears its key, also with a same-format join waiting."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((cache_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    waiting = _DummyRole(replace(joiner.get_audio_requirements()))
+    stream._group.clients.append(_DummyClient([waiting]))  # noqa: SLF001
+    # Its join waits for a commit in flight.
+    stream._pending_join_roles.add(waiting)  # type: ignore[arg-type]  # noqa: SLF001
+    partial = CachedChunk(timestamp_us=0, duration_us=25_000, payload=b"partial", byte_count=7)
+    stream._role_chunk_cache[cache_key] = deque([partial])  # noqa: SLF001
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    # Unblock the worker so a leave that skips the lock fails the test instead of hanging it.
+    transformer.release.set()
+    await asyncio.wait([cancelled])
+
+    assert cache_key not in stream._role_chunk_cache  # noqa: SLF001
+    assert cache_key not in stream._transform_last_input_end_us  # noqa: SLF001
+    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert not transformer.reset_overlapped_process
+
+
+@pytest.mark.asyncio
+async def test_format_change_while_catchup_encodes_clears_the_old_key() -> None:
+    """A format change drops the old key's input end only after the catch-up chunk in progress."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((old_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    new_transformer = _CountingBlockingTransformer()
+    new_transformer.release.set()
+    joiner._requirements = replace(  # noqa: SLF001
+        joiner.get_audio_requirements(), sample_rate=44_100, transformer=new_transformer
+    )
+
+    stream.on_role_format_changed(joiner)  # type: ignore[arg-type]
+    await asyncio.wait([cancelled])
+    await _drain_catchup_tasks(stream)
+
+    assert old_key not in stream._transform_last_input_end_us  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_late_joiner_shares_group_timeline() -> None:
     """A late joiner must land on the same absolute timeline as the existing member.
 
