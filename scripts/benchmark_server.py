@@ -654,6 +654,8 @@ async def _run(args: argparse.Namespace, name: str, scenario: Scenario) -> dict[
             await asyncio.sleep(0.05)
 
         wall = time.monotonic() - wall0
+        if feed_task is not None and feed_task.done():
+            feed_task.result()
         user1, sys1 = _cpu_s()
         loop_cpu_s = time.thread_time() - loop_cpu0
         audio_s = (feeder.audio_s if feeder else 0.0) - audio0
