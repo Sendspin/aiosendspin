@@ -425,6 +425,7 @@ class VisualizerV1Role(Role):
     def _reset_extractor(self) -> None:
         # A reset extractor equals a new one, so the roles cleared together share again.
         if self._shared_feed is not None:
+            self._shared_feed.close_to_new_roles()
             self._start_extractor(self._shared_feed.config, None)
         elif self._extractor is not None:
             self._start_extractor(self._extractor.config, None)

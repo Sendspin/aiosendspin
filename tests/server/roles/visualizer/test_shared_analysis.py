@@ -113,13 +113,16 @@ class _Rig:
         self._roles[name].on_stream_start()
         self._started.add(name)
 
-    async def deliver(self, chunks_by_name: dict[str, list[AudioChunk]]) -> None:
+    async def deliver(
+        self, chunks_by_name: dict[str, list[AudioChunk]], *, end_turn: bool = True
+    ) -> None:
         for name, chunks in chunks_by_name.items():
             if name not in self._started:
                 self.start(name)
             for chunk in chunks:
                 self._roles[name].on_audio_chunk(chunk)
-        await asyncio.sleep(0)
+        if end_turn:
+            await asyncio.sleep(0)
 
     def restart(self) -> None:
         """Have the next delivery start every role again, as a new push stream does."""
@@ -225,6 +228,19 @@ async def _stream_clear_from(rig: _Rig) -> None:
         await rig.deliver({"a": chunks, "b": chunks})
 
 
+async def _stream_clear_from_in_the_first_delivery(rig: _Rig) -> None:
+    rig.add("a")
+    rig.add("b")
+    chunks = rig.chunks(2)
+    await rig.deliver({"a": chunks, "b": chunks}, end_turn=False)
+    rig.clear_from(_START_US + 150_000, _START_US + 100_000)
+    await asyncio.sleep(0)
+    rig.skip_ms(-100)
+    for _ in range(3):
+        chunks = rig.chunks(1)
+        await rig.deliver({"a": chunks, "b": chunks})
+
+
 async def _stream_clear_from_after_leaving(rig: _Rig) -> None:
     rig.add("a")
     rig.add("b")
@@ -318,6 +334,8 @@ async def _config_change(rig: _Rig) -> None:
         (_stream_clear_from, 7),
         # 2 chunks shared, 1 for "a" alone, 2 for each role, then 3 shared after the clear.
         (_stream_clear_from_after_leaving, 10),
+        # 2 chunks shared, then 3 shared after the clear.
+        (_stream_clear_from_in_the_first_delivery, 5),
         (_started_on_separate_loop_turns, 3),
         # 7 chunks for "a". "b" runs its own extractor for the 3 chunks after the one it missed.
         (_missed_delivery, 10),

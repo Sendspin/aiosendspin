@@ -65,11 +65,12 @@ class _SharedAnalysis:
         self._first_index = 0
         # The extractor as it was before `_chunks`, kept while several roles feed it.
         self._start: VisualizerFeatureExtractor | None = None
+        self.closed = False
 
     @property
     def joinable(self) -> bool:
         """Whether a role that starts now can still take every chunk this analysis got."""
-        return self._first_index == 0
+        return self._first_index == 0 and not self.closed
 
     def analyze(self, index: int, chunk: AudioChunk) -> _AnalyzedChunk | None:
         """Return the analysis of `chunk` as chunk `index`, None when that was another chunk."""
@@ -156,6 +157,10 @@ class SharedAnalysisFeed:
         self.index += 1
         self._last_emit_ts_us = analyzed.last_emit_ts_us
         return analyzed.frames
+
+    def close_to_new_roles(self) -> None:
+        """Have roles that start from now on create a new analysis instead of joining this one."""
+        self._analysis.closed = True
 
     def continue_alone(self, extractor: VisualizerFeatureExtractor) -> None:
         """Leave the analysis with `extractor`, which is in the state of this role's chunks."""
