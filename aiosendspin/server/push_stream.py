@@ -1121,16 +1121,21 @@ class PushStream:
 
     def _get_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
         """Get all roles that need audio from connected/warm/cold-opted-in clients."""
-        result: list[tuple[SendspinClient, Role]] = []
+        return [(client, role) for client, role, _req in self._scan_audio_roles()]
+
+    def _scan_audio_roles(self) -> list[tuple[SendspinClient, Role, AudioRequirements]]:
+        """Return `_get_audio_roles()` with each role's requirements, valid until the next await."""
+        result: list[tuple[SendspinClient, Role, AudioRequirements]] = []
         for client in self._group.clients:
             for role in client.active_roles:
-                if role.get_audio_requirements() is None:
+                req = role.get_audio_requirements()
+                if req is None:
                     continue
                 if role in self._pending_join_roles:
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
-                result.append((client, role))
+                result.append((client, role, req))
         return result
 
     def _get_warm_reattached_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
@@ -1147,14 +1152,13 @@ class PushStream:
             )
         ]
 
-    def _max_active_output_delay_us(self) -> int:
-        """Return the largest output delay among active audio roles."""
-        roles = self._get_audio_roles()
-        if not roles:
-            return 0
-        return max(role.get_output_delay_us() for _, role in roles)
-
-    def _role_send_ahead_us(self, role: Role, *, include_hold_back: bool = True) -> int:
+    def _role_send_ahead_us(
+        self,
+        role: Role,
+        *,
+        include_hold_back: bool = True,
+        req: AudioRequirements | None = None,
+    ) -> int:
         """Per-role send-ahead floor.
 
         Both cases floor at min_buffer + hold_back + output_delay. Buffered streams extend the
@@ -1165,23 +1169,27 @@ class PushStream:
         """
         min_buffer_us = role.get_min_buffer_us()
         if include_hold_back:
-            min_buffer_us += self._role_hold_back_us(role)
+            min_buffer_us += self._role_hold_back_us(role, req)
         output_delay_us = role.get_output_delay_us()
         if self._is_live:
             return max(min_buffer_us, MIN_LEAD_FLOOR_US) + output_delay_us
         lead_us = max(min_buffer_us, role.get_required_lead_time_us(), MIN_LEAD_FLOOR_US)
         return lead_us + output_delay_us
 
-    def _min_send_ahead_us(self) -> int:
+    def _min_send_ahead_us(
+        self, audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]] | None = None
+    ) -> int:
         """Return the common send-ahead floor across active audio roles."""
-        roles = self._get_audio_roles()
-        if not roles:
+        if audio_roles is None:
+            audio_roles = self._scan_audio_roles()
+        if not audio_roles:
             return DEFAULT_INITIAL_DELAY_US
-        return max(self._role_send_ahead_us(role) for _, role in roles)
+        return max(self._role_send_ahead_us(role, req=req) for _client, role, req in audio_roles)
 
-    def _role_hold_back_us(self, role: Role) -> int:
+    def _role_hold_back_us(self, role: Role, req: AudioRequirements | None = None) -> int:
         """Return how much audio the role's resampler and encoder can hold back between commits."""
-        req = role.get_audio_requirements()
+        if req is None:
+            req = role.get_audio_requirements()
         if req is None:
             return 0
         hold_back_us = req.transformer.frame_duration_us if req.transformer is not None else 0
@@ -1253,7 +1261,8 @@ class PushStream:
         """
         if not self._channel_timing:
             return
-        active_channels = self._get_active_audio_channels()
+        audio_roles = self._scan_audio_roles()
+        active_channels = self._get_active_audio_channels(audio_roles)
         active_timings = [t for ch, t in self._channel_timing.items() if ch in active_channels]
         if not active_timings:
             # Fall back to all channel timings when no audio roles are active yet
@@ -1266,7 +1275,9 @@ class PushStream:
         max_timing_us = max(active_timings)
         now_us = self._clock.now_us()
         ahead_us = max_timing_us - now_us
-        effective_limit_us = max_buffer_us + self._max_active_output_delay_us()
+        effective_limit_us = max_buffer_us + max(
+            (role.get_output_delay_us() for _client, role, _req in audio_roles), default=0
+        )
         if ahead_us > effective_limit_us:
             await asyncio.sleep(min((ahead_us - effective_limit_us) / 1_000_000, 1.0))
 
@@ -1495,9 +1506,18 @@ class PushStream:
             durations_us = self._calculate_channel_durations(prepared)
             self._warn_duration_misalignment(durations_us)
 
+            # No await separates the timeline steps below, so one scan serves them all.
+            # The clock is read before the scan, whose duration must not move the timeline.
+            now_us = self._clock.now_us()
+            audio_roles = self._scan_audio_roles()
+            active_channels = self._get_active_audio_channels(audio_roles)
+
             # Capture play_start_us for each channel
             channel_play_start = self._resolve_channel_play_start(
                 prepared,
+                audio_roles,
+                active_channels,
+                now_us=now_us,
                 play_start_us=play_start_us,
             )
 
@@ -1521,7 +1541,7 @@ class PushStream:
             reference_duration_us = max(durations_us.values(), default=0)
             if reference_duration_us > 0:
                 base_start_us = min(channel_play_start.values())
-                for channel_id in self._get_active_audio_channels():
+                for channel_id in active_channels:
                     if channel_id in prepared:
                         continue
                     if channel_id not in self._channel_timing:
@@ -1591,7 +1611,10 @@ class PushStream:
     def _resolve_channel_play_start(
         self,
         prepared: dict[UUID, tuple[bytes, AudioFormat]],
+        audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]],
+        active_channels: set[UUID],
         *,
+        now_us: int,
         play_start_us: int | None,
     ) -> dict[UUID, int]:
         """Resolve play-start timestamp per prepared channel and initialize timing."""
@@ -1607,12 +1630,11 @@ class PushStream:
             return channel_play_start
 
         # Auto-calculate mode (existing behavior).
-        now_us = self._clock.now_us()
-        target_min_us = now_us + self._min_send_ahead_us()
+        target_min_us = now_us + self._min_send_ahead_us(audio_roles)
         # Limit timeline sharing/rebase inputs to channels participating in this commit
         # (active subscribers + prepared payloads). This excludes stale timing entries
         # from inactive channels.
-        active_or_prepared_channels = self._get_active_audio_channels() | set(prepared)
+        active_or_prepared_channels = active_channels | set(prepared)
         for channel_id in prepared:
             if channel_id not in self._channel_timing:
                 shared_candidates = [
@@ -1830,11 +1852,12 @@ class PushStream:
         ] = defaultdict(list)
 
         # Encode reattached roles without delivering to them, so their late-join replay has no hole.
-        for client, role in [*self._get_audio_roles(), *self._get_warm_reattached_audio_roles()]:
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-
+        reattached = [
+            (client, role, req)
+            for client, role in self._get_warm_reattached_audio_roles()
+            if (req := role.get_audio_requirements()) is not None
+        ]
+        for client, role, req in [*self._scan_audio_roles(), *reattached]:
             channel_id = req.channel_id or MAIN_CHANNEL
             if channel_id not in prepared:
                 continue
@@ -1844,15 +1867,13 @@ class PushStream:
 
         return roles_by_pcm
 
-    def _get_active_audio_channels(self) -> set[UUID]:
+    def _get_active_audio_channels(
+        self, audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]] | None = None
+    ) -> set[UUID]:
         """Return channels currently used by connected audio roles."""
-        channels: set[UUID] = set()
-        for _client, role in self._get_audio_roles():
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-            channels.add(req.channel_id or MAIN_CHANNEL)
-        return channels
+        if audio_roles is None:
+            audio_roles = self._scan_audio_roles()
+        return {req.channel_id or MAIN_CHANNEL for _client, _role, req in audio_roles}
 
     async def _resample_for_roles(
         self,
@@ -2218,7 +2239,7 @@ class PushStream:
     ) -> dict[TransformKey, list[CachedChunk]]:
         """Deliver encoded frames to their roles and return them for the late-join cache."""
         cache_results: defaultdict[TransformKey, list[CachedChunk]] = defaultdict(list)
-        active_roles = {role for _client, role in self._get_audio_roles()}
+        active_roles = {role for _client, role, _req in self._scan_audio_roles()}
         joining_keys = {
             self._build_transform_key(join_req, join_req.channel_id or MAIN_CHANNEL, role)
             for role in [
