@@ -2488,9 +2488,11 @@ class PushStream:
             if not self._other_roles_use_transform_key(stale_tkey, role):
                 self._transform_last_input_end_us.pop(stale_tkey, None)
 
-    def _leave_catchups(self, role: Role) -> None:
-        """Remove role from every catch-up and clean up the key of each running one it cancels."""
+    def _leave_catchups(self, role: Role, *, keep: TransformKey | None = None) -> None:
+        """Remove the role from other catch-ups and cancel those left without recipients."""
         for tkey in list(self._catchup_roles.keys()):
+            if tkey == keep:
+                continue
             roles = self._catchup_roles[tkey]
             roles.pop(role, None)
             if not roles:
@@ -2554,6 +2556,11 @@ class PushStream:
             role: The role that joined.
         """
         self._audio_roles_changed.set()
+        # A warm reconnect can reuse the role with a different format before a deferred join.
+        if self._catchup_roles and (req := role.get_audio_requirements()) is not None:
+            self._leave_catchups(
+                role, keep=self._build_transform_key(req, req.channel_id or MAIN_CHANNEL, role)
+            )
         # Join immediately so replay anchors to the current shared timeline.
         # Deferring by wall-clock time can desynchronize grouped players.
         if self._commit_in_flight > 0:
@@ -3292,7 +3299,11 @@ class PushStream:
             encoded_cache: deque[CachedChunk] = self._role_chunk_cache.get(cache_key, deque())
             chunks_to_send = list(encoded_cache)
             catchup_roles = self._catchup_roles.get(cache_key, {role: None})
+            active_roles = {r for _client, r, _req in self._scan_audio_roles()}
             for r, joined_target_us in catchup_roles.items():
+                # A reattached role still awaiting client/state replays from the cache on join.
+                if r not in active_roles:
+                    continue
                 # Encoder warm-up and the chunk straddling target_ts start short of the send-ahead.
                 not_before_us = target_ts if joined_target_us is None else joined_target_us
                 self._send_cached_chunks_to_role(
