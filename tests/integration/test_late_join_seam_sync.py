@@ -136,6 +136,8 @@ async def test_late_joiner_stays_aligned_after_catchup_handoff(
             handoff_us = max(stream._channel_timing.values())  # noqa: SLF001
             await group.add_client(joiner)
             assert stream._catchup_state, "joiner did not replay from the PCM cache"  # noqa: SLF001
+            # The replay encodes on a worker thread, which the commits below would outrun.
+            await asyncio.gather(*stream._catchup_tasks.values())  # noqa: SLF001
         await commit(index, advance=index >= lead_slices)
 
     reference = player_timeline(reference_conn.events)
