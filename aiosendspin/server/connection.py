@@ -3073,13 +3073,22 @@ class SendspinConnection:
         self._client_state_received = True
 
         for role in self._client.active_roles:
-            role.on_client_state(payload)
+            self._dispatch_role_state(role, payload)
         if became_available:
             # After the dispatch, so streams start from this state's role configuration.
             await self._client.handle_availability_change(available=True)
         if released:
             # After the dispatch, so the join schedules with this state's timing.
             self._release_roles(released)
+
+    def _dispatch_role_state(self, role: Role, payload: ClientStatePayload) -> None:
+        previous_delay_us = (
+            role.get_output_delay_us() if role.role_family in self._blocked_until_us else None
+        )
+        role.on_client_state(payload)
+        if previous_delay_us is not None and role.get_output_delay_us() != previous_delay_us:
+            self._unblock_role(role.role_family)
+            self._wake_writer()
 
     @staticmethod
     def _role_state_objects(payload: ClientStatePayload) -> dict[str, object]:

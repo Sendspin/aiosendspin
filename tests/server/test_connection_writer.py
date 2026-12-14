@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Never
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +17,7 @@ from aiosendspin.models import pack_binary_header_raw
 from aiosendspin.models.artwork import pack_artwork_cancel, pack_artwork_parts
 from aiosendspin.models.color import ColorStatePayload
 from aiosendspin.models.core import (
+    ClientStatePayload,
     ClientTimeMessage,
     ClientTimePayload,
     GroupUpdateMessage,
@@ -68,6 +69,8 @@ from aiosendspin.server.roles.base import AudioChunk, BinaryHandling
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
 from tests.integration.sync_harness import DummyServer
 from tests.noise.conftest import FakeWebSocket, make_paired_sessions
+from tests.server.test_multi_server import _MockServer
+from tests.server.test_role_activation import _PLAYER_STATE, _hello
 
 
 @dataclass(slots=True)
@@ -480,6 +483,49 @@ async def test_writer_tops_up_a_full_buffer_with_several_chunks_per_wakeup(
     assert len(sent) == 45
 
     await conn.disconnect(retry_connection=False)
+
+
+@pytest.mark.asyncio
+async def test_writer_rechecks_full_buffer_when_output_delay_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delay increase brings queued audio due before the writer's next batched refill."""
+    monkeypatch.setattr(audio_module, "_PACING_OFFSET_STEPS", 1)
+    clock = ManualClock(now_us_value=1_000_000)
+    server = _MockServer(loop=asyncio.get_running_loop(), clock=clock)  # type: ignore[arg-type]
+    conn, sent = await _start_recording_connection(server)
+    pcm = bytes(4800)
+    hello = _hello(["player@v1"])
+    assert hello.player_support is not None
+    hello.player_support.buffer_capacity = 20 * (PLAYER_AUDIO_HEADER_SIZE + len(pcm))
+    client = server.get_or_create_client(hello.client_id)
+    conn._client = client  # noqa: SLF001
+    client.attach_connection(
+        conn, client_info=hello, negotiated_roles=["player@v1"], active_roles=["player@v1"]
+    )
+    state = replace(_PLAYER_STATE, min_buffer_ms=20)
+    await conn._handle_client_state(ClientStatePayload(available=True, player=state))  # noqa: SLF001
+    role = client.role("player@v1")
+    assert isinstance(role, PlayerV1Role)
+    role.on_stream_start()
+    timestamps = [clock.now_us() + i * 25_000 for i in range(26)]
+    for timestamp in timestamps:
+        role.on_audio_chunk(
+            AudioChunk(data=pcm, timestamp_us=timestamp, duration_us=25_000, byte_count=len(pcm))
+        )
+
+    try:
+        await _drain_one(conn, sent)
+        assert len(sent) == 20
+
+        clock.advance_us(5_000)
+        await conn._handle_client_state(  # noqa: SLF001
+            ClientStatePayload(available=True, player=replace(state, output_delay_ms=450))
+        )
+        await _drain_one(conn, sent)
+        assert [unpack_player_audio_header(frame).timestamp_us for frame in sent] == timestamps
+    finally:
+        await conn.disconnect(retry_connection=False)
 
 
 @pytest.mark.asyncio
@@ -1527,7 +1573,7 @@ async def test_first_slow_send_warns_soon_after_boot(caplog: pytest.LogCaptureFi
 
 
 async def _start_recording_connection(
-    server: _DummyServer,
+    server: _DummyServer | _MockServer,
 ) -> tuple[SendspinConnection, list[bytes]]:
     sent: list[bytes] = []
 
