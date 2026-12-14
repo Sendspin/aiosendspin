@@ -416,16 +416,15 @@ class VisualizerFeatureExtractor:
 
     def _append_pcm(self, raw: np.ndarray, frame_count: int) -> None:
         end = self._buf_len + frame_count
+        if end > self._buffer.shape[1] and self._buf_len > self._max_window_samples:
+            self._shift_buffer(self._buf_len - self._max_window_samples)
+            end = self._buf_len + frame_count
+        base_capacity = self._max_window_samples + _BUFFER_SLACK
         if end > self._buffer.shape[1]:
-            if self._buf_len > self._max_window_samples:
-                self._shift_buffer(self._buf_len - self._max_window_samples)
-                end = self._buf_len + frame_count
-            base_capacity = self._max_window_samples + _BUFFER_SLACK
-            if end > self._buffer.shape[1]:
-                self._resize_buffer(max(self._buffer.shape[1] * 2, end))
-            elif self._buffer.shape[1] > 2 * max(end, base_capacity):
-                # Give back the room a long chunk needed, so a copy of the extractor stays small.
-                self._resize_buffer(max(end, base_capacity))
+            self._resize_buffer(max(self._buffer.shape[1] * 2, end))
+        elif self._buffer.shape[1] > 2 * max(end, base_capacity):
+            # Give back the room a long chunk needed, so a copy of the extractor stays small.
+            self._resize_buffer(max(end, base_capacity))
         start = self._buf_len
         frames = raw[: frame_count * self._channels].reshape(frame_count, self._channels)
         np.multiply(frames.T, _PCM16_SCALE, out=self._buffer[:, start:end])
