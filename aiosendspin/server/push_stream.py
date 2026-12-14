@@ -3285,13 +3285,17 @@ class PushStream:
                 # that would back-shift live chunks via candidate_base.
                 self._catchup_state.pop(cache_key, None)
                 self._catchup_roles.pop(cache_key, None)
-                self._role_chunk_cache.pop(cache_key, None)
-                self._transform_last_input_end_us.pop(cache_key, None)
-                if encoder is not None:
-                    with self._transformer_lock:
-                        encoder.reset()
+                self._drop_catchup_output(cache_key, encoder)
             if owns_key:
                 self._catchup_tasks.pop(cache_key, None)
+
+    def _drop_catchup_output(self, tkey: TransformKey, encoder: AudioTransformer | None) -> None:
+        """Drop what a catch-up encoded for its key and reset its encoder."""
+        self._role_chunk_cache.pop(tkey, None)
+        with self._transformer_lock:
+            self._transform_last_input_end_us.pop(tkey, None)
+            if encoder is not None:
+                encoder.reset()
 
     def _cancel_catchup_tasks(self) -> None:
         for task in self._catchup_tasks.values():
