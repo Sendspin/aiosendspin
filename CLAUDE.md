@@ -11,6 +11,8 @@ This guidance is aimed at Claude Code but may also be suitable for other AI tool
 ./scripts/run-in-env.sh pytest               # Run tests only
 ./scripts/run-in-env.sh pytest tests/server/test_push_stream_behavior.py -v  # Run specific test file
 ./scripts/run-in-env.sh pytest -k "test_name"  # Run tests matching pattern
+./scripts/run-in-env.sh python scripts/benchmark_server.py --list  # Named scenarios that measure server CPU, loop lag and memory
+./scripts/run-in-env.sh python scripts/benchmark_server.py flac-10 --out /tmp/bench/before/flac-10.json  # One folder per code version, print each with --table <dir>
 ```
 
 ## Specification
