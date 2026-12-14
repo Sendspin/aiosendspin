@@ -657,12 +657,9 @@ class SendspinConnection:
         roles_to_drop = list(self._epoch_by_role.keys()) if roles is None else roles
         for role in roles_to_drop:
             self._epoch_by_role[role] += 1
-            if role in self._blocked_until_us:
-                # The backpressure deadline was computed against audio that is
-                # now invalid; new-epoch work must not wait behind it.
-                self._blocked_until_us.pop(role, None)
-                self._block_generation[role] += 1
-                self._schedule_role_head(role)
+            # The backpressure deadline was computed against audio that is
+            # now invalid. New-epoch work must not wait behind it.
+            self._unblock_role(role)
         self._wake_writer()
 
     def _drop_pending_binary_from(self, roles: list[str] | None, timestamp_us: int) -> None:
@@ -682,11 +679,8 @@ class SendspinConnection:
                 self._role_queues[role] = kept
             # Messages queued from here on sort after the kept ones, not after the dropped ones.
             self._last_enqueued_ts_by_role[role] = max((item[0] for item in kept), default=0)
-            if role in self._blocked_until_us:
-                # The backpressure deadline may belong to a dropped message.
-                self._blocked_until_us.pop(role, None)
-                self._block_generation[role] += 1
-                self._schedule_role_head(role)
+            # The backpressure deadline may belong to a dropped message.
+            self._unblock_role(role)
         self._pending_binary = [
             pending
             for pending in self._pending_binary
@@ -3404,6 +3398,11 @@ class SendspinConnection:
         generation = self._block_generation[role] + 1
         self._block_generation[role] = generation
         heapq.heappush(self._delayed_roles, (ready_at_us, generation, role))
+
+    def _unblock_role(self, role: str) -> None:
+        if self._blocked_until_us.pop(role, None) is not None:
+            self._block_generation[role] += 1
+            self._schedule_role_head(role)
 
     def _promote_ready_roles(self, now_us: int) -> None:
         while self._delayed_roles and self._delayed_roles[0][0] <= now_us:
