@@ -12,9 +12,9 @@ import pytest
 from PIL import Image
 
 from aiosendspin.models.artwork import ArtworkStatePayload
-from aiosendspin.models.core import ClientStatePayload, StreamStartMessage
+from aiosendspin.models.core import ClientHelloPayload, ClientStatePayload, StreamStartMessage
 from aiosendspin.models.source import SourceStatePayload
-from aiosendspin.models.types import PlaybackStateType, Roles
+from aiosendspin.models.types import AudioCodec, PlaybackStateType, Roles
 from aiosendspin.models.visualizer import VisualizerStatePayload
 from aiosendspin.noise.trust_store import PskCategory
 from aiosendspin.server.audio import AudioFormat
@@ -112,10 +112,10 @@ async def test_add_client_sends_no_stream_start_to_unavailable_player() -> None:
 
 
 async def _joiner_in_playing_group(
-    monkeypatch: pytest.MonkeyPatch, audio_s: int, roles: list[str] | None = None
+    monkeypatch: pytest.MonkeyPatch, audio_s: int, hello: ClientHelloPayload | None = None
 ) -> tuple[SendspinConnection, PushStream]:
     """Return a connection awaiting its initial client/state, grouped with a playing owner."""
-    conn, _fake = await _connect(_hello(roles or [Roles.PLAYER.value]), send_state=False)
+    conn, _fake = await _connect(hello or _hello([Roles.PLAYER.value]), send_state=False)
     conn._subscribe_activity_events()  # noqa: SLF001
     server = conn._server  # noqa: SLF001
     monkeypatch.setattr(
@@ -133,7 +133,7 @@ async def _joiner_in_playing_group(
     owner.mark_connected()
     await owner.group.add_client(joiner)
     stream = owner.group.start_stream()
-    # The owner shares the joiner's format, so the join replays its cached chunks at once.
+    # The owner's PCM is ready for immediate replay.
     stream.prepare_audio(bytes(48000 * audio_s * 4), _FORMAT)
     await stream.commit_audio()
     return conn, stream
@@ -310,6 +310,81 @@ async def test_warm_reconnect_resumes_without_a_gap_when_audio_precedes_the_stat
     for previous, entry in pairwise(binary):
         assert previous.binary is not None
         assert entry.timestamp_us == previous.timestamp_us + (previous.binary.duration_us or 0)
+    stream.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec", [AudioCodec.PCM, AudioCodec.FLAC])
+@pytest.mark.parametrize("before_state", [True, False], ids=["before_state", "after_state"])
+async def test_warm_reconnect_during_replay_uses_the_announced_format(
+    monkeypatch: pytest.MonkeyPatch,
+    codec: AudioCodec,
+    before_state: bool,  # noqa: FBT001
+) -> None:
+    """A replay that spans a reconnect must wait for, and match, the new client/state."""
+    monkeypatch.setattr(LoopClock, "now_us", lambda _self: 0)
+    hello = _hello([Roles.PLAYER.value])
+    assert hello.player_support is not None
+    formats = hello.player_support.supported_formats
+    flac = dataclasses.replace(formats[0], codec=AudioCodec.FLAC)
+    formats.append(flac)
+    audio_s = 4
+    conn, stream = await _joiner_in_playing_group(monkeypatch, audio_s=audio_s, hello=hello)
+    encoding = asyncio.Event()
+    resume = asyncio.Event()
+    encode = stream._encode_catchup_sequence  # noqa: SLF001
+
+    async def paused_encode(*args: Any, **kwargs: Any) -> Any:
+        encoding.set()
+        await resume.wait()
+        return await encode(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_encode_catchup_sequence", paused_encode)
+    flac_state = dataclasses.replace(_PLAYER_STATE, format=flac)
+    await conn._handle_client_state(  # noqa: SLF001
+        ClientStatePayload(available=True, player=flac_state)
+    )
+    await asyncio.wait_for(encoding.wait(), timeout=2)
+    peer = conn._server.get_or_create_client("peer")  # noqa: SLF001
+    peer_connection = _RecordingConnection()
+    peer_hello = _owner_hello("peer")
+    assert peer_hello.player_support is not None
+    peer_hello.player_support.supported_formats[:] = [flac]
+    peer.attach_connection(
+        peer_connection,  # type: ignore[arg-type]
+        client_info=peer_hello,
+        negotiated_roles=[Roles.PLAYER.value],
+        active_roles=[Roles.PLAYER.value],
+    )
+    peer.mark_connected()
+    await _client(conn).group.add_client(peer)
+
+    await conn.disconnect()
+    conn, _fake = await _connect(
+        hello,
+        send_state=False,
+        server=conn._server,  # type: ignore[arg-type]  # noqa: SLF001
+    )
+    if before_state:
+        resume.set()
+        await asyncio.gather(*stream._catchup_tasks.values())  # noqa: SLF001
+        assert not _queued_player_entries(conn)
+
+    state = flac_state if codec == AudioCodec.FLAC else _PLAYER_STATE
+    await conn._handle_client_state(ClientStatePayload(available=True, player=state))  # noqa: SLF001
+    resume.set()
+    await asyncio.gather(*stream._catchup_tasks.values())  # noqa: SLF001
+
+    queued = _queued_player_entries(conn)
+    (start,) = [e.json_message for e in queued if isinstance(e.json_message, StreamStartMessage)]
+    assert start.payload.player is not None
+    assert start.payload.player.codec == codec
+    audio = [e.binary.data for e in queued if e.binary is not None]
+    assert peer_connection.binary_count > 0
+    if codec == AudioCodec.PCM:
+        assert b"".join(audio) == bytes(48000 * audio_s * 4)
+    else:
+        assert len(audio) == peer_connection.binary_count
     stream.stop()
 
 
@@ -502,7 +577,7 @@ async def test_visualizer_stream_starts_once_the_reconnected_client_is_available
 ) -> None:
     """A visualizer in a playing group gets stream/start only once the client is available."""
     conn, stream = await _joiner_in_playing_group(
-        monkeypatch, audio_s=2, roles=[Roles.PLAYER.value, Roles.VISUALIZER.value]
+        monkeypatch, audio_s=2, hello=_hello([Roles.PLAYER.value, Roles.VISUALIZER.value])
     )
     visualizer = VisualizerStatePayload(types=["loudness"], rate_max=30)
 
