@@ -1798,6 +1798,8 @@ class PushStream:
                     self._role_chunk_cache[cache_key].extend(cached_chunks)
                 # Yield so historical injection doesn't starve the event loop.
                 await asyncio.sleep(0)
+                if not self._is_generation_active(commit_generation):
+                    return
             self._channels_with_committed_audio.add(channel_id)
 
     def _advance_channel_timing(self, channel_id: UUID, sample_count: int, sample_rate: int) -> int:
