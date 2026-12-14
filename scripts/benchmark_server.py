@@ -640,6 +640,7 @@ async def _run(args: argparse.Namespace, name: str, scenario: Scenario) -> dict[
                 join["add_client_ms"] = round((clock.now_us() - join["at_us"]) / 1000, 2)
                 await asyncio.sleep(3.0)
                 join["cpu_s_3s_after"] = round(sum(_cpu_s()) - cpu_before, 3)
+                join["lag_end"] = len(lag.lags_ms)
                 continue
             if images and elapsed >= artwork_sets * args.artwork_interval_s:
                 start = time.perf_counter()
@@ -732,7 +733,7 @@ async def _run(args: argparse.Namespace, name: str, scenario: Scenario) -> dict[
         if join is not None:
             late_stats = clients[str(late_index)]
             first = late_stats["first_arrival_us"]
-            lags_after = lag.lags_ms[join["lag_index"] : join["lag_index"] + 300]
+            lags_after = lag.lags_ms[join["lag_index"] : join["lag_end"]]
             result["late_join"] = {
                 "add_client_ms": join["add_client_ms"],
                 "first_audio_after_ms": round((first - join["at_us"]) / 1000, 1) if first else None,
