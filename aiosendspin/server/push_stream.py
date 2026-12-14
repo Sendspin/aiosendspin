@@ -2428,15 +2428,7 @@ class PushStream:
         self._pending_join_roles.discard(role)
         self._resume_at_us.pop(role, None)
         # Cancel the catch-up before the reset below, so its worker encodes nothing after it.
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
+        self._leave_catchups(role)
         req = role.get_audio_requirements()
         if req is not None:
             channel_id = req.channel_id or MAIN_CHANNEL
@@ -2468,6 +2460,18 @@ class PushStream:
             if not self._other_roles_use_transform_key(stale_tkey, role):
                 self._transform_last_input_end_us.pop(stale_tkey, None)
 
+    def _leave_catchups(self, role: Role) -> None:
+        """Remove role from every catch-up and cancel the ones it was the last role of."""
+        for tkey in list(self._catchup_roles.keys()):
+            roles = self._catchup_roles[tkey]
+            roles.pop(role, None)
+            if not roles:
+                self._catchup_roles.pop(tkey, None)
+                self._catchup_state.pop(tkey, None)
+                task = self._catchup_tasks.pop(tkey, None)
+                if task is not None:
+                    task.cancel()
+
     def on_role_format_changed(self, role: Role, *, resume_at_us: int | None = None) -> None:
         """Rejoin a role whose audio format changed mid-stream.
 
@@ -2478,15 +2482,7 @@ class PushStream:
         _pending_join_roles, which excludes it from live delivery.
         """
         # Cancel catch-ups before the resets below, so their workers encode nothing after them.
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
+        self._leave_catchups(role)
 
         # Invalidate transform key cache entries for this role
         role_id = id(role)
