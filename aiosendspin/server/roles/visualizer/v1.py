@@ -413,6 +413,7 @@ class VisualizerV1Role(Role):
                 channels=req.channels,
                 last_emit_ts_us=last_emit_ts_us,
             )
+            self._extractor = None
             return
         self._shared_feed = None
         self._extractor = VisualizerFeatureExtractor(
