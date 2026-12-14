@@ -1935,6 +1935,7 @@ async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> 
 
     reset_calls_before_leave = transformer.reset_calls
     stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    reset_calls = transformer.reset_calls
     # A replacement on the same key goes live before the cancelled catch-up finishes.
     replacement_chunk = CachedChunk(
         timestamp_us=0, duration_us=25_000, payload=b"live", byte_count=4
@@ -1943,9 +1944,10 @@ async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> 
     stream._transform_last_input_end_us[cache_key] = 25_000  # noqa: SLF001
     await asyncio.wait([cancelled])
 
-    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert reset_calls > reset_calls_before_leave
     assert not transformer.reset_overlapped_process
     assert transformer.process_calls == 1
+    assert transformer.reset_calls == reset_calls
     assert list(stream._role_chunk_cache[cache_key]) == [replacement_chunk]  # noqa: SLF001
     assert stream._transform_last_input_end_us[cache_key] == 25_000  # noqa: SLF001
 
@@ -2002,6 +2004,61 @@ async def test_format_change_while_catchup_encodes_clears_the_old_key() -> None:
     await _drain_catchup_tasks(stream)
 
     assert old_key not in stream._transform_last_input_end_us  # noqa: SLF001
+
+
+def _move_to_another_channel(role: _DummyRole) -> None:
+    moved = _CountingBlockingTransformer()
+    moved.release.set()
+    role._requirements = replace(  # noqa: SLF001
+        role.get_audio_requirements(),
+        channel_id=UUID("77777777-7777-7777-7777-777777777777"),
+        transformer=moved,
+    )
+
+
+@pytest.mark.asyncio
+async def test_leave_after_a_channel_move_clears_the_key_its_catchup_started_on() -> None:
+    """A leave clears its cancelled catch-up's key, also once the role reports another channel."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((old_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    partial = CachedChunk(timestamp_us=0, duration_us=25_000, payload=b"partial", byte_count=7)
+    stream._role_chunk_cache[old_key] = deque([partial])  # noqa: SLF001
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    _move_to_another_channel(joiner)
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    await asyncio.wait([cancelled])
+
+    assert old_key not in stream._role_chunk_cache  # noqa: SLF001
+    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert not transformer.reset_overlapped_process
+
+
+@pytest.mark.asyncio
+async def test_clear_after_a_channel_move_resets_the_encoder_its_catchup_started_with() -> None:
+    """clear() resets a catch-up's encoder, also once the role reports another channel."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    _move_to_another_channel(joiner)
+
+    reset_calls_before_clear = transformer.reset_calls
+    stream.clear()
+    await asyncio.wait([cancelled])
+
+    assert transformer.reset_calls == reset_calls_before_clear + 1
+    assert not transformer.reset_overlapped_process
 
 
 @pytest.mark.asyncio

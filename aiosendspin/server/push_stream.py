@@ -1032,6 +1032,8 @@ class PushStream:
         # Roles waiting on each catch-up, with the late-join target of roles that joined it mid-run.
         self._catchup_roles: dict[TransformKey, dict[Role, int | None]] = {}
         self._catchup_tasks: dict[TransformKey, asyncio.Task[None]] = {}
+        # Encoder each catch-up started with, which a role that moved channels no longer reports.
+        self._catchup_encoders: dict[TransformKey, AudioTransformer | None] = {}
         # Set whenever a new PCM chunk lands in `_pcm_chunk_cache`. Catch-up tasks
         # await this so they keep up with quick commits.
         self._pcm_cache_signal: asyncio.Event | None = None
@@ -2428,16 +2430,16 @@ class PushStream:
         self._pending_join_roles.discard(role)
         self._resume_at_us.pop(role, None)
         # Cancel the catch-up before the reset below, so its worker encodes nothing after it.
-        cancelled = self._leave_catchups(role)
+        self._leave_catchups(role)
         req = role.get_audio_requirements()
         if req is not None:
             channel_id = req.channel_id or MAIN_CHANNEL
             tkey = self._build_transform_key(req, channel_id, role)
-            if tkey in cancelled or not self._other_roles_use_transform_key(tkey, role):
+            if not self._other_roles_use_transform_key(tkey, role):
                 self._role_chunk_cache.pop(tkey, None)
-                with self._transformer_lock:
-                    self._transform_last_input_end_us.pop(tkey, None)
-                    if req.transformer is not None:
+                self._transform_last_input_end_us.pop(tkey, None)
+                if req.transformer is not None:
+                    with self._transformer_lock:
                         req.transformer.reset()
             if not self._other_roles_share_resampler_shape(req, channel_id, role):
                 # Drop orphan resampler so a rejoin sees no stale FIR state.
@@ -2460,21 +2462,20 @@ class PushStream:
             if not self._other_roles_use_transform_key(stale_tkey, role):
                 self._transform_last_input_end_us.pop(stale_tkey, None)
 
-    def _leave_catchups(self, role: Role) -> set[TransformKey]:
-        """Remove role from every catch-up and return the keys of running ones it cancelled."""
-        cancelled: set[TransformKey] = set()
+    def _leave_catchups(self, role: Role) -> None:
+        """Remove role from every catch-up and clean up the key of each running one it cancels."""
         for tkey in list(self._catchup_roles.keys()):
             roles = self._catchup_roles[tkey]
             roles.pop(role, None)
             if not roles:
                 self._catchup_roles.pop(tkey, None)
+                encoder = self._catchup_encoders.pop(tkey, None)
                 # Only a running catch-up owns its key. A finished one shares it with live roles.
                 if self._catchup_state.pop(tkey, None) == "catching_up":
-                    cancelled.add(tkey)
+                    self._drop_catchup_output(tkey, encoder)
                 task = self._catchup_tasks.pop(tkey, None)
                 if task is not None:
                     task.cancel()
-        return cancelled
 
     def on_role_format_changed(self, role: Role, *, resume_at_us: int | None = None) -> None:
         """Rejoin a role whose audio format changed mid-stream.
@@ -2486,7 +2487,7 @@ class PushStream:
         _pending_join_roles, which excludes it from live delivery.
         """
         # Cancel catch-ups before the resets below, so their workers encode nothing after them.
-        cancelled = self._leave_catchups(role)
+        self._leave_catchups(role)
 
         # Invalidate transform key cache entries for this role
         role_id = id(role)
@@ -2496,14 +2497,14 @@ class PushStream:
                 stale_transform_keys.add(self._transform_key_cache[cache_key])
                 self._transform_key_cache.pop(cache_key, None)
         for stale_tkey in stale_transform_keys:
-            if stale_tkey in cancelled or not self._other_roles_use_transform_key(stale_tkey, role):
+            if not self._other_roles_use_transform_key(stale_tkey, role):
                 # Sole user of the old format: drop its encoded cache and
                 # reset the encoder so a change back starts clean.
+                self._transform_last_input_end_us.pop(stale_tkey, None)
                 self._role_chunk_cache.pop(stale_tkey, None)
                 transformer = self._group.transformer_pool.get(stale_tkey)
-                with self._transformer_lock:
-                    self._transform_last_input_end_us.pop(stale_tkey, None)
-                    if transformer is not None:
+                if transformer is not None:
+                    with self._transformer_lock:
                         transformer.reset()
 
         if resume_at_us is None:
@@ -2535,7 +2536,7 @@ class PushStream:
             return
         self._do_role_join(role)
 
-    def _do_role_join(self, role: Role) -> None:
+    def _do_role_join(self, role: Role) -> None:  # noqa: PLR0915
         """Execute role join with cached chunk replay."""
         self._pending_join_roles.discard(role)
         if any(
@@ -2610,6 +2611,7 @@ class PushStream:
 
                 self._catchup_state[cache_key] = "catching_up"
                 self._catchup_roles[cache_key] = {role: None}
+                self._catchup_encoders[cache_key] = req.transformer
                 task = create_task(self._start_catchup_encoding(role, req, channel_id, cache_key))
                 # An eager task can finish inside create_task, after its own
                 # cleanup already removed the map entry. Don't re-add it.
@@ -3285,6 +3287,7 @@ class PushStream:
                 # that would back-shift live chunks via candidate_base.
                 self._catchup_state.pop(cache_key, None)
                 self._catchup_roles.pop(cache_key, None)
+                self._catchup_encoders.pop(cache_key, None)
                 self._drop_catchup_output(cache_key, encoder)
             if owns_key:
                 self._catchup_tasks.pop(cache_key, None)
@@ -3300,20 +3303,14 @@ class PushStream:
     def _cancel_catchup_tasks(self) -> None:
         for task in self._catchup_tasks.values():
             task.cancel()
-        # Reset every catch-up's encoder, since stop() and clear() reset only roles in the
-        # audio pipeline.
-        transformers = [
-            req.transformer
-            for roles in self._catchup_roles.values()
-            for role in roles
-            if (req := role.get_audio_requirements()) is not None and req.transformer is not None
-        ]
-        with self._transformer_lock:
-            for transformer in transformers:
-                transformer.reset()
+        # Reset every catch-up's encoder, since stop() and clear() reset only the encoders that
+        # pipeline roles currently report.
+        for tkey, encoder in self._catchup_encoders.items():
+            self._drop_catchup_output(tkey, encoder)
         self._catchup_tasks.clear()
         self._catchup_state.clear()
         self._catchup_roles.clear()
+        self._catchup_encoders.clear()
 
     async def flush_audio(self) -> None:
         """
@@ -3795,6 +3792,7 @@ class PushStream:
                 continue
             self._catchup_state[tkey] = "catching_up"
             self._catchup_roles[tkey] = dict.fromkeys(roles)
+            self._catchup_encoders[tkey] = req.transformer
             task = create_task(self._start_catchup_encoding(roles[0], req, channel_id, tkey))
             if not task.done():
                 self._catchup_tasks[tkey] = task
