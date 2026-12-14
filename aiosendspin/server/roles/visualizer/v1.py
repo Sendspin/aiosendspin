@@ -423,11 +423,11 @@ class VisualizerV1Role(Role):
         )
 
     def _reset_extractor(self) -> None:
+        # A reset extractor equals a new one, so the roles cleared together share again.
         if self._shared_feed is not None:
-            # A reset extractor equals a new one, so the roles cleared together share again.
             self._start_extractor(self._shared_feed.config, None)
         elif self._extractor is not None:
-            self._extractor.reset()
+            self._start_extractor(self._extractor.config, None)
 
     def on_audio_chunk(self, chunk: AudioChunk) -> None:
         """Extract per-chunk features and emit one binary per enabled type.

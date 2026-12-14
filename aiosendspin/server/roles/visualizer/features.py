@@ -309,6 +309,11 @@ class VisualizerFeatureExtractor:
         self._pitch_last_ts_us: int | None = None
 
     @property
+    def config(self) -> StreamStartVisualizer:
+        """Stream configuration the frames are computed for."""
+        return self._config
+
+    @property
     def last_emit_ts_us(self) -> int | None:
         """Timestamp of the last periodic frame, None before the first."""
         return self._last_emit_ts_us
