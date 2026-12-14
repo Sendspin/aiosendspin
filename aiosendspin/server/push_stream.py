@@ -2858,8 +2858,8 @@ class PushStream:
         """Encode cached PCM chunks until `is_current` returns False. Worker thread."""
         cached: list[CachedChunk] = []
         for chunk in pcm_chunks:
-            # stop(), clear() and a newer catch-up cancel this one before they reset under the
-            # lock, so no chunk is encoded after their reset.
+            # Whatever cancels this catch-up does so before it resets under the lock, so no
+            # chunk is encoded after the reset.
             with self._transformer_lock:
                 if is_current is not None and not is_current():
                     break
@@ -3074,7 +3074,7 @@ class PushStream:
         owner = self._catchup_roles.get(cache_key)
 
         def is_current() -> bool:
-            """Return False once this catch-up was cancelled. Runs on worker threads."""
+            """Return False once this catch-up was cancelled. Also runs on worker threads."""
             return (
                 self._is_generation_active(generation)
                 and self._catchup_roles.get(cache_key) is owner
@@ -3276,7 +3276,8 @@ class PushStream:
 
             self._catchup_state[cache_key] = "live"
         finally:
-            # Whatever cancelled this catch-up has reset its state, and a replacement may use it.
+            # A cancelled catch-up leaves its key to whatever cancelled it, since a replacement
+            # may already use the key.
             owns_key = is_current()
             if owns_key and self._catchup_state.get(cache_key) != "live":
                 # Catchup ended while still current (e.g. on an error). Clear partial state

@@ -1935,7 +1935,7 @@ async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> 
 
     reset_calls_before_leave = transformer.reset_calls
     stream.on_role_leave(joiner)  # type: ignore[arg-type]
-    # A replacement on the same key goes live before the cancelled worker call returns.
+    # A replacement on the same key goes live before the cancelled catch-up finishes.
     replacement_chunk = CachedChunk(
         timestamp_us=0, duration_us=25_000, payload=b"live", byte_count=4
     )
