@@ -1567,8 +1567,9 @@ async def test_non_main_pcm_catchup_does_not_anchor_to_far_channel_tail() -> Non
 
 
 @pytest.mark.asyncio
-async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
-    """Encoder warm-up output before the joiner's send-ahead is not delivered."""
+@pytest.mark.parametrize("encode_us", [0, 3_000])
+async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead(encode_us: int) -> None:
+    """Each joiner's first chunk meets its send-ahead after warm-up and encoding."""
 
     class TransformerA:
         pending_timestamp_us: int | None = None
@@ -1582,6 +1583,7 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
             return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
+            clock.advance_us(encode_us)
             return [(pcm, 25_000)]
 
         def flush(self) -> list[tuple[bytes, int]]:
@@ -1664,9 +1666,9 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
     await _drain_catchup_tasks(stream)
 
     assert role2.received
-    assert role2.received[0].timestamp_us >= now_us + 300_000
+    assert 300_000 <= role2.received[0].timestamp_us - clock.now_us() < 325_000
     assert role3.received
-    assert role3.received[0].timestamp_us >= now_us + 600_000
+    assert 600_000 <= role3.received[0].timestamp_us - clock.now_us() < 625_000
 
 
 async def _setup_deep_buffer_catchup_join(
@@ -6926,6 +6928,41 @@ async def test_late_joiner_after_clear_from_gets_the_replaced_audio(
     joined = _client_buffer(joiner_conn)
     assert joined[0][0] < starts[60] < joined[-1][0]
     assert joined == [chunk for chunk in _client_buffer(conn) if chunk[0] >= joined[0][0]]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_after_catchup_names_a_chunk_sent_to_the_joiner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed clear just after replay must refer to a chunk the joining player received."""
+    loop = asyncio.get_running_loop()
+    clock = ManualClock()
+    group = _DummyGroup(clients=[_DummyClient([_make_role(required_lead_time_us=0)])])
+    stream = PushStream(loop=loop, clock=clock, group=group)
+    for index in range(8):
+        stream.prepare_audio(_tone(1), _FORMAT_48K)
+        await stream.commit_audio(play_start_us=1_000_000 + index * 25_000)
+
+    clock.advance_us(1_000_000)
+    client, conn = _make_connected_player(loop, group, "joiner", clock=clock)
+    role = client.role("player@v1")
+    assert role is not None
+    role.min_buffer_ms = role.required_lead_time_ms = 0
+    encode = stream._encode_catchup_sequence  # noqa: SLF001
+
+    async def slow_encode(*args: Any, **kwargs: Any) -> list[CachedChunk]:
+        chunks = await encode(*args, **kwargs)
+        clock.advance_us(35_000)
+        return chunks
+
+    monkeypatch.setattr(stream, "_encode_catchup_sequence", slow_encode)
+    stream.on_role_join(role)
+    await _drain_catchup_tasks(stream)
+    sent = {unpack_player_audio_header(data).timestamp_us for data in conn.sent_binary}
+
+    assert await stream.clear_from(1_100_000)
+    (clear,) = [msg for msg in conn.wire if isinstance(msg, StreamClearMessage)]
+    assert clear.payload.from_timestamp in sent
 
 
 @pytest.mark.asyncio
