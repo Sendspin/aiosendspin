@@ -3297,7 +3297,6 @@ class PushStream:
                     if qkey not in established_resampler_keys:
                         self._resamplers[qkey] = qstate
 
-            now_us = self._clock.now_us()
             encoded_cache: deque[CachedChunk] = self._role_chunk_cache.get(cache_key, deque())
             chunks_to_send = list(encoded_cache)
             catchup_roles = self._catchup_roles.get(cache_key, {role: None})
@@ -3307,7 +3306,12 @@ class PushStream:
                 if r not in active_roles:
                     continue
                 # Encoder warm-up and the chunk straddling target_ts start short of the send-ahead.
-                not_before_us = target_ts if joined_target_us is None else joined_target_us
+                now_us = self._clock.now_us()
+                # Reapplying the join cushion could skip a chunk still eligible for a timed clear.
+                not_before_us = max(
+                    target_ts if joined_target_us is None else joined_target_us,
+                    now_us + self._role_send_ahead_us(r, include_hold_back=False),
+                )
                 self._send_cached_chunks_to_role(
                     r,
                     chunks_to_send,
