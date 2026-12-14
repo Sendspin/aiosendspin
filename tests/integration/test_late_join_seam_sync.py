@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from typing import Any
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ from aiosendspin.models.types import AudioCodec
 from aiosendspin.server import push_stream
 from aiosendspin.server.audio import AudioFormat
 from aiosendspin.server.clock import ManualClock
+from aiosendspin.server.push_stream import PushStream
 from aiosendspin.server.roles import AudioRequirements
 from tests.integration.sync_assertions import (
     band_limited_noise,
@@ -89,16 +92,31 @@ def block_output_resampler(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("block_output_resampler")
 # The join slice sets where the catch-up graph's output ends relative to the live graph's.
 @pytest.mark.parametrize(
-    ("live", "lead_slices", "join_after_slices"),
-    [(False, 100, 52), (False, 100, 53), (True, 0, 51)],
-    ids=["buffered-catchup-ahead", "buffered-catchup-behind", "live-short-replay"],
+    ("live", "lead_slices", "join_after_slices", "commits_during_replay"),
+    [(False, 100, 52, 0), (False, 100, 53, 0), (True, 0, 51, 0), (False, 100, 52, 5)],
+    ids=[
+        "buffered-catchup-ahead",
+        "buffered-catchup-behind",
+        "live-short-replay",
+        "buffered-commits-during-replay",
+    ],
 )
 async def test_late_joiner_stays_aligned_after_catchup_handoff(
+    monkeypatch: pytest.MonkeyPatch,
     live: bool,  # noqa: FBT001
     lead_slices: int,
     join_after_slices: int,
+    commits_during_replay: int,
 ) -> None:
     """A replayed joiner must continue its content without a jump when it switches to live."""
+    replay = threading.Event()
+    encode_slice = PushStream._encode_pcm_slice  # noqa: SLF001
+
+    def _gated_encode_slice(*args: Any) -> Any:
+        replay.wait(5.0)
+        return encode_slice(*args)
+
+    monkeypatch.setattr(PushStream, "_encode_pcm_slice", _gated_encode_slice)
     loop = asyncio.get_running_loop()
     clock = ManualClock()
     server = DummyServer(loop=loop, clock=clock)
@@ -136,6 +154,8 @@ async def test_late_joiner_stays_aligned_after_catchup_handoff(
             handoff_us = max(stream._channel_timing.values())  # noqa: SLF001
             await group.add_client(joiner)
             assert stream._catchup_state, "joiner did not replay from the PCM cache"  # noqa: SLF001
+        if index == join_index + commits_during_replay:
+            replay.set()
             # The replay encodes on a worker thread, which the commits below would outrun.
             await asyncio.gather(*stream._catchup_tasks.values())  # noqa: SLF001
         await commit(index, advance=index >= lead_slices)
