@@ -37,3 +37,15 @@ class VisualizerRoleProtocol(Protocol):
     def set_beat_availability(self, availability: BeatAvailability) -> None:
         """Declare whether beats will arrive for the current source."""
         ...
+
+
+@runtime_checkable
+class DownbeatAwareRole(Protocol):
+    """Optional hook for visualizer roles that announce downbeat tracking.
+
+    Kept out of `VisualizerRoleProtocol` so that roles without it stay beat-capable.
+    """
+
+    def set_tracks_downbeats(self, *, tracks: bool) -> None:
+        """Declare whether the appended beats identify bar starts."""
+        ...

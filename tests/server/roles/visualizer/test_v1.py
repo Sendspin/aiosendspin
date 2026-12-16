@@ -576,6 +576,27 @@ def test_tracks_downbeats_change_mid_stream_resends_stream_start() -> None:
     assert _beat_calls(client)[0].args[0][-1] & FLAG_DOWNBEAT == FLAG_DOWNBEAT
 
 
+@pytest.mark.parametrize("tracks", [True, False])
+def test_group_downbeat_tracking_reaches_the_wire(*, tracks: bool) -> None:
+    """A joining role takes over the group's value, in `stream/start` and in the beat flag."""
+    group = MagicMock()
+    group._server.clock.now_us.return_value = 0  # noqa: SLF001
+    group_role = VisualizerGroupRole(group)
+    group_role.set_tracks_downbeats(tracks=tracks)
+    client = _make_beat_client_stub()
+    client.group.group_role.return_value = group_role
+    role = VisualizerV1Role(client=client)
+    role.set_tracks_downbeats(tracks=not tracks)
+    _connect(role)
+    role.on_stream_start()
+
+    group_role.append_beat_schedule([BeatTiming(500_000, is_downbeat=True)])
+    role.on_audio_chunk(_audio_chunk(1_000_000))
+
+    assert _last_stream_start(client).payload.visualizer.tracks_downbeats is tracks
+    assert bool(_beat_calls(client)[0].args[0][-1] & FLAG_DOWNBEAT) is tracks
+
+
 def test_beats_interleave_with_periodic_frames_in_ts_order() -> None:
     """All wire timestamps stay non-decreasing across periodic + beat frames."""
     client = _make_beat_client_stub()
