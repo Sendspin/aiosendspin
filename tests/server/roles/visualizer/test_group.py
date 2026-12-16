@@ -9,6 +9,7 @@ import pytest
 from aiosendspin.models.visualizer import BeatAvailability, BeatTiming
 from aiosendspin.server.roles.visualizer.group import VisualizerGroupRole
 from aiosendspin.server.roles.visualizer.types import VisualizerRoleProtocol
+from aiosendspin.server.roles.visualizer.v1 import VisualizerV1Role
 
 
 def _make_group_stub(*, now_us: int = 0) -> MagicMock:
@@ -22,6 +23,13 @@ def _make_member_stub(*, wants_beats: bool = True) -> MagicMock:
     """Create a member mock that satisfies VisualizerRoleProtocol."""
     member = MagicMock(spec=VisualizerRoleProtocol)
     member.wants_beats = wants_beats
+    return member
+
+
+def _make_downbeat_member_stub() -> MagicMock:
+    """Create a beat-capable member mock that also announces downbeat tracking."""
+    member = MagicMock(spec=VisualizerV1Role)
+    member.wants_beats = True
     return member
 
 
@@ -352,3 +360,65 @@ def test_clear_beat_schedule_from_keeps_earlier_beats() -> None:
 
     assert [beat.timestamp_us for beat in vgr.current_beats] == [1_000_000, 2_200_000]
     member.clear_beats.assert_not_called()
+
+
+def test_set_tracks_downbeats_broadcasts() -> None:
+    """set_tracks_downbeats reaches every subscribed member."""
+    vgr = VisualizerGroupRole(_make_group_stub())
+    member_a = _make_downbeat_member_stub()
+    member_b = _make_downbeat_member_stub()
+    vgr.subscribe(member_a)
+    vgr.subscribe(member_b)
+    member_a.reset_mock()
+    member_b.reset_mock()
+
+    vgr.set_tracks_downbeats(tracks=True)
+
+    member_a.set_tracks_downbeats.assert_called_once_with(tracks=True)
+    member_b.set_tracks_downbeats.assert_called_once_with(tracks=True)
+
+
+def test_on_member_join_replays_tracks_downbeats_before_the_schedule() -> None:
+    """A late joiner learns about downbeat tracking before it gets the beats."""
+    vgr = VisualizerGroupRole(_make_group_stub())
+    vgr.set_tracks_downbeats(tracks=True)
+    vgr.append_beat_schedule([BeatTiming(10, is_downbeat=True)])
+
+    member = _make_downbeat_member_stub()
+    vgr.subscribe(member)
+
+    member.set_tracks_downbeats.assert_called_once_with(tracks=True)
+    calls = [name for name, _, _ in member.method_calls]
+    assert calls.index("set_tracks_downbeats") < calls.index("append_beats")
+
+
+class _RoleWithoutDownbeats:
+    """A beat-capable role that has no set_tracks_downbeats."""
+
+    role_id = "visualizer@_other"
+    wants_beats = True
+
+    def __init__(self) -> None:
+        self.beats: list[BeatTiming] = []
+
+    def append_beats(self, beats: list[BeatTiming]) -> None:
+        self.beats.extend(beats)
+
+    def clear_beats(self) -> None:
+        self.beats.clear()
+
+    def set_beat_availability(self, availability: BeatAvailability) -> None:
+        pass
+
+
+def test_member_without_downbeat_support_still_gets_beats() -> None:
+    """A beat-capable role without set_tracks_downbeats keeps receiving the schedule."""
+    vgr = VisualizerGroupRole(_make_group_stub())
+    member = _RoleWithoutDownbeats()
+    vgr.subscribe(member)
+
+    vgr.set_tracks_downbeats(tracks=True)
+    vgr.append_beat_schedule([BeatTiming(10, is_downbeat=True)])
+
+    assert vgr.beats_wanted is True
+    assert [beat.timestamp_us for beat in member.beats] == [10]
