@@ -232,6 +232,8 @@ class VisualizerGroupRole(GroupRole):
         Default is False: clients get no downbeat flag, whatever
         `BeatTiming.is_downbeat` says. Call before `append_beat_schedule()`.
         The value holds until the next call, also across cleared schedules.
+        It applies to all beats not yet sent, including stored ones replayed
+        to late joiners, so clear the schedule before changing it.
         """
         self._tracks_downbeats = tracks
         for role in list(self._members):
