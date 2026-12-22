@@ -125,7 +125,7 @@ class PCMFormat:
     sample_rate: int
     """Sample rate in Hz (e.g., 48000, 44100)."""
     channels: int
-    """Number of audio channels (1=mono, 2=stereo)."""
+    """Number of audio channels, from 1 to 8."""
     bit_depth: int
     """Bits per sample (e.g., 16, 24, 32)."""
 
@@ -133,8 +133,8 @@ class PCMFormat:
         """Validate the provided PCM audio format."""
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
-        if self.channels not in (1, 2):
-            raise ValueError("channels must be 1 or 2")
+        if self.channels < 1 or self.channels > 8:
+            raise ValueError("channels must be from 1 to 8")
         if self.bit_depth not in (16, 24, 32):
             raise ValueError("bit_depth must be 16, 24, or 32")
 
