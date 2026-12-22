@@ -133,8 +133,8 @@ class PCMFormat:
         """Validate the provided PCM audio format."""
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
-        if self.channels < 1 or self.channels > 8:
-            raise ValueError("channels must be from 1 to 8")
+        if not 1 <= self.channels <= 8:
+            raise ValueError("channels must be in range 1-8")
         if self.bit_depth not in (16, 24, 32):
             raise ValueError("bit_depth must be 16, 24, or 32")
 
