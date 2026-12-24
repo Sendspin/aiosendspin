@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import math
 
 import pytest
 
+from aiosendspin.audio.codecs import create_decoder, create_encoder
+from aiosendspin.audio.format import _convert_s24_to_s32
 from aiosendspin.client.client import AudioFormat
 from aiosendspin.client.connection import SendspinConnection
 from aiosendspin.client.models import PCMFormat
@@ -21,19 +24,38 @@ from aiosendspin.models.types import Activity, AudioCodec, Roles
 from .conftest import make_sdk_client
 
 
-def _player_support() -> ClientHelloPlayerSupport:
+def _player_support(channels: int = 2) -> ClientHelloPlayerSupport:
     return ClientHelloPlayerSupport(
         supported_formats=[
             SupportedAudioFormat(
-                codec=AudioCodec.PCM, sample_rate=48_000, bit_depth=24, channels=2
+                codec=AudioCodec.PCM, sample_rate=48_000, bit_depth=24, channels=channels
             ),
             SupportedAudioFormat(
-                codec=AudioCodec.FLAC, sample_rate=48_000, bit_depth=24, channels=2
+                codec=AudioCodec.FLAC, sample_rate=48_000, bit_depth=24, channels=channels
             ),
         ],
         buffer_capacity=100_000,
         supported_commands=[],
     )
+
+
+def _tone_per_channel_pcm_24bit(channels: int, samples: int) -> bytes:
+    """Return interleaved 24-bit PCM with a different tone and level on every channel."""
+    return b"".join(
+        round((50_000 + 20_000 * c) * math.sin(2 * math.pi * 110 * (c + 1) * n / 48_000)).to_bytes(
+            3, "little", signed=True
+        )
+        for n in range(samples)
+        for c in range(channels)
+    )
+
+
+def _split_channels_24bit(pcm: bytes, channels: int) -> list[bytes]:
+    """Return the samples of each channel of interleaved 24-bit PCM, one entry per channel."""
+    stride = channels * 3
+    return [
+        b"".join(pcm[i : i + 3] for i in range(c * 3, len(pcm), stride)) for c in range(channels)
+    ]
 
 
 @pytest.mark.parametrize("channels", [1, 3, 8])
@@ -131,7 +153,7 @@ async def test_stream_start_delivers_multichannel_format_to_audio_callback(chann
     client = make_sdk_client(
         client_name="Test Client",
         roles=[Roles.PLAYER],
-        player_support=_player_support(),
+        player_support=_player_support(channels),
     )
 
     captured: list[AudioFormat] = []
@@ -158,3 +180,62 @@ async def test_stream_start_delivers_multichannel_format_to_audio_callback(chann
     assert len(captured) == 1
     assert captured[0].pcm_format.channels == channels
     assert captured[0].pcm_format.frame_size == channels * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec", [AudioCodec.PCM, AudioCodec.FLAC])
+async def test_six_channel_audio_keeps_every_channel_in_its_place(codec: AudioCodec) -> None:
+    """Six channels of audio reach the callback intact and decode bit exact per channel."""
+    channels = 6
+    client = make_sdk_client(
+        client_name="Test Client",
+        roles=[Roles.PLAYER],
+        player_support=_player_support(channels),
+    )
+    captured: list[tuple[bytes, AudioFormat]] = []
+    client.add_audio_chunk_listener(
+        lambda _ts, payload, fmt, _ahead: captured.append((payload, fmt))
+    )
+
+    encoder = create_encoder(codec.value, sample_rate=48_000, bit_depth=24, channels=channels)
+    pcm = _tone_per_channel_pcm_24bit(channels, 2 * encoder.frame_samples)
+    # The FLAC encoder takes 24-bit audio in 32-bit containers.
+    encoder_input = _convert_s24_to_s32(pcm) if codec is AudioCodec.FLAC else pcm
+    chunks = [chunk for chunk, _ in encoder.process(encoder_input, 0, 0) + encoder.flush()]
+    header = encoder.get_header()
+
+    connection = SendspinConnection(client)
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
+    await connection._handle_stream_start(  # noqa: SLF001
+        StreamStartMessage(
+            payload=StreamStartPayload(
+                player=StreamStartPlayer(
+                    codec=codec,
+                    sample_rate=48_000,
+                    channels=channels,
+                    bit_depth=24,
+                    codec_header=base64.b64encode(header).decode() if header is not None else None,
+                )
+            )
+        )
+    )
+    for chunk in chunks:
+        connection._handle_binary_message(pack_player_audio_header(0, 40_000) + chunk)  # noqa: SLF001
+
+    assert [payload for payload, _ in captured] == chunks
+    fmt = captured[0][1]
+    assert fmt.pcm_format.channels == channels
+    assert fmt.pcm_format.frame_size == channels * 3
+    decoder = create_decoder(
+        fmt.codec.value,
+        sample_rate=fmt.pcm_format.sample_rate,
+        bit_depth=fmt.pcm_format.bit_depth,
+        channels=fmt.pcm_format.channels,
+        codec_header=fmt.codec_header,
+    )
+    decoded = b"".join(decoder.decode(payload) for payload, _ in captured) + decoder.flush()
+
+    expected = _split_channels_24bit(pcm, channels)
+    assert len(set(expected)) == channels
+    assert len(decoded) == len(pcm)
+    assert _split_channels_24bit(decoded, channels) == expected
