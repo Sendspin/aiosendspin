@@ -12,7 +12,10 @@ from aiosendspin.models.visualizer import BeatAvailability, BeatTiming
 from aiosendspin.server.roles.base import GroupRole, Role
 from aiosendspin.server.roles.visualizer.features import VisualizerFeatureExtractor
 from aiosendspin.server.roles.visualizer.packing import pack_extracted_frame
-from aiosendspin.server.roles.visualizer.types import VisualizerRoleProtocol
+from aiosendspin.server.roles.visualizer.types import (
+    DownbeatAwareRole,
+    VisualizerRoleProtocol,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -192,6 +195,7 @@ class VisualizerGroupRole(GroupRole):
         super().__init__(group)
         self._current_beats: list[BeatTiming] = []
         self._beat_availability: BeatAvailability = BeatAvailability.PENDING
+        self._tracks_downbeats = False
         # The analyses a role that starts now can join, by what their frames depend on.
         self._joinable_analyses: weakref.WeakValueDictionary[tuple[object, ...], _SharedAnalysis]
         self._joinable_analyses = weakref.WeakValueDictionary()
@@ -222,6 +226,20 @@ class VisualizerGroupRole(GroupRole):
             if isinstance(member, VisualizerRoleProtocol)
         )
 
+    def set_tracks_downbeats(self, *, tracks: bool) -> None:
+        """Declare whether the appended beats identify bar starts.
+
+        Default is False: clients get no downbeat flag, whatever
+        `BeatTiming.is_downbeat` says. Call before `append_beat_schedule()`.
+        The value holds until the next call, also across cleared schedules.
+        It applies to all beats not yet sent, including stored ones replayed
+        to late joiners, so clear the schedule before changing it.
+        """
+        self._tracks_downbeats = tracks
+        for role in list(self._members):
+            if isinstance(role, DownbeatAwareRole):
+                role.set_tracks_downbeats(tracks=tracks)
+
     def set_beat_availability(self, availability: BeatAvailability) -> None:
         """Declare whether beats will arrive for the current source.
 
@@ -246,7 +264,7 @@ class VisualizerGroupRole(GroupRole):
                 role.set_beat_availability(availability)
 
     def on_member_join(self, role: Role) -> None:
-        """Replay availability + current schedule to a fresh beat-capable role.
+        """Replay downbeat tracking, availability + current schedule to a fresh beat-capable role.
 
         Roles that don't want beats are skipped (avoids replaying a
         whole-track schedule onto a wire that can't carry it). The
@@ -256,6 +274,8 @@ class VisualizerGroupRole(GroupRole):
         """
         if not isinstance(role, VisualizerRoleProtocol):
             return
+        if isinstance(role, DownbeatAwareRole):
+            role.set_tracks_downbeats(tracks=self._tracks_downbeats)
         role.set_beat_availability(self._beat_availability)
         if not role.wants_beats:
             return
