@@ -104,6 +104,13 @@ async def test_close_refuses_a_request_on_an_already_accepted_socket(
     server = _make_server()
     port = await _start(server)
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    # Connected only means the socket is queued. Wait until the server has taken it.
+    runner = server._app_runner  # noqa: SLF001
+    assert runner is not None
+    assert runner.server is not None
+    async with asyncio.timeout(2):
+        while not runner.server.connections:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
     status_lines: list[bytes] = []
 
     async def request_session() -> None:
