@@ -90,8 +90,8 @@ async def test_close_does_not_wait_for_a_client_that_redials_at_once() -> None:
     try:
         async with asyncio.timeout(2):
             await server.close()
-        with pytest.raises(OSError, match="Cannot connect"):
-            await redial_task
+            with pytest.raises(OSError, match="Cannot connect"):
+                await redial_task
     finally:
         redial_task.cancel()
         await client.disconnect()
@@ -125,7 +125,7 @@ async def test_close_refuses_a_request_on_an_already_accepted_socket(
 
 
 async def test_close_stops_discovery_before_disconnecting_clients(fake_mdns: MagicMock) -> None:
-    """Discovery cannot redial a client the server is disconnecting."""
+    """Discovery is stopped by the time the clients are disconnected."""
     server = _make_server()
     client = await _connect(server, await _start(server))
     browser_cancels_at_disconnect: list[int] = []
@@ -133,12 +133,15 @@ async def test_close_stops_discovery_before_disconnecting_clients(fake_mdns: Mag
         lambda: browser_cancels_at_disconnect.append(fake_mdns.async_cancel.await_count)
     )
 
-    await server.close()
+    try:
+        await server.close()
 
-    async with asyncio.timeout(2):
-        while not browser_cancels_at_disconnect:  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
-    assert browser_cancels_at_disconnect == [1]
+        async with asyncio.timeout(2):
+            while not browser_cancels_at_disconnect:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert browser_cancels_at_disconnect == [1]
+    finally:
+        await client.disconnect()
 
 
 async def test_closed_server_can_be_closed_again_and_restarted() -> None:
