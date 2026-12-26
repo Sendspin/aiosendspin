@@ -2911,6 +2911,26 @@ async def test_medium_gap_does_not_reset_transformer() -> None:
 
 
 @pytest.mark.asyncio
+async def test_timeline_jump_the_transformer_did_not_follow_resets_it(mock_loop: Any) -> None:
+    """A transformer whose timeline is far from its next input drops the audio it still holds."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)
+
+    # 30 ms against 25 ms frames leaves 5 ms in the transformer.
+    stream.prepare_audio(_tone(1, 1440), _FORMAT_48K)
+    start_us = await stream.commit_audio()
+    # Without the end of its last input, the transformer cannot follow the next jump.
+    stream._transform_last_input_end_us.clear()  # noqa: SLF001
+    jump_start_us = start_us + 1_030_000
+    stream.prepare_audio(_tone(2, 1440), _FORMAT_48K)
+    await stream.commit_audio(play_start_us=jump_start_us)
+
+    assert [chunk.timestamp_us for chunk in role.received] == [start_us, jump_start_us]
+    assert set(np.frombuffer(role.received[1].data, dtype="<i2").tolist()) == {2}
+
+
+@pytest.mark.asyncio
 async def test_late_join_uses_cached_chunks_across_role_recreation(mock_loop: Any) -> None:
     """Late join uses cache even if transformer instance changes."""
 
@@ -6785,10 +6805,14 @@ async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_rate", [48_000, 44_100])
+@pytest.mark.parametrize("commit_chunks", [1, 40], ids=["25ms", "1s"])
 async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
-    mock_loop: Any, source_rate: int
+    mock_loop: Any, source_rate: int, commit_chunks: int
 ) -> None:
-    """PCM, FLAC and Opus players each continue gapless from a chunk they already got."""
+    """PCM, FLAC and Opus players each continue gapless from a chunk they already got.
+
+    That holds for every length of the commits after the cut.
+    """
     group = _DummyGroup(clients=[])
     roles = {"pcm": _pcm_passthrough_role(group)}
     for codec, encoder_cls in (("flac", FlacEncoder), ("opus", OpusEncoder)):
@@ -6819,9 +6843,9 @@ async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
         frames = np.arange(chunks * chunk_frames)
         return (8000 * np.sin(2 * np.pi * hz * frames / source_rate)).astype(np.int16)
 
-    async def commit(signal: np.ndarray) -> list[int]:
+    async def commit(signal: np.ndarray, chunks: int = 1) -> list[int]:
         starts = []
-        for chunk in signal.reshape(-1, chunk_frames):
+        for chunk in signal.reshape(-1, chunks * chunk_frames):
             stream.prepare_audio(np.repeat(chunk, 2).tobytes(), pcm_format)
             starts.append(await stream.commit_audio())
         return starts
@@ -6833,8 +6857,10 @@ async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
     sent_before = {codec: {c.timestamp_us for c in role.received} for codec, role in roles.items()}
 
     assert await stream.clear_from(cut_us) is True
-    new = tone(1000, 20)
-    await commit(new)
+    # At least two commits, so the second one continues an encoder that holds audio.
+    new = tone(1000, max(20, 2 * commit_chunks))
+    await commit(new, commit_chunks)
+    await _drain_catchup_tasks(stream)
     await stream.flush_audio()
 
     tolerance_us = 2 * 1_000_000 / source_rate

@@ -2088,10 +2088,11 @@ class PushStream:
         # Reset transformer if its internal timeline has drifted too far from the
         # expected output position. This catches a timeline jump that was not followed
         # above, for example right after `_transform_last_input_end_us` was dropped.
+        # The audio the transformer still holds ends where this input starts.
         if (
             transformer is not None
             and transformer.pending_timestamp_us is not None
-            and abs(transformer.pending_timestamp_us - (output_ts - offset_us + duration_us))
+            and abs(transformer.pending_timestamp_us - (output_ts - offset_us))
             > _TRANSFORMER_DRIFT_THRESHOLD_US
         ):
             transformer.reset()
