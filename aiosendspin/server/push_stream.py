@@ -2085,15 +2085,17 @@ class PushStream:
             offset_us += output_ts - last_input_end_us
             self._transform_ts_offset_us[tkey] = offset_us
 
-        # Reset transformer if its internal timeline has drifted too far from the
-        # expected output position. This catches a timeline jump that was not followed
-        # above, for example right after `_transform_last_input_end_us` was dropped.
-        # The audio the transformer still holds ends where this input starts.
+        # A transformer with state but no input end on record holds audio from before the
+        # stream tracked it, so it starts afresh. With a record it does so only when its
+        # timeline ran away: the audio it holds should end where this input starts.
         if (
             transformer is not None
             and transformer.pending_timestamp_us is not None
-            and abs(transformer.pending_timestamp_us - (output_ts - offset_us))
-            > _TRANSFORMER_DRIFT_THRESHOLD_US
+            and (
+                last_input_end_us is None
+                or abs(transformer.pending_timestamp_us - (output_ts - offset_us))
+                > _TRANSFORMER_DRIFT_THRESHOLD_US
+            )
         ):
             transformer.reset()
 
@@ -3355,7 +3357,7 @@ class PushStream:
         for task in self._catchup_tasks.values():
             task.cancel()
         # Reset every catch-up's encoder, since stop() and clear() reset only the encoders that
-        # roles currently report.
+        # pipeline roles currently report.
         for tkey, encoder in self._catchup_encoders.items():
             self._drop_catchup_output(tkey, encoder)
         self._catchup_tasks.clear()
@@ -3551,7 +3553,16 @@ class PushStream:
         self._pending_join_roles.clear()
 
         # Reset transformers so any internal encoder state is discarded.
-        self._reset_transformers()
+        transformers_by_key: dict[TransformKey, AudioTransformer] = {}
+        for _client, role in self._get_audio_roles():
+            req = role.get_audio_requirements()
+            if req and req.transformer:
+                channel_id = req.channel_id or MAIN_CHANNEL
+                tkey = self._build_transform_key(req, channel_id, role)
+                transformers_by_key.setdefault(tkey, req.transformer)
+        with self._transformer_lock:
+            for transformer in transformers_by_key.values():
+                transformer.reset()
 
         if not keep_stream:
             # Send stream/end to all roles with audio requirements via hooks
@@ -3565,6 +3576,8 @@ class PushStream:
         self._pcm_chunk_cache.clear()
         self._historical_buffers.clear()
         self._historical_start_us.clear()
+        self._transform_last_input_end_us.clear()
+        self._transform_ts_offset_us.clear()
         self._channels_with_committed_audio.clear()
         self._channel_committed_format.clear()
 
@@ -3604,7 +3617,19 @@ class PushStream:
         self._resamplers.clear()
 
         # Reset transformers so they don't carry stale timestamp state
-        self._reset_transformers()
+        reset_transformers: dict[TransformKey, AudioTransformer] = {}
+        for _client, role in self._get_audio_roles():
+            req = role.get_audio_requirements()
+            if req and req.transformer:
+                channel_id = req.channel_id or MAIN_CHANNEL
+                tkey = self._build_transform_key(req, channel_id, role)
+                reset_transformers.setdefault(tkey, req.transformer)
+
+        with self._transformer_lock:
+            for transformer in reset_transformers.values():
+                transformer.reset()
+            self._transform_last_input_end_us.clear()
+            self._transform_ts_offset_us.clear()
 
         # Clear role tracking state
         self._started_roles.clear()
@@ -3615,21 +3640,6 @@ class PushStream:
                 role.on_stream_end()
             else:
                 role.on_stream_clear()
-
-    def _reset_transformers(self) -> None:
-        """Reset the transformer of every role in the group and forget its input timeline."""
-        # A role outside the audio pipeline can still hold audio from when it was in it.
-        transformers: dict[int, AudioTransformer] = {}
-        for client in self._group.clients:
-            for role in client.active_roles:
-                req = role.get_audio_requirements()
-                if req is not None and req.transformer is not None:
-                    transformers[id(req.transformer)] = req.transformer
-        with self._transformer_lock:
-            for transformer in transformers.values():
-                transformer.reset()
-            self._transform_last_input_end_us.clear()
-            self._transform_ts_offset_us.clear()
 
     def _seed_live_resamplers(
         self, pipelines: list[tuple[AudioRequirements, UUID]], start_us: int
@@ -3817,6 +3827,10 @@ class PushStream:
         self._transform_ts_offset_us.clear()
         for tkey in [tkey for tkey in self._role_chunk_cache if tkey not in keys]:
             del self._role_chunk_cache[tkey]
+        # A key outside the pipeline starts afresh at its next input, wherever its last one ended.
+        with self._transformer_lock:
+            for tkey in [tkey for tkey in self._transform_last_input_end_us if tkey not in keys]:
+                del self._transform_last_input_end_us[tkey]
 
         for tkey, (req, channel_id, chunk_start_us, roles) in keys.items():
             encode_start_us = chunk_start_us - _resume_lead_us(req.transformer)

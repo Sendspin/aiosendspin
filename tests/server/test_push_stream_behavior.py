@@ -2012,8 +2012,8 @@ async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> 
     stream, _joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
     (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
     assert await asyncio.to_thread(transformer.entered.wait, 5.0)
-    # Out of the group, so only the cancelled catch-up resets the joiner's encoder.
-    stream._group.clients.pop()  # noqa: SLF001
+    # Out of the audio pipeline, so only the cancelled catch-up resets the joiner's encoder.
+    stream._group.clients[-1].awaits_role_state = lambda _family: True  # type: ignore[method-assign]  # noqa: SLF001
     # The worker already holds the real lock. stop() goes through the proxy,
     # which lets process() finish only once stop() is about to wait for it.
     stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
@@ -2920,22 +2920,23 @@ async def test_timeline_jump_the_transformer_did_not_follow_resets_it(mock_loop:
     # 30 ms against 25 ms frames leaves 5 ms in the transformer.
     stream.prepare_audio(_tone(1, 1440), _FORMAT_48K)
     start_us = await stream.commit_audio()
-    # Without the end of its last input, the transformer cannot follow the next jump.
-    stream._transform_last_input_end_us.clear()  # noqa: SLF001
-    jump_start_us = start_us + 1_030_000
+    # Stands for a timeline that ran away: the stream is a second ahead of the transformer.
+    (tkey,) = stream._transform_last_input_end_us  # noqa: SLF001
+    stream._transform_ts_offset_us[tkey] = 1_000_000  # noqa: SLF001
     stream.prepare_audio(_tone(2, 1440), _FORMAT_48K)
-    await stream.commit_audio(play_start_us=jump_start_us)
+    next_us = await stream.commit_audio()
 
-    assert [chunk.timestamp_us for chunk in role.received] == [start_us, jump_start_us]
+    assert [chunk.timestamp_us for chunk in role.received] == [start_us, next_us]
     assert set(np.frombuffer(role.received[1].data, dtype="<i2").tolist()) == {2}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["clear", "stop"])
-async def test_clear_and_stop_reset_the_encoder_of_a_role_outside_the_pipeline(
-    boundary: str,
+@pytest.mark.parametrize("outside", ["awaiting state", "not in the group"])
+async def test_role_outside_the_pipeline_at_a_clear_or_stop_restarts_with_a_fresh_encoder(
+    outside: str, boundary: str
 ) -> None:
-    """Audio after a clear or stop starts afresh, also for a role that awaited its state then."""
+    """Audio after a clear or stop starts afresh, also for a role the stream did not see then."""
     group = _DummyGroup(clients=[])
     role = _pcm_passthrough_role(group)
     (client,) = group.clients
@@ -2946,7 +2947,10 @@ async def test_clear_and_stop_reset_the_encoder_of_a_role_outside_the_pipeline(
     # 30 ms against 25 ms frames leaves 5 ms in the encoder.
     stream.prepare_audio(_tone(1, 1440), _FORMAT_48K)
     await stream.commit_audio()
-    client.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    if outside == "awaiting state":
+        client.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    else:
+        group.clients.remove(client)
     # The new timeline starts too close to the old one to count as a jump.
     clock.advance_us(100_000)
     if boundary == "clear":
@@ -2955,6 +2959,7 @@ async def test_clear_and_stop_reset_the_encoder_of_a_role_outside_the_pipeline(
         stream.stop()
         stream = PushStream(loop=loop, clock=clock, group=group)
     client.awaits_role_state = lambda _family: False  # type: ignore[method-assign]
+    group.clients[:] = [client]
     stream.on_role_join(role)  # type: ignore[arg-type]
     stream.prepare_audio(_tone(2, 1440), _FORMAT_48K)
     restart_us = await stream.commit_audio()
@@ -6928,6 +6933,37 @@ async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
             assert np.sqrt(np.mean(error**2)) < 0.2 * np.sqrt(np.mean(expected.astype(float) ** 2))
         else:
             assert signal.tolist() == expected.tolist()
+
+
+@pytest.mark.asyncio
+async def test_clear_from_restarts_a_role_outside_the_pipeline_at_the_cut() -> None:
+    """A role that awaited its state at the cut gets the whole replacement and no older audio."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    (client,) = group.clients
+    clock = ManualClock()
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)
+
+    # 530 ms against 25 ms frames leaves 5 ms in the encoder.
+    stream.prepare_audio(_tone(1, 25440), _FORMAT_48K)
+    cut_us = await stream.commit_audio() + 450_000
+    client.awaits_role_state = lambda _family: True  # type: ignore[method-assign]
+    # Late enough that the role, once back, has nothing before the cut to replay.
+    clock.advance_us(450_000)
+    assert await stream.clear_from(cut_us) is True
+    client.awaits_role_state = lambda _family: False  # type: ignore[method-assign]
+    stream.on_role_join(role)  # type: ignore[arg-type]
+    sent_before = len(role.received)
+    stream.prepare_audio(_tone(2, 48000), _FORMAT_48K)
+    assert await stream.commit_audio() == cut_us
+
+    replacement = role.received[sent_before:]
+    samples = np.frombuffer(b"".join(chunk.data for chunk in replacement), dtype="<i2")
+    assert (replacement[0].timestamp_us, len(replacement), set(samples.tolist())) == (
+        cut_us,
+        40,
+        {2},
+    )
 
 
 @pytest.mark.asyncio
