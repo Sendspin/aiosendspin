@@ -378,6 +378,7 @@ class SendspinServer:
         self._app: web.Application | None = None
         self._app_runner: web.AppRunner | None = None
         self._tcp_site: web.TCPSite | None = None
+        self._refuse_incoming = False
         self._zc: AsyncZeroconf | None = None
         self._mdns_service: AsyncServiceInfo | None = None
         self._mdns_browser: AsyncServiceBrowser | None = None
@@ -679,6 +680,8 @@ class SendspinServer:
     async def on_client_connect(self, request: web.Request) -> web.StreamResponse:
         """Handle an incoming WebSocket connection from a Sendspin client."""
         logger.debug("Incoming client connection from %s", request.remote)
+        if self._refuse_incoming:
+            raise web.HTTPServiceUnavailable(reason="Server is closing")
 
         conn = SendspinConnection(self, request=request)
         self._pending_connections.add(conn)
@@ -1460,6 +1463,7 @@ class SendspinServer:
                 raise ValueError(msg) from err
 
         logger.info("Starting Sendspin server on port %d", port)
+        self._refuse_incoming = False
         self._app = self._create_web_application()
         self._app_runner = web.AppRunner(self._app)
         await self._app_runner.setup()
@@ -1522,11 +1526,8 @@ class SendspinServer:
 
     async def stop_server(self) -> None:
         """Stop the server HTTP listener and mDNS services."""
+        await self._stop_listener()
         await self._stop_mdns()
-
-        if self._tcp_site:
-            await self._tcp_site.stop()
-            self._tcp_site = None
 
         if self._app_runner:
             await self._app_runner.cleanup()
@@ -1538,6 +1539,11 @@ class SendspinServer:
 
     async def close(self) -> None:
         """Close the server and disconnect all active connections."""
+        # Listener first: a client that redials once it is disconnected must not get back in.
+        self._refuse_incoming = True
+        await self._stop_listener()
+        await self._stop_mdns()
+
         for task in self._connection_tasks.values():
             task.cancel()
 
@@ -1798,6 +1804,12 @@ class SendspinServer:
 
             if client.cleanup_on_mdns_removal and not client.is_connected:
                 await self.remove_client(client_id)
+
+    async def _stop_listener(self) -> None:
+        """Close the listening socket, leaving established connections open."""
+        if self._tcp_site is not None:
+            await self._tcp_site.stop()
+            self._tcp_site = None
 
     async def _stop_mdns(self) -> None:
         if self._zc is None:
