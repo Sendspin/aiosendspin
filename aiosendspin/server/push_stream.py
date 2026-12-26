@@ -2085,14 +2085,17 @@ class PushStream:
             offset_us += output_ts - last_input_end_us
             self._transform_ts_offset_us[tkey] = offset_us
 
-        # Reset transformer if its internal timeline has drifted too far from the
-        # expected output position. This catches a timeline jump that was not followed
-        # above, for example right after `_transform_last_input_end_us` was dropped.
+        # A transformer with state but no input end on record holds audio from before the
+        # stream tracked it, so it starts afresh. With a record it does so only when its
+        # timeline ran away: the audio it holds should end where this input starts.
         if (
             transformer is not None
             and transformer.pending_timestamp_us is not None
-            and abs(transformer.pending_timestamp_us - (output_ts - offset_us + duration_us))
-            > _TRANSFORMER_DRIFT_THRESHOLD_US
+            and (
+                last_input_end_us is None
+                or abs(transformer.pending_timestamp_us - (output_ts - offset_us))
+                > _TRANSFORMER_DRIFT_THRESHOLD_US
+            )
         ):
             transformer.reset()
 
@@ -3824,6 +3827,10 @@ class PushStream:
         self._transform_ts_offset_us.clear()
         for tkey in [tkey for tkey in self._role_chunk_cache if tkey not in keys]:
             del self._role_chunk_cache[tkey]
+        # A key outside the pipeline starts afresh at its next input, wherever its last one ended.
+        with self._transformer_lock:
+            for tkey in [tkey for tkey in self._transform_last_input_end_us if tkey not in keys]:
+                del self._transform_last_input_end_us[tkey]
 
         for tkey, (req, channel_id, chunk_start_us, roles) in keys.items():
             encode_start_us = chunk_start_us - _resume_lead_us(req.transformer)
