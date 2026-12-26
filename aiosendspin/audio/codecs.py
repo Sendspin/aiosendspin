@@ -82,7 +82,7 @@ class PcmPassthrough:
         self._pending_timestamp_us: int | None = None
         # Carry fractional sample time to prevent timestamp drift.
         self._ts_residue: int = 0
-        self._last_input_timestamp_us: int | None = None
+        self._last_input_end_us: int | None = None
 
     @property
     def frame_duration_us(self) -> int:
@@ -104,15 +104,15 @@ class PcmPassthrough:
         """Timestamp of the first buffered sample, or None if buffer is empty."""
         return self._pending_timestamp_us
 
-    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:  # noqa: ARG002
+    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:
         """Chunk PCM into fixed-size frames."""
         # Reset the timeline after a large input gap.
-        if self._last_input_timestamp_us is not None:
-            input_gap = timestamp_us - self._last_input_timestamp_us
+        if self._last_input_end_us is not None:
+            input_gap = timestamp_us - self._last_input_end_us
             if input_gap > 1_500_000:
                 self._pending_timestamp_us = timestamp_us
                 self._ts_residue = 0
-        self._last_input_timestamp_us = timestamp_us
+        self._last_input_end_us = timestamp_us + duration_us
 
         if self._pending_timestamp_us is None:
             self._pending_timestamp_us = timestamp_us
@@ -159,7 +159,7 @@ class PcmPassthrough:
         self._buffer.clear()
         self._pending_timestamp_us = None
         self._ts_residue = 0
-        self._last_input_timestamp_us = None
+        self._last_input_end_us = None
 
 
 def _open_flac_encoder(
@@ -226,7 +226,7 @@ class FlacEncoder:
         self._output_frame_count: int = 0
         self._first_input_timestamp_us: int | None = None
         self._chunks_encoded_total: int = 0
-        self._last_input_timestamp_us: int | None = None
+        self._last_input_end_us: int | None = None
         self._dur_residue: int = 0
         # FLAC selects its own block size.
         # The encoder opens on first use, so an idle one holds no FFmpeg state.
@@ -313,19 +313,19 @@ class FlacEncoder:
             output.extend(bytes(packet))
         return bytes(output)
 
-    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:  # noqa: ARG002
+    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:
         """Encode PCM to FLAC frames."""
         self._ensure_initialized()
 
-        if self._last_input_timestamp_us is not None:
-            input_gap = timestamp_us - self._last_input_timestamp_us
+        if self._last_input_end_us is not None:
+            input_gap = timestamp_us - self._last_input_end_us
             if input_gap > 1_500_000:
                 self._stream_start_timestamp_us = None
                 self._output_frame_count = 0
                 self._first_input_timestamp_us = timestamp_us
                 self._chunks_encoded_total = 0
                 self._dur_residue = 0
-        self._last_input_timestamp_us = timestamp_us
+        self._last_input_end_us = timestamp_us + duration_us
 
         if self._first_input_timestamp_us is None:
             self._first_input_timestamp_us = timestamp_us
@@ -402,7 +402,7 @@ class FlacEncoder:
         self._output_frame_count = 0
         self._first_input_timestamp_us = None
         self._chunks_encoded_total = 0
-        self._last_input_timestamp_us = None
+        self._last_input_end_us = None
         self._dur_residue = 0
 
 
@@ -438,7 +438,7 @@ class OpusEncoder:
         self._output_frame_count: int = 0
         self._first_input_timestamp_us: int | None = None
         self._chunks_encoded_total: int = 0
-        self._last_input_timestamp_us: int | None = None
+        self._last_input_end_us: int | None = None
         # Read encoder lookahead from OpusHead after opening.
         self._lookahead_us: int = 0
         self._dur_residue: int = 0
@@ -529,19 +529,19 @@ class OpusEncoder:
             output.extend(bytes(packet))
         return bytes(output)
 
-    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:  # noqa: ARG002
+    def process(self, pcm: bytes, timestamp_us: int, duration_us: int) -> list[tuple[bytes, int]]:
         """Encode PCM to Opus frames."""
         self._ensure_initialized()
 
-        if self._last_input_timestamp_us is not None:
-            input_gap = timestamp_us - self._last_input_timestamp_us
+        if self._last_input_end_us is not None:
+            input_gap = timestamp_us - self._last_input_end_us
             if input_gap > 1_500_000:
                 self._stream_start_timestamp_us = None
                 self._output_frame_count = 0
                 self._first_input_timestamp_us = timestamp_us
                 self._chunks_encoded_total = 0
                 self._dur_residue = 0
-        self._last_input_timestamp_us = timestamp_us
+        self._last_input_end_us = timestamp_us + duration_us
 
         if self._first_input_timestamp_us is None:
             self._first_input_timestamp_us = timestamp_us
@@ -620,7 +620,7 @@ class OpusEncoder:
         self._output_frame_count = 0
         self._first_input_timestamp_us = None
         self._chunks_encoded_total = 0
-        self._last_input_timestamp_us = None
+        self._last_input_end_us = None
         self._dur_residue = 0
 
 

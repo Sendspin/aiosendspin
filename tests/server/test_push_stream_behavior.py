@@ -6805,7 +6805,7 @@ async def test_clear_from_resends_the_chunk_at_the_cut_to_a_role_without_frames(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_rate", [48_000, 44_100])
-@pytest.mark.parametrize("commit_chunks", [1, 40], ids=["25ms", "1s"])
+@pytest.mark.parametrize("commit_chunks", [1, 40, 120], ids=["25ms", "1s", "3s"])
 async def test_clear_from_restarts_each_codec_at_one_of_its_sent_chunks(
     mock_loop: Any, source_rate: int, commit_chunks: int
 ) -> None:

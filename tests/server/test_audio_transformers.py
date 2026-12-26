@@ -729,6 +729,23 @@ def test_encoder_frame_duration_us_known_before_first_chunk(
     assert encoder.frame_duration_us == before_us
 
 
+@pytest.mark.parametrize("transformer_type", [PcmPassthrough, FlacEncoder, OpusEncoder])
+def test_input_longer_than_a_production_gap_keeps_the_timeline(
+    transformer_type: type[PcmPassthrough | FlacEncoder | OpusEncoder],
+) -> None:
+    """Audio that follows a long input without a gap continues the timeline."""
+    transformer = transformer_type(sample_rate=48000, bit_depth=16, channels=2)
+    # 1610 ms leaves audio buffered at each of the frame sizes.
+    transformer.process(bytes(77_280 * 4), timestamp_us=1_000_000, duration_us=1_610_000)
+    pending_us = transformer.pending_timestamp_us
+    assert pending_us is not None
+
+    frames = transformer.process(bytes(19_200 * 4), timestamp_us=2_610_000, duration_us=400_000)
+
+    assert frames
+    assert transformer.pending_timestamp_us == pending_us + sum(dur for _, dur in frames)
+
+
 class TestFlacEncoderStreamInfo:
     """Tests that the FLAC stream delivered matches the bit depth the server announces."""
 
