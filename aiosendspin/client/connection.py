@@ -2231,6 +2231,7 @@ class SendspinConnection:
         """Close the connection because the server violated the protocol."""
         logger.error("Closing connection on protocol error: %s", reason)
         if self._protocol_error_task is None or self._protocol_error_task.done():
+            self._client._notify_protocol_error(reason)  # noqa: SLF001
             self._protocol_error_task = self._client.loop.create_task(self.disconnect())
 
     def _handle_visualization_frame(self, message_type: BinaryMessageType, payload: bytes) -> None:

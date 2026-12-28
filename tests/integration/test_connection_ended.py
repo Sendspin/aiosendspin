@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 from aiosendspin.client import ConnectionRejectedError
 from aiosendspin.client.client import SendspinClient as SdkClient
 from aiosendspin.client.connection import SendspinConnection as SdkConnection
-from aiosendspin.models.core import ServerActivatePayload
+from aiosendspin.models.core import GroupUpdatePayload, ServerActivatePayload
 from aiosendspin.models.types import Activity, GoodbyeReason, Roles
 from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
 from aiosendspin.noise.trust_store import (
@@ -115,6 +115,23 @@ async def test_drop_without_goodbye_reports_none() -> None:
         await server_client.connection.disconnect()
         await _wait_for(reasons)
 
+        assert reasons == [None]
+
+
+async def test_protocol_error_reports_its_reason_and_ends_without_goodbye() -> None:
+    """A protocol error names its reason to protocol listeners and ends with no goodbye."""
+    async with _served_client(paired=True) as (_server, client, url):
+        reasons = await _connect_and_record(client, url)
+        protocol_errors: list[str] = []
+        remove = client.add_protocol_error_listener(protocol_errors.append)
+        connection = client._admitted_connection  # noqa: SLF001
+        assert connection is not None
+
+        connection._handle_group_update(GroupUpdatePayload(group_id="short"))  # noqa: SLF001
+        await _wait_for(reasons)
+        remove()
+
+        assert protocol_errors == ["group/update group_id is not 43 base64url characters"]
         assert reasons == [None]
 
 
