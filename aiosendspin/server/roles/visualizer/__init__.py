@@ -8,7 +8,10 @@ from aiosendspin.server.roles.registry import (
     register_role_support_spec,
 )
 from aiosendspin.server.roles.visualizer.group import VisualizerGroupRole
-from aiosendspin.server.roles.visualizer.types import VisualizerRoleProtocol
+from aiosendspin.server.roles.visualizer.types import (
+    DownbeatAwareRole,
+    VisualizerRoleProtocol,
+)
 from aiosendspin.server.roles.visualizer.v1 import VisualizerV1Role
 
 register_group_role("visualizer", VisualizerGroupRole)
@@ -21,6 +24,7 @@ register_role_support_spec(
 )
 
 __all__ = [
+    "DownbeatAwareRole",
     "VisualizerGroupRole",
     "VisualizerRoleProtocol",
     "VisualizerV1Role",
