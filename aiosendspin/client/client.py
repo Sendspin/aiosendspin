@@ -146,6 +146,10 @@ DisconnectCallback = Callable[[], None]
 # Callback invoked with the client/goodbye reason sent, or None, when the connection ends.
 ConnectionEndedCallback = Callable[[GoodbyeReason | None], None]
 
+# Callback invoked with the reason when the client closes the connection because the server
+# violated the protocol. The connection then ends without a client/goodbye reason.
+ProtocolErrorCallback = Callable[[str], None]
+
 # Callback invoked with the abort reason when a non-closing pairing attempt ends.
 PairingAbortCallback = Callable[[PairAbortReason], None]
 
@@ -293,6 +297,8 @@ class SendspinClient:
     """Callbacks invoked when the client disconnects."""
     _connection_ended_callbacks: list[ConnectionEndedCallback]
     """Callbacks invoked with the goodbye reason when the client disconnects."""
+    _protocol_error_callbacks: list[ProtocolErrorCallback]
+    """Callbacks invoked with the reason when a protocol error closes the connection."""
     _pairing_abort_callbacks: list[PairingAbortCallback]
     """Callbacks invoked when a non-closing pairing attempt ends with an abort reason."""
     _server_command_callbacks: list[ServerCommandCallback]
@@ -454,6 +460,7 @@ class SendspinClient:
         self._audio_chunk_callbacks = []
         self._disconnect_callbacks = []
         self._connection_ended_callbacks = []
+        self._protocol_error_callbacks = []
         self._pairing_abort_callbacks = []
         self._server_command_callbacks = []
         self._visualizer_callbacks = []
@@ -1566,6 +1573,23 @@ class SendspinClient:
             else None
         )
 
+    def add_protocol_error_listener(self, callback: ProtocolErrorCallback) -> Callable[[], None]:
+        """Add a listener for protocol errors that close the connection.
+
+        It receives the reason the client closed the connection because the server violated
+        the protocol. The connection then ends without a ``client/goodbye`` reason, so
+        ``add_connection_ended_listener`` receives None.
+
+        Returns:
+            A function that removes this listener when called.
+        """
+        self._protocol_error_callbacks.append(callback)
+        return lambda: (
+            self._protocol_error_callbacks.remove(callback)
+            if callback in self._protocol_error_callbacks
+            else None
+        )
+
     def add_pairing_abort_listener(self, callback: PairingAbortCallback) -> Callable[[], None]:
         """Add a listener for non-closing pairing aborts.
 
@@ -1791,6 +1815,14 @@ class SendspinClient:
                 ended_callback(goodbye_reason)
             except Exception:
                 logger.exception("Error in connection ended callback %s", ended_callback)
+
+    def _notify_protocol_error(self, reason: str) -> None:
+        """Dispatch a protocol error reason to the registered listeners."""
+        for callback in list(self._protocol_error_callbacks):
+            try:
+                callback(reason)
+            except Exception:
+                logger.exception("Error in protocol error callback %s", callback)
 
     def _notify_pairing_abort_callback(self, reason: PairAbortReason) -> None:
         """Dispatch a non-closing pairing abort to the registered listeners."""
