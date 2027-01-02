@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from cpace import CPace, CPaceRole
+from cpace import CPace, CPaceRole, CPaceSuite
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from aiosendspin.models.core import ServerActivateMessage, ServerActivatePayload
@@ -1875,6 +1875,7 @@ async def test_dynamic_pairing_code_client_rejects_nonce_a_in_later_round() -> N
         )
         # A share for the wrong code, so the client's server_kc check fails.
         cpace = CPace.start(
+            suite=CPaceSuite.X25519_SHA512,
             role=CPaceRole.INITIATOR,
             prs=b"not-the-code",
             sid=_pake_sid(_HANDSHAKE_HASH, 0, 1),
@@ -2051,6 +2052,7 @@ async def test_static_pairing_code_pair_retry_is_protocol_error() -> None:
             ClientPairInitMessage(payload=ClientPairInitPayload(pairing_index=0)).to_json()
         )
         cpace = CPace.start(
+            suite=CPaceSuite.X25519_SHA512,
             role=CPaceRole.RESPONDER,
             prs=b"87654321",
             sid=_pake_sid(_HANDSHAKE_HASH, 0, 1),
@@ -2172,7 +2174,11 @@ async def _honest_pake_to_finalize(
         ClientPairInitMessage(payload=ClientPairInitPayload(pairing_index=0)).to_json()
     )
     cpace = CPace.start(
-        role=CPaceRole.RESPONDER, prs=_STATIC_PAIRING_CODE.encode("ascii"), sid=sid, ad=b"client"
+        suite=CPaceSuite.X25519_SHA512,
+        role=CPaceRole.RESPONDER,
+        prs=_STATIC_PAIRING_CODE.encode("ascii"),
+        sid=sid,
+        ad=b"client",
     )
     auth = ServerPairAuthMessage.from_json((await client_ews.receive()).data)
     await client_ews.send_str(
@@ -2392,7 +2398,11 @@ async def _dynamic_pake_client(
         pairing_code = ("2" if pairing_code[0] == "1" else "1") + pairing_code[1:]
     pairing_code_future.set_result(pairing_code)
     cpace = CPace.start(
-        role=CPaceRole.RESPONDER, prs=pairing_code.encode("ascii"), sid=sid, ad=b"client"
+        suite=CPaceSuite.X25519_SHA512,
+        role=CPaceRole.RESPONDER,
+        prs=pairing_code.encode("ascii"),
+        sid=sid,
+        ad=b"client",
     )
     auth = ServerPairAuthMessage.from_json((await client_ews.receive()).data)
     await client_ews.send_str(
@@ -2467,7 +2477,13 @@ async def test_legacy_rounds_server_rejects_pair_retry() -> None:
         )
         await client_ews.receive()  # server/pair-init
         pairing_code_future.set_result("123456")
-        cpace = CPace.start(role=CPaceRole.RESPONDER, prs=b"123456", sid=sid, ad=b"client")
+        cpace = CPace.start(
+            suite=CPaceSuite.X25519_SHA512,
+            role=CPaceRole.RESPONDER,
+            prs=b"123456",
+            sid=sid,
+            ad=b"client",
+        )
         await client_ews.receive()  # server/pair-auth
         await client_ews.send_str(
             ClientPairAuthMessage(
@@ -2522,7 +2538,13 @@ async def test_legacy_pin_server_pairs_a_dynamic_pin_client() -> None:
         assert init.payload.pin_length == 6
         pin = _legacy_pin_digits(_HANDSHAKE_HASH, b64url_decode(init.payload.nonce_A), nonce_b)
         pairing_code_future.set_result(pin)
-        cpace = CPace.start(role=CPaceRole.RESPONDER, prs=pin.encode(), sid=sid, ad=b"client")
+        cpace = CPace.start(
+            suite=CPaceSuite.X25519_SHA512,
+            role=CPaceRole.RESPONDER,
+            prs=pin.encode(),
+            sid=sid,
+            ad=b"client",
+        )
         auth = ServerPairAuthMessage.from_json((await client_ews.receive()).data)
         await client_ews.send_str(
             ClientPairAuthMessage(

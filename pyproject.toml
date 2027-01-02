@@ -15,7 +15,7 @@ classifiers = [
 ]
 dependencies = [
   "aiohttp>=3.14.3",
-  "cpace>=0.1.0",
+  "cpace~=0.2.0",
   "cryptography>=44.0.1",
   "mashumaro>=3.14",
   "noiseprotocol>=0.3.1",
