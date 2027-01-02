@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NoReturn, Protocol, cast, overload
 
 from aiohttp import WSMsgType
-from cpace import CPace, CPaceError, CPaceRole
+from cpace import CPace, CPaceError, CPaceRole, CPaceSuite
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 _PAKE_SID_LABEL = b"sendspin-pair-pake-v1"
 _PAKE_AD_SERVER = b"server"  # CPace ADa (initiator)
 _PAKE_AD_CLIENT = b"client"  # CPace ADb (responder)
+_PAKE_SUITE = CPaceSuite.X25519_SHA512
 _PAKE_SHARE_SIZE = 32
 _KC_TAG_SIZE = 64
 _PSK_WRAP_LABEL = b"sendspin-pair-psk-wrap-v1"
@@ -663,7 +664,9 @@ async def _run_server_pake(
 ) -> CPace:
     """Run the server's side of a CPace exchange through ``server/pair-confirm``."""
     try:
-        cpace = CPace.start(role=CPaceRole.INITIATOR, prs=prs, sid=sid, ad=_PAKE_AD_SERVER)
+        cpace = CPace.start(
+            suite=_PAKE_SUITE, role=CPaceRole.INITIATOR, prs=prs, sid=sid, ad=_PAKE_AD_SERVER
+        )
     except CPaceError as exc:
         raise PairingError("CPace initialization failed") from exc
     await ws.send_str(
@@ -697,7 +700,9 @@ async def _run_client_pake(ws: EncryptedWebSocket, prs: bytes, sid: bytes) -> tu
     Returns the CPace state and whether ``server_kc`` verified.
     """
     try:
-        cpace = CPace.start(role=CPaceRole.RESPONDER, prs=prs, sid=sid, ad=_PAKE_AD_CLIENT)
+        cpace = CPace.start(
+            suite=_PAKE_SUITE, role=CPaceRole.RESPONDER, prs=prs, sid=sid, ad=_PAKE_AD_CLIENT
+        )
     except CPaceError as exc:
         raise PairingError("CPace initialization failed") from exc
 
